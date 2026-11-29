@@ -239,16 +239,34 @@ impl Snapshot {
 }
 
 pub(super) async fn collect_links(probes: &[ProbeRegistration]) -> Vec<DirectedLink> {
-    let endpoints = probes.iter().map(|probe| probe.endpoint).collect();
-    crate::hosted_probe::collect(endpoints, None)
+    collect_link_observations(probes)
         .await
         .into_iter()
-        .map(|((source, target), sample)| DirectedLink {
-            source,
-            target,
-            sampled_at_ms: sample.sampled_at_ms,
-            bytes_per_second: sample.bytes_per_second,
-            rtt_ns: sample.rtt_ns,
+        .map(|entry| entry.link)
+        .collect()
+}
+
+pub(super) struct LinkObservation {
+    pub(super) link: DirectedLink,
+    pub(super) sample_revision: u64,
+}
+
+pub(super) async fn collect_link_observations(
+    probes: &[ProbeRegistration],
+) -> Vec<LinkObservation> {
+    let endpoints = probes.iter().map(|probe| probe.endpoint).collect();
+    crate::hosted_probe::collect_observed(endpoints, None)
+        .await
+        .into_iter()
+        .map(|((source, target), observed)| LinkObservation {
+            link: DirectedLink {
+                source,
+                target,
+                sampled_at_ms: observed.observer_sampled_at_ms,
+                bytes_per_second: observed.sample.bytes_per_second,
+                rtt_ns: observed.sample.rtt_ns,
+            },
+            sample_revision: observed.revision,
         })
         .collect()
 }

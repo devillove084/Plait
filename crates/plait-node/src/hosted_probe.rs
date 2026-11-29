@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plait_core::NodeId;
 use plait_core::serving::{HostedLinkSample, HostedProbeEndpoint};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{RwLock, Semaphore};
@@ -20,7 +22,70 @@ const SNAPSHOT_BYTES: usize = 64 << 10;
 const PROBE_BYTES: usize = 1 << 20;
 const CHUNK: usize = 32 << 10;
 
-pub(crate) type Samples = Arc<RwLock<Vec<HostedLinkSample>>>;
+static NEXT_SAMPLE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) type Samples = Arc<RwLock<Vec<RecordedSample>>>;
+
+pub(crate) struct RecordedSample {
+    pub(crate) sample: HostedLinkSample,
+    sampled_at: Instant,
+    revision: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SnapshotSample {
+    #[serde(flatten)]
+    sample: HostedLinkSample,
+    #[serde(default)]
+    timing: Option<SampleTiming>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SampleTiming {
+    age_ms: u64,
+    revision: u64,
+}
+
+pub(crate) struct ObservedSample {
+    pub(crate) sample: HostedLinkSample,
+    pub(crate) observer_sampled_at_ms: u64,
+    pub(crate) revision: u64,
+}
+
+impl RecordedSample {
+    fn snapshot(&self) -> SnapshotSample {
+        SnapshotSample {
+            sample: self.sample,
+            timing: Some(SampleTiming {
+                age_ms: duration_ms(self.sampled_at.elapsed()),
+                revision: self.revision,
+            }),
+        }
+    }
+}
+
+impl SnapshotSample {
+    fn observe(self, now: u64, round_trip: Duration) -> Option<ObservedSample> {
+        let (observer_sampled_at_ms, revision) = match self.timing {
+            Some(timing) => {
+                // Use the full snapshot round trip as an upper bound on transit age.
+                let sampled_at_ms =
+                    now.checked_sub(timing.age_ms.saturating_add(duration_ms(round_trip)))?;
+                (sampled_at_ms, timing.revision)
+            }
+            None => (self.sample.sampled_at_ms, self.sample.sampled_at_ms),
+        };
+        Some(ObservedSample {
+            sample: self.sample,
+            observer_sampled_at_ms,
+            revision,
+        })
+    }
+}
+
+fn duration_ms(value: Duration) -> u64 {
+    u64::try_from(value.as_millis()).unwrap_or(u64::MAX)
+}
 
 pub(crate) async fn serve(
     listener: TcpListener,
@@ -55,7 +120,13 @@ async fn handle(mut stream: TcpStream, session: NodeId, samples: Samples) -> io:
             stream.write_u8(1).await?;
         }
         SNAPSHOT => {
-            let report = serde_json::to_vec(&*samples.read().await)?;
+            let records: Vec<_> = samples
+                .read()
+                .await
+                .iter()
+                .map(RecordedSample::snapshot)
+                .collect();
+            let report = serde_json::to_vec(&records)?;
             if report.len() > SNAPSHOT_BYTES {
                 return Err(io::Error::other("hosted link snapshot is too large"));
             }
@@ -76,7 +147,7 @@ async fn handle(mut stream: TcpStream, session: NodeId, samples: Samples) -> io:
 pub(crate) async fn measure(
     local_ip: IpAddr,
     target: HostedProbeEndpoint,
-) -> io::Result<HostedLinkSample> {
+) -> io::Result<RecordedSample> {
     tokio::time::timeout(TIMEOUT, async {
         let socket = if local_ip.is_ipv4() {
             TcpSocket::new_v4()?
@@ -104,12 +175,16 @@ pub(crate) async fn measure(
             ));
         }
         let rate = PROBE_BYTES as u128 * 1_000_000_000 / start.elapsed().as_nanos().max(1);
-        Ok(HostedLinkSample {
-            target: target.host,
-            target_session: target.session,
-            sampled_at_ms: now_ms()?,
-            bytes_per_second: u64::try_from(rate).unwrap_or(u64::MAX).max(1),
-            rtt_ns,
+        Ok(RecordedSample {
+            sample: HostedLinkSample {
+                target: target.host,
+                target_session: target.session,
+                sampled_at_ms: now_ms()?,
+                bytes_per_second: u64::try_from(rate).unwrap_or(u64::MAX).max(1),
+                rtt_ns,
+            },
+            sampled_at: Instant::now(),
+            revision: NEXT_SAMPLE.fetch_add(1, Ordering::Relaxed),
         })
     })
     .await?
@@ -119,6 +194,17 @@ pub(crate) async fn collect(
     endpoints: Vec<HostedProbeEndpoint>,
     sources: Option<&BTreeSet<NodeId>>,
 ) -> BTreeMap<(NodeId, NodeId), HostedLinkSample> {
+    collect_observed(endpoints, sources)
+        .await
+        .into_iter()
+        .map(|(path, observed)| (path, observed.sample))
+        .collect()
+}
+
+pub(crate) async fn collect_observed(
+    endpoints: Vec<HostedProbeEndpoint>,
+    sources: Option<&BTreeSet<NodeId>>,
+) -> BTreeMap<(NodeId, NodeId), ObservedSample> {
     let sessions: BTreeMap<_, _> = endpoints
         .iter()
         .map(|entry| (entry.host, entry.session))
@@ -136,11 +222,12 @@ pub(crate) async fn collect(
     let mut links = BTreeMap::new();
     while let Some(result) = requests.join_next().await {
         if let Ok(Ok((source, samples))) = result {
-            for sample in samples {
+            for observed in samples {
+                let sample = &observed.sample;
                 if sample.target != source
                     && sessions.get(&sample.target) == Some(&sample.target_session)
                 {
-                    links.insert((source, sample.target), sample);
+                    links.insert((source, sample.target), observed);
                 }
             }
         }
@@ -148,7 +235,8 @@ pub(crate) async fn collect(
     links
 }
 
-async fn snapshot(endpoint: HostedProbeEndpoint) -> io::Result<Vec<HostedLinkSample>> {
+async fn snapshot(endpoint: HostedProbeEndpoint) -> io::Result<Vec<ObservedSample>> {
+    let started = Instant::now();
     let mut stream = TcpStream::connect(endpoint.address).await?;
     stream.write_all(SNAPSHOT).await?;
     check_session(&mut stream, endpoint.session).await?;
@@ -161,7 +249,13 @@ async fn snapshot(endpoint: HostedProbeEndpoint) -> io::Result<Vec<HostedLinkSam
     }
     let mut data = vec![0; len];
     stream.read_exact(&mut data).await?;
-    Ok(serde_json::from_slice(&data)?)
+    let samples: Vec<SnapshotSample> = serde_json::from_slice(&data)?;
+    let round_trip = started.elapsed();
+    let now = now_ms()?;
+    Ok(samples
+        .into_iter()
+        .filter_map(|sample| sample.observe(now, round_trip))
+        .collect())
 }
 
 async fn check_session(stream: &mut TcpStream, expected: NodeId) -> io::Result<()> {
@@ -181,4 +275,56 @@ pub(crate) fn now_ms() -> io::Result<u64> {
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
     u64::try_from(elapsed.as_millis()).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source_sample() -> HostedLinkSample {
+        HostedLinkSample {
+            target: NodeId::derive("target"),
+            target_session: NodeId::derive("target-session"),
+            sampled_at_ms: 1_000,
+            bytes_per_second: 2 << 20,
+            rtt_ns: 200_000,
+        }
+    }
+
+    #[test]
+    fn probe_age_survives_clock_skew_and_keeps_the_source_revision() {
+        let sample = source_sample();
+        let encoded = serde_json::to_vec(&SnapshotSample {
+            sample,
+            timing: Some(SampleTiming {
+                age_ms: 100,
+                revision: 7,
+            }),
+        })
+        .unwrap();
+        let older_reader: HostedLinkSample = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(older_reader, sample);
+        let observed = |now| {
+            let reading: SnapshotSample = serde_json::from_slice(&encoded).unwrap();
+            reading.observe(now, Duration::from_millis(40)).unwrap()
+        };
+        let first = observed(157_000);
+        let second = observed(157_015);
+        assert_eq!(first.observer_sampled_at_ms, 156_860);
+        assert_eq!(second.observer_sampled_at_ms, 156_875);
+        assert_eq!(first.sample, sample);
+        assert_eq!(first.revision, 7);
+        assert_eq!(first.revision, second.revision);
+    }
+
+    #[test]
+    fn legacy_snapshot_retains_the_source_timestamp() {
+        let sample = source_sample();
+        let encoded = serde_json::to_vec(&sample).unwrap();
+        let reading: SnapshotSample = serde_json::from_slice(&encoded).unwrap();
+        let observed = reading.observe(157_000, Duration::from_millis(40)).unwrap();
+        assert_eq!(observed.sample, sample);
+        assert_eq!(observed.observer_sampled_at_ms, sample.sampled_at_ms);
+        assert_eq!(observed.revision, sample.sampled_at_ms);
+    }
 }

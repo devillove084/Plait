@@ -139,7 +139,8 @@ async fn sample_directory(
             *host != local.host && endpoint.address.is_ipv4() == local.address.is_ipv4()
         })
         .collect();
-    samples.write().await.retain(|sample| {
+    samples.write().await.retain(|entry| {
+        let sample = &entry.sample;
         targets
             .get(&sample.target)
             .is_some_and(|target| target.session == sample.target_session)
@@ -147,7 +148,7 @@ async fn sample_directory(
     for target in targets.into_values() {
         let sample = hosted_probe::measure(local.address.ip(), target).await;
         let mut current = samples.write().await;
-        current.retain(|entry| entry.target != target.host);
+        current.retain(|entry| entry.sample.target != target.host);
         if let Ok(sample) = sample {
             current.push(sample);
         }

@@ -18,7 +18,7 @@ use serde::Deserialize;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval};
 
-use crate::group_plan::{Snapshot, collect_links};
+use crate::group_plan::{LinkObservation, Snapshot, collect_link_observations};
 use crate::tensor_cli::control::{ControlPeers, GroupControl};
 
 #[derive(Deserialize)]
@@ -149,15 +149,28 @@ struct Proposal {
 
 struct LinkReading {
     registrations: (ProbeRegistration, ProbeRegistration),
-    sampled_at_ms: u64,
+    sample_revision: u64,
 }
 
 type LinkWindow = BTreeMap<(NodeId, NodeId), LinkReading>;
 
-fn link_window(samples: &[DirectedLink], probes: &[ProbeRegistration]) -> io::Result<LinkWindow> {
+fn link_window(
+    samples: &[DirectedLink],
+    probes: &[ProbeRegistration],
+    observations: &[LinkObservation],
+) -> io::Result<LinkWindow> {
     let by_host: BTreeMap<_, _> = probes
         .iter()
         .map(|probe| (probe.endpoint.host, *probe))
+        .collect();
+    let revisions: BTreeMap<_, _> = observations
+        .iter()
+        .map(|entry| {
+            (
+                (entry.link.source, entry.link.target),
+                entry.sample_revision,
+            )
+        })
         .collect();
     samples
         .iter()
@@ -168,11 +181,15 @@ fn link_window(samples: &[DirectedLink], probes: &[ProbeRegistration]) -> io::Re
                     .copied()
                     .ok_or_else(|| io::Error::other("priced link has no registered probe endpoint"))
             };
+            let path = (sample.source, sample.target);
+            let sample_revision = *revisions
+                .get(&path)
+                .ok_or_else(|| io::Error::other("priced link has no sample revision"))?;
             Ok((
-                (sample.source, sample.target),
+                path,
                 LinkReading {
                     registrations: (registration(sample.source)?, registration(sample.target)?),
-                    sampled_at_ms: sample.sampled_at_ms,
+                    sample_revision,
                 },
             ))
         })
@@ -206,7 +223,7 @@ impl Replan {
             if last
                 .links
                 .iter()
-                .any(|(path, reading)| links[path].sampled_at_ms <= reading.sampled_at_ms)
+                .any(|(path, reading)| links[path].sample_revision <= reading.sample_revision)
             {
                 return false;
             }
@@ -251,7 +268,7 @@ impl Replan {
                 };
                 snapshot.active_recipe = recipe.recipe;
             }
-            let (links, probes) = if !policy.workload.needs_links() {
+            let (observations, probes) = if !policy.workload.needs_links() {
                 (Vec::new(), None)
             } else {
                 let GroupReply::LinkProbes(mut probes) =
@@ -260,8 +277,9 @@ impl Replan {
                     return Err(io::Error::other("expected link probe directory"));
                 };
                 snapshot.restrict_probes(&mut probes);
-                (collect_links(&probes).await, Some(probes))
+                (collect_link_observations(&probes).await, Some(probes))
             };
+            let links: Vec<_> = observations.iter().map(|entry| entry.link).collect();
             let Decision::Prepare {
                 resources,
                 incumbent,
@@ -284,7 +302,11 @@ impl Replan {
                 recipe,
                 resources,
             };
-            let observed = link_window(&link_samples, probes.as_deref().unwrap_or_default())?;
+            let observed = link_window(
+                &link_samples,
+                probes.as_deref().unwrap_or_default(),
+                &observations,
+            )?;
             if !self.confirm(&proposed, observed, samples) {
                 return Ok(None);
             }
@@ -373,17 +395,24 @@ mod tests {
                 address: "127.0.0.1:1234".parse().unwrap(),
             },
         });
-        let sample = |source, target, sampled_at_ms| DirectedLink {
-            source,
-            target,
-            sampled_at_ms,
-            bytes_per_second: 1,
-            rtt_ns: 1,
+        let sample = |source, target, sampled_at_ms, sample_revision| LinkObservation {
+            link: DirectedLink {
+                source,
+                target,
+                sampled_at_ms,
+                bytes_per_second: 1,
+                rtt_ns: 1,
+            },
+            sample_revision,
         };
         let mut replan = Replan::default();
         let proposed = proposal();
+        let mut read_at = 0;
         let mut confirm = |first, second, probes: &[ProbeRegistration]| {
-            let window = link_window(&[sample(a, b, first), sample(b, a, second)], probes).unwrap();
+            read_at += 1;
+            let seen = [sample(a, b, read_at, first), sample(b, a, read_at, second)];
+            let window =
+                link_window(&seen.each_ref().map(|entry| entry.link), probes, &seen).unwrap();
             replan.confirm(&proposed, window, 3)
         };
         assert!(!confirm(10, 11, &probes));

@@ -642,13 +642,19 @@ targets through the replicated directory. A probe sends 1 MiB per target on a
 ten-second interval and records throughput and RTT in the sending direction.
 Durable voters recover the directory from their journals. Samples remain in
 memory and are rebuilt after restart. A `links` request to `plait-node group` returns
-the directory and the available samples. Sample timestamps use the probe
-host's wall clock. Keep host clocks synchronized for `max_link_age_ms` checks.
+the directory and available samples. Each updated probe reports the time since
+measurement from its monotonic clock. The caller estimates `sampled_at_ms`
+with that age and the snapshot round trip, so the freshness check tolerates
+wall-clock differences between hosts. Older probes supply their original
+Unix timestamps and still require synchronized host clocks.
 
 The planner checks the source session when it requests samples and compares
 the reported target session against the directory. When a probe is replaced,
 samples for its old session are excluded. The ordered reservation checks the
 registration revisions again in case they change after the planner reads them.
+Stable replanning counts advancing sample revisions within the same probe
+session. Reading a measurement again can change its estimated timestamp
+without counting as a new observation.
 
 ### Bootstrap from vLLM
 
