@@ -49,6 +49,7 @@ pub const NCCL_UNHANDLED_CUDA_ERROR: NcclResult = 1;
 pub const NCCL_INVALID_ARGUMENT: NcclResult = 2;
 pub const NCCL_INVALID_USAGE: NcclResult = 3;
 pub const NCCL_UNSUPPORTED: NcclResult = 4;
+pub const NCCL_REMOTE_ERROR: NcclResult = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -999,6 +1000,7 @@ pub extern "C" fn ncclGetErrorString(result: NcclResult) -> *const i8 {
         NCCL_INVALID_ARGUMENT => "invalid argument",
         NCCL_INVALID_USAGE => "invalid usage",
         NCCL_UNSUPPORTED => "unsupported by Plait backend",
+        NCCL_REMOTE_ERROR => "peer communicator has failed or closed",
         _ => "unknown NCCL error",
     };
     static STRINGS: OnceLock<Mutex<HashMap<i32, CString>>> = OnceLock::new();
@@ -1299,6 +1301,25 @@ pub extern "C" fn ncclCommDestroy(comm: *mut Comm) -> NcclResult {
 #[unsafe(no_mangle)]
 pub extern "C" fn ncclCommAbort(comm: *mut Comm) -> NcclResult {
     ncclCommDestroy(comm)
+}
+
+/// Query whether a peer communicator has entered its terminal failure state.
+///
+/// Legacy host-staged operations report transport errors in the calling thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn ncclCommGetAsyncError(comm: *const Comm, status: *mut NcclResult) -> NcclResult {
+    if comm.is_null() || status.is_null() {
+        return NCCL_INVALID_ARGUMENT;
+    }
+    let failed = unsafe { &*comm }.peers_failed() == Some(true);
+    unsafe {
+        status.write(if failed {
+            NCCL_REMOTE_ERROR
+        } else {
+            NCCL_SUCCESS
+        });
+    }
+    NCCL_SUCCESS
 }
 
 #[unsafe(no_mangle)]

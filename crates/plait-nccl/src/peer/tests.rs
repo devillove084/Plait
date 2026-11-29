@@ -8,8 +8,9 @@ use crate::native::{
     plaitPeerRequestDestroy, plaitPeerRequestTest, plaitPeerRequestWait,
 };
 use crate::{
-    Comm, DeviceRuntime, NCCL_INVALID_ARGUMENT, NCCL_SUCCESS, RanklessComm, Transport,
-    ncclAllGather, ncclAllReduce, ncclBroadcast, ncclRecv, ncclReduce, ncclReduceScatter, ncclSend,
+    Comm, DeviceRuntime, NCCL_INVALID_ARGUMENT, NCCL_REMOTE_ERROR, NCCL_SUCCESS, RanklessComm,
+    Transport, ncclAllGather, ncclAllReduce, ncclBroadcast, ncclCommGetAsyncError, ncclRecv,
+    ncclReduce, ncclReduceScatter, ncclSend,
 };
 use std::ffi::c_void;
 use std::sync::atomic::AtomicUsize;
@@ -1022,6 +1023,12 @@ fn cancel_wakes_an_active_peer_call_and_rejects_reuse() {
     let mut peers = rankless_comms(version, &devices, None);
     let idle = peers.pop().unwrap();
     let waiting = peers.pop().unwrap();
+    let mut status = -1;
+    assert_eq!(
+        ncclCommGetAsyncError(waiting.as_ptr(), &mut status),
+        NCCL_SUCCESS
+    );
+    assert_eq!(status, NCCL_SUCCESS);
     let Transport::Peers(remote) = &idle.transport else {
         unreachable!()
     };
@@ -1041,6 +1048,11 @@ fn cancel_wakes_an_active_peer_call_and_rejects_reuse() {
         assert_eq!(waiting.peers_failed(), Some(true));
         call.join().unwrap();
     });
+    assert_eq!(
+        ncclCommGetAsyncError(waiting.as_ptr(), &mut status),
+        NCCL_SUCCESS
+    );
+    assert_eq!(status, NCCL_REMOTE_ERROR);
     let mut output = -1;
     assert_ne!(all_reduce_i32(&waiting, 1, &mut output), NCCL_SUCCESS);
     assert_eq!(output, -1);
