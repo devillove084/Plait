@@ -35,6 +35,13 @@ local slot, EP crosses replicas within one pipeline stage, and every
 participant agrees on the transposed DCP order. Run
 `tlc -deadlock -config specs/PlaitExpertPeerAxes.cfg specs/PlaitExpertPeerAxes.tla`.
 
+The [dense MLA context gather model](PlaitContextPrefixGather.tla) checks
+2,592 combinations of prefix lengths and interleave sizes. Both PCP
+participants derive equal DCP rounds. Every aligned window fits its
+padded per-slot shard, and trimming the gathered rows preserves each
+query's exact prefix. Setting `SharedPlan = FALSE` violates
+`SharedRounds`.
+
 ## Symbolic proof results
 
 TLAPS `e4d66f4` reran both proof modules in strict mode against release
