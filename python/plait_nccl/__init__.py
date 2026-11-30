@@ -123,6 +123,9 @@ class CommHandle:
     def all_gather(self, send: int, recv: int, count: int, dtype: int, stream: int = 0) -> int:
         return self._handle.all_gather(send, recv, count, dtype, stream)
 
+    def all_to_all(self, send: int, recv: int, count: int, dtype: int, stream: int = 0) -> int:
+        return self._handle.all_to_all(send, recv, count, dtype, stream)
+
     def try_all_gather(
         self, send: int, count: int, dtype: int, stream: int = 0
     ) -> PeerRequest | None:
@@ -404,6 +407,9 @@ class NCCLLibrary:
 
     def ncclAllGather(self, sendbuff, recvbuff, count: int, datatype: int, comm: CommHandle, stream) -> None:
         _check(comm.all_gather(_ptr(sendbuff), _ptr(recvbuff), count, datatype, _ptr(stream)))
+
+    def ncclAlltoAll(self, sendbuff, recvbuff, count: int, datatype: int, comm: CommHandle, stream) -> None:
+        _check(comm.all_to_all(_ptr(sendbuff), _ptr(recvbuff), count, datatype, _ptr(stream)))
 
     def ncclReduceScatter(self, sendbuff, recvbuff, count: int, datatype: int, op: int, comm: CommHandle, stream) -> None:
         _check(comm.reduce_scatter(_ptr(sendbuff), _ptr(recvbuff), count, datatype, op, _ptr(stream)))

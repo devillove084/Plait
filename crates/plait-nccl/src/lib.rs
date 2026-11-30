@@ -2591,6 +2591,28 @@ impl CommHandle {
         })
     }
 
+    #[pyo3(signature = (send, recv, count, dtype, stream=0))]
+    fn all_to_all(
+        &self,
+        py: Python<'_>,
+        send: u64,
+        recv: u64,
+        count: usize,
+        dtype: i32,
+        stream: u64,
+    ) -> i32 {
+        self.call(py, |ptr| {
+            ncclAlltoAll(
+                send as *const std::ffi::c_void,
+                recv as *mut std::ffi::c_void,
+                count,
+                dtype,
+                ptr,
+                stream as *mut std::ffi::c_void,
+            )
+        })
+    }
+
     #[pyo3(signature = (send, recv, count, dtype, root, stream=0))]
     #[allow(clippy::too_many_arguments)]
     fn broadcast(
