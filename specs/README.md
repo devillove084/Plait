@@ -62,6 +62,17 @@ gates used in this experiment.
 [Runtime](../crates/plait-fabric/src/serving/peer_group.rs) ·
 [vLLM launcher](https://github.com/devillove084/vllm/blob/26854275e/vllm/entrypoints/serve/plait_deploy.py)
 
+The [planned layout reuse model](PlaitPlannedLayoutReuse.tla) follows
+TP2 × PP2 → TP1 × PP4 → TP2 × PP2 on the same four devices. `Drain`
+starts retirement, the API fence closes admission, and the engine pauses
+after its admitted stream ends. The launcher verifies process exit before
+returning the exact grants. The driver waits for all four returns before
+preparing a successor and warms its HTTP endpoint before activation.
+TLC checked 249 distinct states and eventual completion under fair delivery
+of the modeled actions. Disabling the drain, verified exit, exact grant,
+or activation guard produces a safety counterexample. Run
+`tlc -deadlock -config specs/PlaitPlannedLayoutReuse.cfg specs/PlaitPlannedLayoutReuse.tla`.
+
 ## Symbolic proof results
 
 TLAPS `e4d66f4` reran both proof modules in strict mode against release
