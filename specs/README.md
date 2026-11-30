@@ -42,6 +42,26 @@ padded per-slot shard, and trimming the gathered rows preserves each
 query's exact prefix. Setting `SharedPlan = FALSE` violates
 `SharedRounds`.
 
+The [cold survivor rebuild](PlaitColdSurvivorRebuild.tla) checks the
+six-device case with no unused device in the pool. One of the four
+devices in the affected group can fail. The driver waits for its old
+version to retire, binds the three survivors to distinct pipeline
+stages, and publishes only after worker readiness and engine warmup.
+The two healthy devices retain their grants and their in-flight
+request can finish. TLC 2.19 exhausted 618 states and checked eventual
+recovery under fair delivery of stop, release, readiness, and warmup
+events. Turning off any of the five guards in the
+[configuration](PlaitColdSurvivorRebuild.cfg) produced a safety
+counterexample.
+
+`ReportWorkerUnavailable`, `release_peer_worker`, and
+`activate_peer_group` correspond to the runtime grant transitions.
+The vLLM launcher waits for the old process group to exit before
+returning grants. The driver supplies the full-retirement and warmup
+gates used in this experiment.
+[Runtime](../crates/plait-fabric/src/serving/peer_group.rs) ·
+[vLLM launcher](https://github.com/devillove084/vllm/blob/26854275e/vllm/entrypoints/serve/plait_deploy.py)
+
 ## Symbolic proof results
 
 TLAPS `e4d66f4` reran both proof modules in strict mode against release
