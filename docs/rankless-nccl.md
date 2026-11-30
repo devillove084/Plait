@@ -504,6 +504,12 @@ checks both advertised memory and allocatable bytes, then records the selected
 slot's requirement in each `WorkerDemand`. An incumbent is comparable when
 its committed reservations cover its recipe's demands in that same order.
 
+Set `workers_per_host_multiple` when one replica must fit on one host. For
+example, a MoE recipe with two TP2 replicas has four worker slots and a host
+multiple of two. The planner searches for two hosts with two slots each or
+one host with four slots. Host memory and device budgets apply to every
+candidate.
+
 ```json
 [
   {

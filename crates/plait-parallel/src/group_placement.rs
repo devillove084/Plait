@@ -45,6 +45,8 @@ pub struct Recipe {
     pub work: Vec<u64>,
     /// Per-slot reservation in the same device order as `work`.
     pub device_bytes_by_slot: Option<Vec<u64>>,
+    /// Require hosts to contribute complete blocks of adjacent worker slots.
+    pub workers_per_host_multiple: Option<NonZeroUsize>,
     pub compute: ComputeOrder,
     pub communication: Communication,
 }
@@ -83,6 +85,10 @@ impl Recipe {
 
     fn matches_binding(&self, id: NodeId) -> bool {
         self.binding_id() == id || self.legacy_binding_id() == id
+    }
+
+    fn host_multiple(&self) -> usize {
+        self.workers_per_host_multiple.map_or(1, NonZeroUsize::get)
     }
 
     fn compute_ns(&self, workers: &[Worker], first_slot: usize) -> Option<u64> {
@@ -271,6 +277,7 @@ impl Workload {
                 || !bindings.insert(binding)
                 || (legacy != binding && !bindings.insert(legacy))
                 || !self.widths.iter().any(|&item| item as usize == width)
+                || !width.is_multiple_of(recipe.host_multiple())
                 || recipe.work.iter().all(|&work| work == 0)
                 || recipe
                     .device_bytes_by_slot
@@ -617,37 +624,44 @@ pub fn select_with_recipes(
         samples: &model.links,
         observed: Some(&mut observed),
     };
-    let incumbent = if let Some((version, workers)) = model.incumbent(inventory, &eligible, &widths)
-    {
-        let recipe = active_recipe
-            .map(|id| {
-                workload
-                    .recipes
-                    .iter()
-                    .find(|profile| {
-                        profile.matches_binding(id) && profile.work.len() == workers.len()
-                    })
-                    .ok_or("active group recipe is missing from the workload policy")
-            })
-            .transpose()?;
-        if workers
-            .iter()
-            .enumerate()
-            .all(|(slot, worker)| worker.device_bytes >= workload.device_demand(recipe, slot))
-        {
-            if workers.iter().any(|worker| worker.compute_rate.is_none()) {
-                return Ok(Decision::AwaitComputeRates(version));
+    let incumbent =
+        if let Some((version, workers)) = model.incumbent(inventory, &eligible, &widths) {
+            let recipe = active_recipe
+                .map(|id| {
+                    workload
+                        .recipes
+                        .iter()
+                        .find(|profile| {
+                            profile.matches_binding(id) && profile.work.len() == workers.len()
+                        })
+                        .ok_or("active group recipe is missing from the workload policy")
+                })
+                .transpose()?;
+            let whole_host_blocks = recipe.is_none_or(|recipe| {
+                let multiple = recipe.host_multiple();
+                multiple == 1
+                    || count_hosts(&workers)
+                        .values()
+                        .all(|&count| count.is_multiple_of(multiple))
+            });
+            if whole_host_blocks
+                && workers.iter().enumerate().all(|(slot, worker)| {
+                    worker.device_bytes >= workload.device_demand(recipe, slot)
+                })
+            {
+                if workers.iter().any(|worker| worker.compute_rate.is_none()) {
+                    return Ok(Decision::AwaitComputeRates(version));
+                }
+                let Some(cost) = model.cost_using(&workers, recipe, &mut network) else {
+                    return Ok(Decision::AwaitLinks(version));
+                };
+                Some((version, cost))
+            } else {
+                None
             }
-            let Some(cost) = model.cost_using(&workers, recipe, &mut network) else {
-                return Ok(Decision::AwaitLinks(version));
-            };
-            Some((version, cost))
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
     let mut available: BTreeMap<NodeId, Vec<Worker>> = BTreeMap::new();
     for (worker, entry) in eligible.values() {
         if entry.grant.is_none() && worker.compute_rate.is_some() {
@@ -829,6 +843,7 @@ impl<'a> Model<'a> {
         alternatives: bool,
     ) -> Vec<Candidate> {
         let max_width = *widths.last().expect("nonempty widths");
+        let host_multiple = recipe.map_or(1, Recipe::host_multiple);
         let mut states = BTreeMap::from([(
             0,
             vec![Candidate {
@@ -894,7 +909,11 @@ impl<'a> Model<'a> {
                     &uniform_choices[..slots]
                 };
                 for candidate in candidates {
-                    for choices in by_count {
+                    for choices in by_count
+                        .iter()
+                        .skip(host_multiple - 1)
+                        .step_by(host_multiple)
+                    {
                         for workers in choices {
                             let mut devices = candidate.workers.clone();
                             devices.extend_from_slice(workers);
@@ -1467,6 +1486,7 @@ mod tests {
             id: NodeId::derive("two tensor stages"),
             work: vec![1_000_000; 4],
             device_bytes_by_slot: None,
+            workers_per_host_multiple: None,
             compute: ComputeOrder::Pipeline,
             communication: Communication::TensorPipeline {
                 tensor_parallel: NonZeroUsize::new(2).unwrap(),
@@ -1899,6 +1919,61 @@ mod tests {
     }
 
     #[test]
+    fn complete_host_blocks_exclude_faster_split_replica_placements() {
+        let [a, b, c] = [1, 2, 3].map(host);
+        let inventory = PlacementInventory {
+            group: test_group(),
+            latest: None,
+            active: None,
+            hosts: [a, b, c]
+                .into_iter()
+                .map(|host| PlacementHost {
+                    host,
+                    capacity: memory(32, 16),
+                    reserved: HostMemory::default(),
+                    eligible: true,
+                })
+                .collect(),
+            workers: vec![
+                worker(a, 0, 10_000_000_000),
+                worker(a, 1, 10_000_000_000),
+                worker(a, 2, 10_000_000_000),
+                worker(b, 0, 1_000_000_000),
+                worker(b, 1, 1_000_000_000),
+                worker(c, 0, 10_000_000_000),
+            ],
+        };
+        let mut workload = workload();
+        workload.widths = vec![4];
+        workload.recipes = vec![Recipe {
+            id: NodeId::derive("two complete replicas"),
+            work: vec![1_000_000; 4],
+            device_bytes_by_slot: None,
+            workers_per_host_multiple: None,
+            compute: ComputeOrder::Sequential,
+            communication: Communication::Directed { edges: Vec::new() },
+        }];
+        let workers = |workload: &Workload| {
+            let Decision::Prepare { resources, .. } =
+                select(&inventory, workload, &[], 55).unwrap()
+            else {
+                panic!("expected four available devices");
+            };
+            resources.workers
+        };
+        assert!(workers(&workload).contains_key(&DeviceId::new(c, 0)));
+        workload.recipes[0].workers_per_host_multiple = NonZeroUsize::new(2);
+        assert!(workers(&workload).keys().copied().eq([
+            DeviceId::new(a, 0),
+            DeviceId::new(a, 1),
+            DeviceId::new(b, 0),
+            DeviceId::new(b, 1),
+        ]));
+        workload.recipes[0].workers_per_host_multiple = NonZeroUsize::new(3);
+        assert!(workload.validate(false).is_err());
+    }
+
+    #[test]
     fn slot_memory_is_bound_to_the_selected_and_incumbent_devices() {
         let [a, b] = [1, 2].map(host);
         let mut light = worker(a, 0, 2_000_000_000);
@@ -1931,6 +2006,7 @@ mod tests {
             id: recipe,
             work: vec![1_000_000, 100_000_000],
             device_bytes_by_slot: Some(vec![8, 24]),
+            workers_per_host_multiple: None,
             compute: ComputeOrder::Parallel,
             communication: Communication::Directed { edges: Vec::new() },
         }];
@@ -2082,6 +2158,7 @@ mod tests {
             id: recipe,
             work: vec![1_000_000, 100_000_000],
             device_bytes_by_slot: None,
+            workers_per_host_multiple: None,
             compute: ComputeOrder::Parallel,
             communication: Communication::PeerAllReduce {
                 replicated_egress_bytes: None,
@@ -2167,6 +2244,7 @@ mod tests {
                 id: parallel,
                 work: vec![100_000_000; 2],
                 device_bytes_by_slot: None,
+                workers_per_host_multiple: None,
                 compute: ComputeOrder::Parallel,
                 communication: Communication::PeerAllReduce {
                     replicated_egress_bytes: None,
@@ -2181,6 +2259,7 @@ mod tests {
                 id: sequential,
                 work: vec![150_000_000, 50_000_000],
                 device_bytes_by_slot: None,
+                workers_per_host_multiple: None,
                 compute: ComputeOrder::Sequential,
                 communication: Communication::Directed {
                     edges: vec![Exchange {
@@ -2331,6 +2410,7 @@ mod tests {
                 id,
                 work: vec![10; 3],
                 device_bytes_by_slot: None,
+                workers_per_host_multiple: None,
                 compute: ComputeOrder::Parallel,
                 communication: Communication::PeerAllReduce {
                     calls: vec![AllReduceCalls {
