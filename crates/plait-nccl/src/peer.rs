@@ -934,6 +934,25 @@ impl PeerGroup {
     }
 
     pub fn send(self: &Arc<Self>, peer: usize, dtype: DataType, input: Vec<u8>) -> io::Result<()> {
+        self.send_with_credit(peer, dtype, input, false)
+    }
+
+    pub(crate) fn send_grouped(
+        self: &Arc<Self>,
+        peer: usize,
+        dtype: DataType,
+        input: Vec<u8>,
+    ) -> io::Result<()> {
+        self.send_with_credit(peer, dtype, input, true)
+    }
+
+    fn send_with_credit(
+        self: &Arc<Self>,
+        peer: usize,
+        dtype: DataType,
+        input: Vec<u8>,
+        wait: bool,
+    ) -> io::Result<()> {
         self.live()?;
         let link = self.link(peer);
         let mut queue = link.direct_write.lock().unwrap();
@@ -959,14 +978,20 @@ impl PeerGroup {
                 })?;
             *queue = Some(send);
         }
-        let result = queue
-            .as_ref()
-            .unwrap()
-            .try_send(DirectMessage {
-                dtype,
-                payload: input,
-            })
-            .map_err(|error| io::Error::other(format!("peer send queue: {error}")));
+        let sender = queue.as_ref().unwrap();
+        let message = DirectMessage {
+            dtype,
+            payload: input,
+        };
+        let result = if wait {
+            sender
+                .send(message)
+                .map_err(|error| io::Error::other(format!("peer send queue: {error}")))
+        } else {
+            sender
+                .try_send(message)
+                .map_err(|error| io::Error::other(format!("peer send queue: {error}")))
+        };
         if result.is_err() {
             self.fail(GroupFault::Transport);
         }

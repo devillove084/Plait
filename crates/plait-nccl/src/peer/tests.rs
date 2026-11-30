@@ -8,9 +8,10 @@ use crate::native::{
     plaitPeerRequestDestroy, plaitPeerRequestTest, plaitPeerRequestWait,
 };
 use crate::{
-    Comm, DeviceRuntime, NCCL_INVALID_ARGUMENT, NCCL_REMOTE_ERROR, NCCL_SUCCESS, RanklessComm,
-    Transport, ncclAllGather, ncclAllReduce, ncclBroadcast, ncclCommGetAsyncError, ncclRecv,
-    ncclReduce, ncclReduceScatter, ncclSend,
+    Comm, DeviceRuntime, NCCL_INVALID_ARGUMENT, NCCL_INVALID_USAGE, NCCL_REMOTE_ERROR,
+    NCCL_SUCCESS, RanklessComm, Transport, ncclAllGather, ncclAllReduce, ncclAlltoAll,
+    ncclBroadcast, ncclCommGetAsyncError, ncclGroupEnd, ncclGroupStart, ncclRecv, ncclReduce,
+    ncclReduceScatter, ncclSend,
 };
 use std::ffi::c_void;
 use std::sync::atomic::AtomicUsize;
@@ -1056,6 +1057,99 @@ fn cancel_wakes_an_active_peer_call_and_rejects_reuse() {
     let mut output = -1;
     assert_ne!(all_reduce_i32(&waiting, 1, &mut output), NCCL_SUCCESS);
     assert_eq!(output, -1);
+}
+
+#[test]
+fn grouped_point_to_point_transposes_self_and_remote_blocks() {
+    let version = GroupVersion {
+        group: GroupId(NodeId::derive("grouped host exchange")),
+        epoch: 1,
+    };
+    let devices = [1, 2, 3].map(|index| DeviceId::new(NodeId::from_bytes([index; 16]), 0));
+    let peers = rankless_comms(version, &devices, None);
+    let input: [[i32; 3]; 3] =
+        std::array::from_fn(|source| std::array::from_fn(|dest| (100 * source + dest) as i32));
+    let mut output = [[-1i32; 3]; 3];
+    let stream = 7 as *mut c_void;
+    assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+    assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+    for (slot, comm) in peers.iter().enumerate() {
+        for peer in [slot, (slot + 2) % 3, (slot + 1) % 3] {
+            assert_eq!(
+                ncclSend(
+                    (&input[slot][peer] as *const i32).cast(),
+                    1,
+                    DataType::Int32 as i32,
+                    peer as i32,
+                    comm.as_ptr(),
+                    stream,
+                ),
+                NCCL_SUCCESS
+            );
+            assert_eq!(
+                ncclRecv(
+                    (&mut output[slot][peer] as *mut i32).cast(),
+                    1,
+                    DataType::Int32 as i32,
+                    peer as i32,
+                    comm.as_ptr(),
+                    stream,
+                ),
+                NCCL_SUCCESS
+            );
+        }
+    }
+    assert_eq!(ncclGroupEnd(), NCCL_SUCCESS);
+    assert_eq!(output, [[-1; 3]; 3]);
+    assert_eq!(ncclGroupEnd(), NCCL_SUCCESS);
+    let transpose = std::array::from_fn(|dest| std::array::from_fn(|source| input[source][dest]));
+    assert_eq!(output, transpose);
+
+    assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+    let mut collective_output = [[-1i32; 3]; 3];
+    for (slot, comm) in peers.iter().enumerate() {
+        assert_eq!(
+            ncclAlltoAll(
+                input[slot].as_ptr().cast(),
+                collective_output[slot].as_mut_ptr().cast(),
+                1,
+                DataType::Int32 as i32,
+                comm.as_ptr(),
+                stream,
+            ),
+            NCCL_SUCCESS
+        );
+    }
+    assert_eq!(ncclGroupEnd(), NCCL_SUCCESS);
+    assert_eq!(collective_output, transpose);
+
+    let comm = peers[0].as_ptr();
+    assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+    assert_eq!(
+        ncclSend(
+            input[0].as_ptr().cast(),
+            1,
+            DataType::Int32 as i32,
+            0,
+            comm,
+            stream
+        ),
+        NCCL_SUCCESS
+    );
+    assert_eq!(
+        ncclAllReduce(
+            input[0].as_ptr().cast(),
+            output[0].as_mut_ptr().cast(),
+            1,
+            DataType::Int32 as i32,
+            ReduceOp::Sum as i32,
+            comm,
+            stream,
+        ),
+        NCCL_INVALID_USAGE
+    );
+    assert_eq!(ncclGroupEnd(), NCCL_INVALID_USAGE);
+    assert_eq!(output, transpose);
 }
 
 fn submit_i32(kind: i32, count: usize, send: &[i32], comm: &RanklessComm) -> *mut PlaitPeerRequest {

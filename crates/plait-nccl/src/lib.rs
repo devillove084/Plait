@@ -27,6 +27,7 @@ mod ipc;
 mod kernel;
 mod native;
 mod p2p;
+mod p2p_group;
 mod peer;
 mod profile;
 #[cfg(feature = "python")]
@@ -1275,6 +1276,9 @@ pub extern "C" fn ncclCommInitRank(
     id: NcclUniqueId,
     rank: i32,
 ) -> NcclResult {
+    if let Err(status) = p2p_group::before_immediate() {
+        return status;
+    }
     if comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -1292,6 +1296,7 @@ pub extern "C" fn ncclCommDestroy(comm: *mut Comm) -> NcclResult {
     if comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
+    p2p_group::forget(comm);
     unsafe {
         drop(Box::from_raw(comm));
     }
@@ -1322,13 +1327,15 @@ pub extern "C" fn ncclCommGetAsyncError(comm: *const Comm, status: *mut NcclResu
     NCCL_SUCCESS
 }
 
+/// Defer point-to-point calls on this thread until the outermost group ends.
+/// Keep their buffers, streams and communicators live until that boundary.
 #[unsafe(no_mangle)]
 pub extern "C" fn ncclGroupStart() -> NcclResult {
-    NCCL_SUCCESS
+    p2p_group::start()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ncclGroupEnd() -> NcclResult {
-    NCCL_SUCCESS
+    p2p_group::end()
 }
 
 #[unsafe(no_mangle)]
@@ -1700,6 +1707,9 @@ pub extern "C" fn ncclAllReduce(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
+    if let Err(status) = p2p_group::before_immediate() {
+        return status;
+    }
     if sendbuff.is_null() || recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -1818,6 +1828,9 @@ pub extern "C" fn ncclAllGather(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
+    if let Err(status) = p2p_group::before_immediate() {
+        return status;
+    }
     if sendbuff.is_null() || recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -1909,6 +1922,9 @@ pub extern "C" fn ncclBroadcast(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
+    if let Err(status) = p2p_group::before_immediate() {
+        return status;
+    }
     if recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -2053,6 +2069,9 @@ pub extern "C" fn ncclReduceScatter(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
+    if let Err(status) = p2p_group::before_immediate() {
+        return status;
+    }
     if sendbuff.is_null() || recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -2154,6 +2173,9 @@ pub extern "C" fn ncclReduce(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
+    if let Err(status) = p2p_group::before_immediate() {
+        return status;
+    }
     if sendbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -2231,6 +2253,18 @@ pub extern "C" fn ncclReduce(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn ncclAlltoAll(
+    sendbuff: *const std::ffi::c_void,
+    recvbuff: *mut std::ffi::c_void,
+    count: usize,
+    datatype: i32,
+    comm: *mut Comm,
+    stream: *mut std::ffi::c_void,
+) -> NcclResult {
+    p2p_group::all_to_all(sendbuff, recvbuff, count, datatype, comm, stream)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ncclSend(
     sendbuff: *const std::ffi::c_void,
     count: usize,
@@ -2239,6 +2273,9 @@ pub extern "C" fn ncclSend(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
+    if p2p_group::active() {
+        return p2p_group::send(sendbuff, count, datatype, dest, comm, stream);
+    }
     if sendbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -2284,6 +2321,9 @@ pub extern "C" fn ncclRecv(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
+    if p2p_group::active() {
+        return p2p_group::recv(recvbuff, count, datatype, src, comm, stream);
+    }
     if recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }

@@ -1,16 +1,14 @@
 //! Point-to-point messages over a rank-0 relay.
 //!
 //! NCCL's send/recv pair is not a collective: a rank may send before its peer
-//! posts the matching receive, and vLLM groups several of them behind
-//! `ncclGroupStart/End`. The relay keeps one full-duplex control channel per
-//! rank and a router thread per source, so a send never waits for the
-//! destination to enter recv. Data is host-staged, matching the rest of the
-//! portable backend; the API and ordering are the stable part.
+//! posts the matching receive. The relay keeps one full-duplex channel per
+//! rank and a router thread per source. On each destination, receive queues
+//! preserve order within each source.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -33,7 +31,7 @@ fn err(message: impl Into<String>) -> P2pError {
 }
 
 fn write_header(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     source: u32,
     destination: u32,
     bytes: usize,
@@ -48,7 +46,7 @@ fn write_header(
         .map_err(|error| err(format!("p2p header: {error}")))
 }
 
-fn read_header(stream: &mut TcpStream) -> Result<(u32, u32, usize), P2pError> {
+fn read_header(stream: &mut impl Read) -> Result<(u32, u32, usize), P2pError> {
     let mut header = [0u8; HEADER];
     stream
         .read_exact(&mut header)
@@ -67,9 +65,81 @@ fn read_header(stream: &mut TcpStream) -> Result<(u32, u32, usize), P2pError> {
 pub struct P2p {
     rank: u32,
     root: Option<Mutex<TcpStream>>,
-    peers: Arc<Mutex<Vec<Option<TcpStream>>>>,
-    inbox: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    peers: Arc<Vec<Option<RelayPeer>>>,
+    inbox: Arc<Inbox>,
     routers: Vec<JoinHandle<()>>,
+}
+
+struct RelayPeer {
+    stream: TcpStream,
+    writing: Mutex<()>,
+}
+
+impl RelayPeer {
+    fn send(&self, source: u32, destination: u32, bytes: &[u8]) -> Result<(), P2pError> {
+        let _writing = self.writing.lock().unwrap();
+        let mut stream = &self.stream;
+        write_header(&mut stream, source, destination, bytes.len())?;
+        stream
+            .write_all(bytes)
+            .map_err(|error| err(format!("p2p send: {error}")))
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    state: Mutex<InboxState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct InboxState {
+    messages: BTreeMap<u32, VecDeque<Vec<u8>>>,
+    closed: BTreeSet<u32>,
+}
+
+impl Inbox {
+    fn push(&self, source: u32, buffer: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .messages
+            .entry(source)
+            .or_default()
+            .push_back(buffer);
+        self.changed.notify_all();
+    }
+
+    fn close(&self, source: u32) {
+        self.state.lock().unwrap().closed.insert(source);
+        self.changed.notify_all();
+    }
+
+    fn take(&self, source: u32) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .unwrap()
+            .messages
+            .get_mut(&source)
+            .and_then(VecDeque::pop_front)
+    }
+
+    fn wait(&self, source: u32) -> Result<Vec<u8>, P2pError> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(buffer) = state
+                .messages
+                .get_mut(&source)
+                .and_then(VecDeque::pop_front)
+            {
+                return Ok(buffer);
+            }
+            if state.closed.contains(&source) {
+                return Err(err(format!("p2p source {source} disconnected")));
+            }
+            state = self.changed.wait(state).unwrap();
+        }
+    }
 }
 
 impl P2p {
@@ -94,19 +164,31 @@ impl P2p {
             }
             peers[peer_rank] = Some(stream);
         }
-        let peers = Arc::new(Mutex::new(peers));
-        let inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let peers: Arc<Vec<_>> = Arc::new(
+            peers
+                .into_iter()
+                .map(|peer| {
+                    peer.map(|stream| RelayPeer {
+                        stream,
+                        writing: Mutex::new(()),
+                    })
+                })
+                .collect(),
+        );
+        let inbox = Arc::new(Inbox::default());
         let mut routers = Vec::with_capacity(world.saturating_sub(1));
         for source in 1..world {
-            let source_stream = peers.lock().unwrap()[source]
+            let source_stream = peers[source]
                 .as_ref()
                 .ok_or_else(|| err("missing p2p source"))?
+                .stream
                 .try_clone()
                 .map_err(|error| err(format!("p2p clone: {error}")))?;
             let destinations = Arc::clone(&peers);
             let local_inbox = Arc::clone(&inbox);
             routers.push(thread::spawn(move || {
-                relay(source as u32, source_stream, destinations, local_inbox);
+                relay(source as u32, source_stream, &destinations, &local_inbox);
+                local_inbox.close(source as u32);
             }));
         }
         Ok(Self {
@@ -143,29 +225,23 @@ impl P2p {
         Ok(Self {
             rank,
             root: Some(Mutex::new(stream)),
-            peers: Arc::new(Mutex::new(Vec::new())),
-            inbox: Arc::new(Mutex::new(VecDeque::new())),
+            peers: Arc::new(Vec::new()),
+            inbox: Arc::new(Inbox::default()),
             routers: Vec::new(),
         })
     }
 
     pub fn send(&self, destination: u32, bytes: &[u8]) -> Result<(), P2pError> {
         if self.rank == 0 {
-            let mut peers = self.peers.lock().unwrap();
-            let stream = peers
-                .get_mut(destination as usize)
-                .and_then(Option::as_mut)
+            let peer = self
+                .peers
+                .get(destination as usize)
+                .and_then(Option::as_ref)
                 .ok_or_else(|| err("p2p destination is rank 0 or absent"))?;
-            write_header(stream, self.rank, destination, bytes.len())?;
-            stream
-                .write_all(bytes)
-                .map_err(|error| err(format!("p2p send: {error}")))?;
-            stream
-                .flush()
-                .map_err(|error| err(format!("p2p flush: {error}")))?;
+            peer.send(self.rank, destination, bytes)?;
         } else {
             let mut root = self.root.as_ref().expect("worker root").lock().unwrap();
-            write_header(&mut root, self.rank, destination, bytes.len())?;
+            write_header(&mut *root, self.rank, destination, bytes.len())?;
             root.write_all(bytes)
                 .map_err(|error| err(format!("p2p send: {error}")))?;
             root.flush()
@@ -175,36 +251,43 @@ impl P2p {
     }
 
     pub fn recv(&self, source: u32, bytes: usize) -> Result<Vec<u8>, P2pError> {
-        if self.rank == 0 {
-            loop {
-                if let Some(buffer) = self.inbox.lock().unwrap().pop_front() {
-                    return Ok(buffer);
-                }
-                thread::yield_now();
-            }
+        let buffer = if self.rank == 0 {
+            self.inbox.wait(source)?
+        } else {
+            self.recv_from_relay(source)?
+        };
+        if buffer.len() != bytes {
+            return Err(err(format!("p2p length {} != {bytes}", buffer.len())));
         }
-        let mut root = self.root.as_ref().expect("worker root").lock().unwrap();
-        let (received_source, received_destination, length) = read_header(&mut root)?;
-        if received_source != source || received_destination != self.rank {
-            return Err(err(format!(
-                "p2p unexpected message {received_source}->{received_destination}"
-            )));
-        }
-        if length != bytes {
-            return Err(err(format!("p2p length {length} != {bytes}")));
-        }
-        let mut buffer = vec![0u8; length];
-        root.read_exact(&mut buffer)
-            .map_err(|error| err(format!("p2p recv: {error}")))?;
         Ok(buffer)
+    }
+
+    fn recv_from_relay(&self, source: u32) -> Result<Vec<u8>, P2pError> {
+        let mut root = self.root.as_ref().expect("worker root").lock().unwrap();
+        if let Some(buffer) = self.inbox.take(source) {
+            return Ok(buffer);
+        }
+        loop {
+            let (sender, destination, length) = read_header(&mut *root)?;
+            if destination != self.rank {
+                return Err(err(format!("p2p unexpected destination {destination}")));
+            }
+            let mut buffer = vec![0u8; length];
+            root.read_exact(&mut buffer)
+                .map_err(|error| err(format!("p2p recv: {error}")))?;
+            if sender == source {
+                return Ok(buffer);
+            }
+            self.inbox.push(sender, buffer);
+        }
     }
 }
 
 fn relay(
     source: u32,
     mut source_stream: TcpStream,
-    destinations: Arc<Mutex<Vec<Option<TcpStream>>>>,
-    inbox: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    destinations: &[Option<RelayPeer>],
+    inbox: &Inbox,
 ) {
     loop {
         let (received_source, destination, length) = match read_header(&mut source_stream) {
@@ -219,20 +302,16 @@ fn relay(
             return;
         }
         if destination == 0 {
-            inbox.lock().unwrap().push_back(buffer);
+            inbox.push(source, buffer);
             continue;
         }
-        let mut guards = destinations.lock().unwrap();
-        let Some(stream) = guards
-            .get_mut(destination as usize)
-            .and_then(Option::as_mut)
+        let Some(peer) = destinations
+            .get(destination as usize)
+            .and_then(Option::as_ref)
         else {
             return;
         };
-        if write_header(stream, received_source, destination, buffer.len()).is_err()
-            || stream.write_all(&buffer).is_err()
-            || stream.flush().is_err()
-        {
+        if peer.send(source, destination, &buffer).is_err() {
             return;
         }
     }
@@ -244,11 +323,29 @@ impl Drop for P2p {
         if let Some(root) = &self.root {
             let _ = root.lock().unwrap().shutdown(std::net::Shutdown::Both);
         }
-        for stream in self.peers.lock().unwrap().iter_mut().flatten() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        for peer in self.peers.iter().flatten() {
+            let _ = peer.stream.shutdown(std::net::Shutdown::Both);
         }
         for router in self.routers.drain(..) {
             let _ = router.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_inbox_preserves_order_per_source() {
+        let inbox = Inbox::default();
+        inbox.push(2, vec![21]);
+        inbox.push(1, vec![11]);
+        inbox.push(2, vec![22]);
+        inbox.close(2);
+        assert_eq!(inbox.wait(1).unwrap(), [11]);
+        assert_eq!(inbox.wait(2).unwrap(), [21]);
+        assert_eq!(inbox.wait(2).unwrap(), [22]);
+        assert!(inbox.wait(2).is_err());
     }
 }

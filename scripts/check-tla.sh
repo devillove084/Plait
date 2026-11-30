@@ -69,6 +69,8 @@ tlc -deadlock -config specs/PlaitSharedHostFault.cfg specs/PlaitSharedHostFault.
 tlc -deadlock -config specs/PlaitPeerRequests.cfg specs/PlaitPeerRequests.tla
 tlc -deadlock -config specs/PlaitPeerAdmission.cfg specs/PlaitPeerAdmission.tla
 tlc -deadlock -config specs/PlaitPeerStaging.cfg specs/PlaitPeerStaging.tla
+tlc -deadlock -config specs/PlaitGroupedPointToPoint.cfg specs/PlaitGroupedPointToPoint.tla
+tlc -deadlock -config specs/PlaitGroupedPointToPointFour.cfg specs/PlaitGroupedPointToPoint.tla
 tlc -deadlock -config specs/PlaitPeerStagingGrants.cfg specs/PlaitPeerStagingGrants.tla
 tlc -deadlock -config specs/PlaitGroupManifest.cfg specs/PlaitGroupManifest.tla
 tlc -deadlock -config specs/PlaitGroupPlacement.cfg specs/PlaitGroupPlacement.tla
