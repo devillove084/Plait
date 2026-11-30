@@ -3,16 +3,11 @@
 //! Vendor libraries supply device copies and stream ordering. Collective
 //! transport and tensor representation are shared across backends.
 
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 mod host_copy;
 pub use host_copy::HostCopyRuntime;
-
-thread_local! {
-    static BOUND_CUDA_DEVICE: Cell<Option<usize>> = const { Cell::new(None) };
-}
 
 use cudarc::driver::{CudaContext, sys};
 
@@ -65,27 +60,22 @@ pub trait DeviceRuntime: Send + Sync {
 
 pub struct CudaRuntime {
     context: Arc<CudaContext>,
-    device: usize,
 }
 
 impl CudaRuntime {
     pub fn new(device: usize) -> Result<Self, BackendError> {
         let context = CudaContext::new(device)
             .map_err(|error| BackendError::Operation(format!("CUDA context {device}: {error}")))?;
-        Ok(Self { context, device })
+        Ok(Self { context })
     }
 }
 
 impl CudaRuntime {
     fn bind(&self) -> Result<(), BackendError> {
-        if BOUND_CUDA_DEVICE.with(Cell::get) == Some(self.device) {
-            return Ok(());
-        }
+        // C callers can select a different device between operations.
         self.context
             .bind_to_thread()
-            .map_err(|error| BackendError::Operation(format!("bind CUDA context: {error}")))?;
-        BOUND_CUDA_DEVICE.with(|slot| slot.set(Some(self.device)));
-        Ok(())
+            .map_err(|error| BackendError::Operation(format!("bind CUDA context: {error}")))
     }
 
     fn execution_status(

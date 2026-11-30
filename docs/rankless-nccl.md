@@ -2829,6 +2829,15 @@ available to callers using that ABI. The Python `Group.join_root` and
 `Group.join` helpers use the same star, with slot assignment at rendezvous.
 The vLLM fork's `PlaitCommunicator` calls the peer bootstrap directly.
 
+The standalone library implements blocking `ncclCommInitRankConfig`,
+CUDA buffer allocation, local communicator registration, Gather and Scatter,
+and communicator-local pre-multiply sum operators. An operator can use a
+copied host scalar or a device scalar read in stream order. C callers keep
+their buffers and communicator live through the outermost `ncclGroupEnd`.
+Dependent nested point-to-point rounds publish each receive before a later
+round stages its input. The host C ABI uses NCCL result codes. The native
+`plaitPeer*` entry points retain their existing status values.
+
 | Backend | Setting | Device adapter |
 | --- | --- | --- |
 | NVIDIA CUDA | `PLAIT_NCCL_BACKEND=cuda` (default) | CUDA driver copies and stream synchronization |
@@ -2836,8 +2845,9 @@ The vLLM fork's `PlaitCommunicator` calls the peer bootstrap directly.
 | Huawei Ascend | `PLAIT_NCCL_BACKEND=huawei` | CANN runtime copies and stream synchronization |
 | PPU | `PLAIT_NCCL_BACKEND=ppu` | HGGC runtime, with an adapter ABI for older deployments |
 
-The peer host reduction supports FP32, FP16, BF16, and E4M3, and integer
-sums. FP16 and BF16 accumulate in FP32 before the output is rounded.
+The peer host reduction supports FP64, FP32, FP16, BF16, E4M3, E5M2,
+and signed and unsigned integer reductions. FP16 and BF16 accumulate
+in FP32 before the output is rounded.
 Finite FP16 sums can use x86-64 F16C on reduction slices of 512 bytes or
 larger. The portable FP16 and BF16 conversion paths use bounded blocks on
 slices of at least 8 KiB. Each element accumulates in slot order. Small and

@@ -3,11 +3,81 @@
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use half::{bf16, f16};
 
+use crate::{DataType, ReduceOp};
+
 const MIN_SUM_BYTES: usize = 8 * 1024;
 #[cfg(target_arch = "x86_64")]
 const MIN_F16C_BYTES: usize = 512;
 const BLOCK_ELEMENTS: usize = 512;
 const BLOCK_BYTES: usize = BLOCK_ELEMENTS * 2;
+
+pub(super) fn reduce_f64(op: ReduceOp, buffers: &[&[u8]]) -> Vec<u8> {
+    reduce_elements::<8, _>(
+        buffers,
+        f64::from_ne_bytes,
+        f64::to_ne_bytes,
+        |a, b| match op {
+            ReduceOp::Sum | ReduceOp::Avg => a + b,
+            ReduceOp::Prod => a * b,
+            ReduceOp::Max => a.max(b),
+            ReduceOp::Min => a.min(b),
+        },
+        matches!(op, ReduceOp::Avg).then_some(|value| value / buffers.len() as f64),
+    )
+}
+
+pub(super) fn reduce_integer(op: ReduceOp, dtype: DataType, buffers: &[&[u8]]) -> Vec<u8> {
+    macro_rules! reduce {
+        ($t:ty) => {
+            reduce_elements::<{ std::mem::size_of::<$t>() }, _>(
+                buffers,
+                <$t>::from_ne_bytes,
+                <$t>::to_ne_bytes,
+                |a, b| match op {
+                    ReduceOp::Sum | ReduceOp::Avg => a.wrapping_add(b),
+                    ReduceOp::Prod => a.wrapping_mul(b),
+                    ReduceOp::Max => a.max(b),
+                    ReduceOp::Min => a.min(b),
+                },
+                matches!(op, ReduceOp::Avg)
+                    .then_some(|value: $t| (value as i128 / buffers.len() as i128) as $t),
+            )
+        };
+    }
+    match dtype {
+        DataType::Int8 => reduce!(i8),
+        DataType::Uint8 => reduce!(u8),
+        DataType::Int32 => reduce!(i32),
+        DataType::Uint32 => reduce!(u32),
+        DataType::Int64 => reduce!(i64),
+        DataType::Uint64 => reduce!(u64),
+        _ => unreachable!("integer reduction requires an integer data type"),
+    }
+}
+
+fn reduce_elements<const N: usize, T>(
+    buffers: &[&[u8]],
+    read: impl Fn([u8; N]) -> T,
+    write: impl Fn(T) -> [u8; N],
+    combine: impl Fn(T, T) -> T,
+    finish: Option<impl Fn(T) -> T>,
+) -> Vec<u8> {
+    let mut output = buffers[0].to_vec();
+    for buffer in &buffers[1..] {
+        for (left, right) in output.chunks_exact_mut(N).zip(buffer.chunks_exact(N)) {
+            let a = read(left.try_into().unwrap());
+            let b = read(right.try_into().unwrap());
+            left.copy_from_slice(&write(combine(a, b)));
+        }
+    }
+    if let Some(finish) = finish {
+        for word in output.chunks_exact_mut(N) {
+            let value = read(word.try_into().unwrap());
+            word.copy_from_slice(&write(finish(value)));
+        }
+    }
+    output
+}
 
 pub(super) fn sum_fp16(buffers: &[&[u8]]) -> Option<Vec<u8>> {
     if let [left, right] = buffers {

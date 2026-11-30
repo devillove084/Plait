@@ -19,6 +19,7 @@ use half::{bf16, f16};
 use plait_core::group::GroupFault;
 
 mod backend;
+mod compatibility;
 #[cfg(feature = "control")]
 mod control;
 mod cross;
@@ -52,10 +53,13 @@ pub use peer::{
 pub type NcclResult = i32;
 pub const NCCL_SUCCESS: NcclResult = 0;
 pub const NCCL_UNHANDLED_CUDA_ERROR: NcclResult = 1;
-pub const NCCL_INVALID_ARGUMENT: NcclResult = 2;
-pub const NCCL_INVALID_USAGE: NcclResult = 3;
-pub const NCCL_UNSUPPORTED: NcclResult = 4;
+pub const NCCL_SYSTEM_ERROR: NcclResult = 2;
+pub const NCCL_INTERNAL_ERROR: NcclResult = 3;
+pub const NCCL_INVALID_ARGUMENT: NcclResult = 4;
+pub const NCCL_INVALID_USAGE: NcclResult = 5;
 pub const NCCL_REMOTE_ERROR: NcclResult = 6;
+pub const NCCL_IN_PROGRESS: NcclResult = 7;
+pub const NCCL_UNSUPPORTED: NcclResult = NCCL_INVALID_USAGE;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -94,6 +98,7 @@ pub enum DataType {
     Float64 = 8,
     Bfloat16 = 9,
     Float8e4m3 = 10,
+    Float8e5m2 = 11,
 }
 
 impl DataType {
@@ -110,12 +115,13 @@ impl DataType {
             8 => Self::Float64,
             9 => Self::Bfloat16,
             10 => Self::Float8e4m3,
+            11 => Self::Float8e5m2,
             _ => return None,
         })
     }
     fn bytes(self) -> usize {
         match self {
-            Self::Int8 | Self::Uint8 | Self::Float8e4m3 => 1,
+            Self::Int8 | Self::Uint8 | Self::Float8e4m3 | Self::Float8e5m2 => 1,
             Self::Float16 | Self::Bfloat16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Int64 | Self::Uint64 | Self::Float64 => 8,
@@ -349,6 +355,7 @@ pub struct Comm {
     ipc: Option<Mutex<ipc::IpcAllreduce>>,
     layout: Option<HostLayout>,
     runtime: Box<dyn DeviceRuntime>,
+    compatibility: compatibility::State,
 }
 
 impl Drop for Comm {
@@ -521,6 +528,7 @@ impl Comm {
             ipc: None,
             layout: None,
             runtime,
+            compatibility: compatibility::State::default(),
         }
     }
 
@@ -544,14 +552,19 @@ impl Comm {
 }
 
 thread_local! {
-    static LAST_ERROR: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static LAST_ERROR: std::cell::RefCell<CString> = std::cell::RefCell::new(CString::default());
 }
 
 fn set_error(message: impl Into<String>) -> NcclResult {
-    LAST_ERROR.with(|error| *error.borrow_mut() = message.into());
+    let message = message.into().replace('\0', "\\0");
+    LAST_ERROR.with(|error| *error.borrow_mut() = CString::new(message).unwrap());
     NCCL_INVALID_USAGE
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn ncclGetLastError(_comm: *const Comm) -> *const i8 {
+    LAST_ERROR.with(|error| error.borrow().as_ptr())
+}
 fn recv_exact(stream: &mut TcpStream, bytes: &mut [u8]) -> std::io::Result<()> {
     stream.read_exact(bytes)
 }
@@ -767,11 +780,11 @@ pub(crate) fn f32_to_fp8_e4m3(value: f32) -> u8 {
     }
     let exponent = magnitude.log2().floor() as i32;
     if exponent < -6 {
-        let mantissa = (magnitude / 2f32.powi(-9)).round().clamp(0.0, 7.0) as u8;
+        let mantissa = (magnitude / 2f32.powi(-9)).round_ties_even() as u8;
         return sign | mantissa;
     }
     let mut exponent = exponent.clamp(-6, 8);
-    let mut mantissa = ((magnitude / 2f32.powi(exponent) - 1.0) * 8.0).round() as i32;
+    let mut mantissa = ((magnitude / 2f32.powi(exponent) - 1.0) * 8.0).round_ties_even() as i32;
     if mantissa == 8 {
         exponent += 1;
         mantissa = 0;
@@ -780,6 +793,25 @@ pub(crate) fn f32_to_fp8_e4m3(value: f32) -> u8 {
         return sign | 0x7e;
     }
     sign | (((exponent + 7) as u8) << 3) | mantissa.clamp(0, 7) as u8
+}
+
+pub(crate) fn fp8_e5m2_to_f32(bits: u8) -> f32 {
+    f16::from_bits(u16::from(bits) << 8).to_f32()
+}
+
+pub(crate) fn f32_to_fp8_e5m2(value: f32) -> u8 {
+    if value.is_nan() {
+        return 0x7f;
+    }
+    let bounded = value.clamp(-57_344.0, 57_344.0);
+    if bounded == 0.0 {
+        return if bounded.is_sign_negative() { 0x80 } else { 0 };
+    }
+    // Round directly at E5M2 precision to avoid a second rounding through F16.
+    let exponent = ((bounded.to_bits() >> 23) & 0xff) as i32 - 127;
+    let quantum = 2f32.powi((exponent - 2).max(-16));
+    let rounded = (bounded / quantum).round_ties_even() * quantum;
+    (f16::from_f32(rounded).to_bits() >> 8) as u8
 }
 
 pub(crate) fn reduce_bytes(op: ReduceOp, dtype: DataType, buffers: &[Vec<u8>]) -> Vec<u8> {
@@ -935,14 +967,20 @@ pub(crate) fn reduce_slices(op: ReduceOp, dtype: DataType, buffers: &[&[u8]]) ->
             }
             output
         }
-        DataType::Float8e4m3 => {
+        DataType::Float8e4m3 | DataType::Float8e5m2 => {
+            let (decode, encode): (fn(u8) -> f32, fn(f32) -> u8) = if dtype == DataType::Float8e4m3
+            {
+                (fp8_e4m3_to_f32, f32_to_fp8_e4m3)
+            } else {
+                (fp8_e5m2_to_f32, f32_to_fp8_e5m2)
+            };
             let mut values = vec![0.0f32; bytes];
             for (index, byte) in buffers[0].iter().enumerate() {
-                values[index] = fp8_e4m3_to_f32(*byte);
+                values[index] = decode(*byte);
             }
             for buffer in &buffers[1..] {
                 for (index, byte) in buffer.iter().enumerate() {
-                    let value = fp8_e4m3_to_f32(*byte);
+                    let value = decode(*byte);
                     values[index] = match op {
                         ReduceOp::Sum | ReduceOp::Avg => values[index] + value,
                         ReduceOp::Prod => values[index] * value,
@@ -957,33 +995,15 @@ pub(crate) fn reduce_slices(op: ReduceOp, dtype: DataType, buffers: &[&[u8]]) ->
                     *value /= n;
                 }
             }
-            values.into_iter().map(f32_to_fp8_e4m3).collect::<Vec<u8>>()
+            values.into_iter().map(encode).collect()
         }
-        _ => {
-            // Integer sums are byte-width preserving and sufficient for the
-            // vLLM collectives that use int32/int64 metadata.
-            let width = dtype.bytes();
-            let mut output = buffers[0].to_vec();
-            for buffer in &buffers[1..] {
-                for (left, right) in output
-                    .chunks_exact_mut(width)
-                    .zip(buffer.chunks_exact(width))
-                {
-                    if matches!(dtype, DataType::Int8 | DataType::Uint8) {
-                        left[0] = left[0].wrapping_add(right[0]);
-                    } else if matches!(dtype, DataType::Int32 | DataType::Uint32) {
-                        let a = i32::from_ne_bytes(left.try_into().unwrap());
-                        let b = i32::from_ne_bytes(right.try_into().unwrap());
-                        left.copy_from_slice(&a.wrapping_add(b).to_ne_bytes());
-                    } else if matches!(dtype, DataType::Int64 | DataType::Uint64) {
-                        let a = i64::from_ne_bytes(left.try_into().unwrap());
-                        let b = i64::from_ne_bytes(right.try_into().unwrap());
-                        left.copy_from_slice(&a.wrapping_add(b).to_ne_bytes());
-                    }
-                }
-            }
-            output
-        }
+        DataType::Float64 => host_reduce::reduce_f64(op, buffers),
+        DataType::Int8
+        | DataType::Uint8
+        | DataType::Int32
+        | DataType::Uint32
+        | DataType::Int64
+        | DataType::Uint64 => host_reduce::reduce_integer(op, dtype, buffers),
     }
 }
 
@@ -1003,10 +1023,12 @@ pub extern "C" fn ncclGetErrorString(result: NcclResult) -> *const i8 {
     let text = match result {
         NCCL_SUCCESS => "success",
         NCCL_UNHANDLED_CUDA_ERROR => "unhandled CUDA error",
+        NCCL_SYSTEM_ERROR => "system error",
+        NCCL_INTERNAL_ERROR => "internal error",
         NCCL_INVALID_ARGUMENT => "invalid argument",
         NCCL_INVALID_USAGE => "invalid usage",
-        NCCL_UNSUPPORTED => "unsupported by Plait backend",
         NCCL_REMOTE_ERROR => "peer communicator has failed or closed",
+        NCCL_IN_PROGRESS => "operation in progress",
         _ => "unknown NCCL error",
     };
     static STRINGS: OnceLock<Mutex<HashMap<i32, CString>>> = OnceLock::new();
@@ -1023,17 +1045,39 @@ pub extern "C" fn ncclGetUniqueId(id: *mut NcclUniqueId) -> NcclResult {
     if id.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
-    let port = std::env::var("PLAIT_NCCL_PORT")
+    let configured = std::env::var("PLAIT_NCCL_PORT")
         .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or_else(|| 25000 + (std::process::id() as u16 % 2000));
+        .and_then(|value| value.parse::<u16>().ok());
+    let port = match configured.map_or_else(available_bootstrap_port, Ok) {
+        Ok(port) => port,
+        Err(error) => {
+            set_error(format!("select NCCL bootstrap port: {error}"));
+            return NCCL_SYSTEM_ERROR;
+        }
+    };
     let mut bytes = [0u8; 128];
     bytes[..4].copy_from_slice(b"PLNC");
     bytes[4..6].copy_from_slice(&port.to_le_bytes());
+    bytes[10..26].copy_from_slice(plait_core::NodeId::random().as_bytes());
     unsafe {
         (*id).internal = bytes;
     }
     NCCL_SUCCESS
+}
+
+fn available_bootstrap_port() -> std::io::Result<u16> {
+    for _ in 0..32 {
+        let bootstrap = TcpListener::bind(("0.0.0.0", 0))?;
+        let port = bootstrap.local_addr()?.port();
+        // The legacy relay uses the port adjacent to the bootstrap listener.
+        if port < 65_000 && TcpListener::bind(("0.0.0.0", port + 1)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "no available bootstrap and relay port pair",
+    ))
 }
 
 fn create_comm(
@@ -1107,6 +1151,7 @@ fn create_comm(
         ipc: None,
         layout,
         runtime,
+        compatibility: compatibility::State::default(),
     });
     if std::env::var("PLAIT_NCCL_KERNEL").as_deref() == Ok("1")
         && comm.world == 2
@@ -1256,6 +1301,7 @@ fn join_group(
         ipc: None,
         layout,
         runtime,
+        compatibility: compatibility::State::default(),
     });
     if std::env::var("PLAIT_NCCL_IPC").as_deref() == Ok("1")
         && world == 2
@@ -1281,13 +1327,33 @@ pub extern "C" fn ncclCommInitRank(
     id: NcclUniqueId,
     rank: i32,
 ) -> NcclResult {
-    if let Err(status) = p2p_group::before_immediate() {
-        return status;
-    }
-    if comm.is_null() {
+    initialize_comm(comm, nranks, id, rank, None)
+}
+
+fn initialize_comm(
+    comm: *mut *mut Comm,
+    nranks: i32,
+    id: NcclUniqueId,
+    rank: i32,
+    device: Option<usize>,
+) -> NcclResult {
+    if comm.is_null() || nranks <= 0 || rank < 0 || rank >= nranks {
         return NCCL_INVALID_ARGUMENT;
     }
-    match create_comm(nranks, &id, rank, None) {
+    if p2p_group::active() {
+        unsafe { comm.write(std::ptr::null_mut()) };
+        let output = comm.expose_provenance();
+        return p2p_group::defer(output, move || {
+            initialize_comm(
+                std::ptr::with_exposed_provenance_mut(output),
+                nranks,
+                id,
+                rank,
+                device,
+            )
+        });
+    }
+    match create_comm(nranks, &id, rank, device) {
         Ok(handle) => {
             unsafe { *comm = handle };
             NCCL_SUCCESS
@@ -1392,7 +1458,7 @@ pub extern "C" fn ncclCommQueryProperties(
         (*properties).rank = (*comm).rank as i32;
         (*properties).n_ranks = (*comm).world as i32;
         (*properties).cuda_dev = (*comm).device as i32;
-        (*properties).device_api_support = true;
+        (*properties).n_lsa_teams = (*comm).world as i32;
     }
     NCCL_SUCCESS
 }
@@ -1712,22 +1778,40 @@ pub extern "C" fn ncclAllReduce(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
-    if let Err(status) = p2p_group::before_immediate() {
-        return status;
-    }
     if sendbuff.is_null() || recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
     let Some(dtype) = DataType::from_raw(datatype) else {
         return NCCL_INVALID_ARGUMENT;
     };
-    let Some(op) = ReduceOp::from_raw(op) else {
-        return NCCL_INVALID_ARGUMENT;
-    };
     let Some(bytes) = count.checked_mul(dtype.bytes()) else {
         return NCCL_INVALID_ARGUMENT;
     };
     let comm = unsafe { &*comm };
+    let Some(builtin) = ReduceOp::from_raw(op) else {
+        return compatibility::pre_mul_sum(
+            comm,
+            op,
+            dtype,
+            count,
+            sendbuff,
+            recvbuff,
+            stream,
+            compatibility::Reduction::All,
+        );
+    };
+    if p2p_group::active() {
+        return p2p_group::defer_collective(
+            std::ptr::from_ref(comm).cast_mut(),
+            sendbuff,
+            recvbuff,
+            stream,
+            move |comm, send, recv, stream| {
+                ncclAllReduce(send, recv, count, datatype, op, comm, stream)
+            },
+        );
+    }
+    let op = builtin;
     if let Transport::Peers(group) = &comm.transport {
         return execute_peer_collective(
             comm,
@@ -1833,9 +1917,6 @@ pub extern "C" fn ncclAllGather(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
-    if let Err(status) = p2p_group::before_immediate() {
-        return status;
-    }
     if sendbuff.is_null() || recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -1849,6 +1930,17 @@ pub extern "C" fn ncclAllGather(
     else {
         return NCCL_INVALID_ARGUMENT;
     };
+    if p2p_group::active() {
+        return p2p_group::defer_collective(
+            std::ptr::from_ref(comm).cast_mut(),
+            sendbuff,
+            recvbuff,
+            stream,
+            move |comm, send, recv, stream| {
+                ncclAllGather(send, recv, count, datatype, comm, stream)
+            },
+        );
+    }
     if let Transport::Peers(group) = &comm.transport {
         return execute_peer_collective(
             comm,
@@ -1927,9 +2019,6 @@ pub extern "C" fn ncclBroadcast(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
-    if let Err(status) = p2p_group::before_immediate() {
-        return status;
-    }
     if recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
@@ -1943,6 +2032,17 @@ pub extern "C" fn ncclBroadcast(
         return NCCL_INVALID_ARGUMENT;
     };
     let comm = unsafe { &*comm };
+    if p2p_group::active() {
+        return p2p_group::defer_collective(
+            std::ptr::from_ref(comm).cast_mut(),
+            sendbuff,
+            recvbuff,
+            stream,
+            move |comm, send, recv, stream| {
+                ncclBroadcast(send, recv, count, datatype, root_rank, comm, stream)
+            },
+        );
+    }
     if let Transport::Peers(group) = &comm.transport {
         return execute_peer_collective(
             comm,
@@ -2074,16 +2174,10 @@ pub extern "C" fn ncclReduceScatter(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
-    if let Err(status) = p2p_group::before_immediate() {
-        return status;
-    }
     if sendbuff.is_null() || recvbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
     let Some(dtype) = DataType::from_raw(datatype) else {
-        return NCCL_INVALID_ARGUMENT;
-    };
-    let Some(op) = ReduceOp::from_raw(op) else {
         return NCCL_INVALID_ARGUMENT;
     };
     // NCCL's reduce-scatter count is per rank: the send buffer holds
@@ -2095,6 +2189,30 @@ pub extern "C" fn ncclReduceScatter(
     let Some(bytes) = width.checked_mul(comm.world) else {
         return NCCL_INVALID_ARGUMENT;
     };
+    let Some(builtin) = ReduceOp::from_raw(op) else {
+        return compatibility::pre_mul_sum(
+            comm,
+            op,
+            dtype,
+            count,
+            sendbuff,
+            recvbuff,
+            stream,
+            compatibility::Reduction::Scatter,
+        );
+    };
+    if p2p_group::active() {
+        return p2p_group::defer_collective(
+            std::ptr::from_ref(comm).cast_mut(),
+            sendbuff,
+            recvbuff,
+            stream,
+            move |comm, send, recv, stream| {
+                ncclReduceScatter(send, recv, count, datatype, op, comm, stream)
+            },
+        );
+    }
+    let op = builtin;
     if let Transport::Peers(group) = &comm.transport {
         return execute_peer_collective(
             comm,
@@ -2178,16 +2296,10 @@ pub extern "C" fn ncclReduce(
     comm: *mut Comm,
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
-    if let Err(status) = p2p_group::before_immediate() {
-        return status;
-    }
     if sendbuff.is_null() || comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
     let Some(dtype) = DataType::from_raw(datatype) else {
-        return NCCL_INVALID_ARGUMENT;
-    };
-    let Some(op) = ReduceOp::from_raw(op) else {
         return NCCL_INVALID_ARGUMENT;
     };
     let Some(bytes) = count.checked_mul(dtype.bytes()) else {
@@ -2200,6 +2312,30 @@ pub extern "C" fn ncclReduce(
     {
         return NCCL_INVALID_ARGUMENT;
     }
+    let Some(builtin) = ReduceOp::from_raw(op) else {
+        return compatibility::pre_mul_sum(
+            comm,
+            op,
+            dtype,
+            count,
+            sendbuff,
+            recvbuff,
+            stream,
+            compatibility::Reduction::Root(root_rank as usize),
+        );
+    };
+    if p2p_group::active() {
+        return p2p_group::defer_collective(
+            std::ptr::from_ref(comm).cast_mut(),
+            sendbuff,
+            recvbuff,
+            stream,
+            move |comm, send, recv, stream| {
+                ncclReduce(send, recv, count, datatype, op, root_rank, comm, stream)
+            },
+        );
+    }
+    let op = builtin;
     if let Transport::Peers(group) = &comm.transport {
         return execute_peer_collective(
             comm,
@@ -2267,6 +2403,50 @@ pub extern "C" fn ncclAlltoAll(
     stream: *mut std::ffi::c_void,
 ) -> NcclResult {
     p2p_group::all_to_all(sendbuff, recvbuff, count, datatype, comm, stream)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ncclGather(
+    sendbuff: *const std::ffi::c_void,
+    recvbuff: *mut std::ffi::c_void,
+    count: usize,
+    datatype: i32,
+    root: i32,
+    comm: *mut Comm,
+    stream: *mut std::ffi::c_void,
+) -> NcclResult {
+    p2p_group::rooted_exchange(
+        p2p_group::RootedExchange::Gather,
+        sendbuff,
+        recvbuff,
+        count,
+        datatype,
+        root,
+        comm,
+        stream,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ncclScatter(
+    sendbuff: *const std::ffi::c_void,
+    recvbuff: *mut std::ffi::c_void,
+    count: usize,
+    datatype: i32,
+    root: i32,
+    comm: *mut Comm,
+    stream: *mut std::ffi::c_void,
+) -> NcclResult {
+    p2p_group::rooted_exchange(
+        p2p_group::RootedExchange::Scatter,
+        sendbuff,
+        recvbuff,
+        count,
+        datatype,
+        root,
+        comm,
+        stream,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2419,7 +2599,7 @@ impl CommHandle {
         });
         match outcome {
             Ok(request) => Ok(Some(PyPeerRequest(Mutex::new(Some(request))))),
-            Err(native::PLAIT_PEER_BUSY | NCCL_UNSUPPORTED) => Ok(None),
+            Err(native::PLAIT_PEER_BUSY | native::PLAIT_PEER_UNSUPPORTED) => Ok(None),
             Err(status) => Err(peer_request_error(status)),
         }
     }
@@ -2897,7 +3077,11 @@ impl PyPeerListener {
 #[cfg(feature = "python")]
 #[pyfunction]
 fn take_last_error() -> String {
-    LAST_ERROR.with(|error| std::mem::take(&mut *error.borrow_mut()))
+    LAST_ERROR.with(|error| {
+        std::mem::take(&mut *error.borrow_mut())
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 #[cfg(feature = "python")]
@@ -3123,6 +3307,15 @@ mod tests {
         bytes[4..6].copy_from_slice(&35000u16.to_le_bytes());
         assert_eq!(&bytes[..4], b"PLNC");
         assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 35000);
+    }
+
+    #[test]
+    fn successive_nccl_ids_have_distinct_nonces() {
+        let mut first = NcclUniqueId { internal: [0; 128] };
+        let mut second = first;
+        assert_eq!(ncclGetUniqueId(&mut first), NCCL_SUCCESS);
+        assert_eq!(ncclGetUniqueId(&mut second), NCCL_SUCCESS);
+        assert_ne!(first.internal[10..26], second.internal[10..26]);
     }
 }
 

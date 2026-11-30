@@ -3,15 +3,15 @@ use super::*;
 const REPLICATED_BYTES_PER_RANK: usize = 64 * 1024;
 const TWO_RANK_REPLICATED_LIMIT: usize = 1024 * 1024;
 use crate::backend::BackendError;
+use crate::compatibility::{ncclRedOpCreatePreMulSum, ncclRedOpDestroy};
 use crate::native::{
-    PLAIT_PEER_BUSY, PlaitPeerCollective, PlaitPeerRequest, plaitPeerCollectiveSubmit,
-    plaitPeerRequestDestroy, plaitPeerRequestTest, plaitPeerRequestWait,
+    PLAIT_PEER_BUSY, PLAIT_PEER_INVALID_ARGUMENT, PlaitPeerCollective, PlaitPeerRequest,
+    plaitPeerCollectiveSubmit, plaitPeerRequestDestroy, plaitPeerRequestTest, plaitPeerRequestWait,
 };
 use crate::{
-    Comm, DeviceRuntime, NCCL_INVALID_ARGUMENT, NCCL_INVALID_USAGE, NCCL_REMOTE_ERROR,
-    NCCL_SUCCESS, RanklessComm, Transport, ncclAllGather, ncclAllReduce, ncclAlltoAll,
-    ncclBroadcast, ncclCommGetAsyncError, ncclGroupEnd, ncclGroupStart, ncclRecv, ncclReduce,
-    ncclReduceScatter, ncclSend,
+    Comm, DeviceRuntime, NCCL_INVALID_USAGE, NCCL_REMOTE_ERROR, NCCL_SUCCESS, RanklessComm,
+    Transport, ncclAllGather, ncclAllReduce, ncclAlltoAll, ncclBroadcast, ncclCommGetAsyncError,
+    ncclGroupEnd, ncclGroupStart, ncclRecv, ncclReduce, ncclReduceScatter, ncclSend,
 };
 use std::ffi::c_void;
 use std::sync::atomic::AtomicUsize;
@@ -1123,6 +1123,18 @@ fn grouped_point_to_point_transposes_self_and_remote_blocks() {
     assert_eq!(ncclGroupEnd(), NCCL_SUCCESS);
     assert_eq!(collective_output, transpose);
 
+    let mut in_place = input;
+    assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+    for (buffer, comm) in in_place.iter_mut().zip(&peers) {
+        let ptr = buffer.as_mut_ptr().cast();
+        assert_eq!(
+            ncclAlltoAll(ptr, ptr, 1, DataType::Int32 as i32, comm.as_ptr(), stream),
+            NCCL_SUCCESS
+        );
+    }
+    assert_eq!(ncclGroupEnd(), NCCL_SUCCESS);
+    assert_eq!(in_place, transpose);
+
     let comm = peers[0].as_ptr();
     assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
     assert_eq!(
@@ -1150,6 +1162,115 @@ fn grouped_point_to_point_transposes_self_and_remote_blocks() {
     );
     assert_eq!(ncclGroupEnd(), NCCL_INVALID_USAGE);
     assert_eq!(output, transpose);
+}
+
+#[test]
+fn grouped_reductions_keep_custom_operators_alive_until_execution() {
+    let version = GroupVersion {
+        group: GroupId(NodeId::derive("grouped reduction operator")),
+        epoch: 1,
+    };
+    let devices = [1, 2, 3].map(|index| DeviceId::new(NodeId::from_bytes([index; 16]), 0));
+    let peers = rankless_comms(version, &devices, None);
+    let input = [2.0f32, 3.0, 4.0];
+    let scales = [4.0f32, 5.0, 6.0];
+    let mut scaled = [-1.0f32; 3];
+    let mut plain = [-1.0f32; 3];
+    let stream = 7 as *mut c_void;
+    let datatype = DataType::Float32 as i32;
+    assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+    for (slot, comm) in peers.iter().enumerate() {
+        let comm = comm.as_ptr();
+        let mut operator = -1;
+        assert_eq!(
+            ncclRedOpCreatePreMulSum(
+                &mut operator,
+                std::ptr::from_ref(&scales[slot]).cast(),
+                datatype,
+                1,
+                comm,
+            ),
+            NCCL_SUCCESS
+        );
+        let send = std::ptr::from_ref(&input[slot]).cast();
+        assert_eq!(
+            ncclAllReduce(
+                send,
+                std::ptr::from_mut(&mut scaled[slot]).cast(),
+                1,
+                datatype,
+                operator,
+                comm,
+                stream,
+            ),
+            NCCL_SUCCESS
+        );
+        assert_eq!(ncclRedOpDestroy(operator, comm), NCCL_SUCCESS);
+        assert_eq!(
+            ncclAllReduce(
+                send,
+                std::ptr::from_mut(&mut plain[slot]).cast(),
+                1,
+                datatype,
+                ReduceOp::Sum as i32,
+                comm,
+                stream,
+            ),
+            NCCL_SUCCESS
+        );
+    }
+    assert_eq!(scaled, [-1.0; 3]);
+    assert_eq!(plain, [-1.0; 3]);
+    assert_eq!(ncclGroupEnd(), NCCL_SUCCESS);
+    assert_eq!(scaled, [47.0; 3]);
+    assert_eq!(plain, [9.0; 3]);
+}
+
+#[test]
+fn nested_point_to_point_rounds_publish_before_dependent_sends() {
+    let version = GroupVersion {
+        group: GroupId(NodeId::derive("nested exchange rounds")),
+        epoch: 1,
+    };
+    let devices = [1, 2, 3, 4].map(|index| DeviceId::new(NodeId::from_bytes([index; 16]), 0));
+    let peers = rankless_comms(version, &devices, None);
+    let mut values = [[-1i32; 4]; 4];
+    let stream = 7 as *mut c_void;
+    assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+    for (rank, comm) in peers.iter().enumerate() {
+        values[rank][rank] = 10 + rank as i32;
+        let buffer = values[rank].as_mut_ptr();
+        for count in [1, 2] {
+            let start = rank & !(count - 1);
+            let dest = (rank ^ count) as i32;
+            assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+            assert_eq!(
+                ncclSend(
+                    buffer.wrapping_add(start).cast(),
+                    count,
+                    DataType::Int32 as i32,
+                    dest,
+                    comm.as_ptr(),
+                    stream,
+                ),
+                NCCL_SUCCESS
+            );
+            assert_eq!(
+                ncclRecv(
+                    buffer.wrapping_add(start ^ count).cast(),
+                    count,
+                    DataType::Int32 as i32,
+                    dest,
+                    comm.as_ptr(),
+                    stream,
+                ),
+                NCCL_SUCCESS
+            );
+            assert_eq!(ncclGroupEnd(), NCCL_SUCCESS);
+        }
+    }
+    assert_eq!(ncclGroupEnd(), NCCL_SUCCESS);
+    assert_eq!(values, [[10, 11, 12, 13]; 4]);
 }
 
 fn submit_i32(kind: i32, count: usize, send: &[i32], comm: &RanklessComm) -> *mut PlaitPeerRequest {
@@ -1295,7 +1416,7 @@ fn asynchronous_collectives_stage_inputs_and_share_blocking_order() {
     let mut output = [-1];
     assert_eq!(
         wait_i32(right, &mut first, &mut output),
-        NCCL_INVALID_ARGUMENT
+        PLAIT_PEER_INVALID_ARGUMENT
     );
     assert!(!first.is_null());
 

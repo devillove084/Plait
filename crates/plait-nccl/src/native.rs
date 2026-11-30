@@ -13,14 +13,30 @@ use plait_core::{DeviceId, NodeId};
 use crate::peer::requests::{Completion, Dispatcher};
 use crate::profile::Phases;
 use crate::{
-    BackendKind, Collective, Comm, DataType, NCCL_INVALID_ARGUMENT, NCCL_SUCCESS,
-    NCCL_UNHANDLED_CUDA_ERROR, NCCL_UNSUPPORTED, NcclResult, PeerEndpoint, PeerGroup,
-    RanklessListener, RanklessMember, ReduceOp, Transport, set_error, stage_peer_input,
-    synchronize_stream,
+    BackendKind, Collective, Comm, DataType, NCCL_INVALID_ARGUMENT, NCCL_INVALID_USAGE,
+    NCCL_SUCCESS, NCCL_UNHANDLED_CUDA_ERROR, NcclResult, PeerEndpoint, PeerGroup, RanklessListener,
+    RanklessMember, ReduceOp, Transport, stage_peer_input, synchronize_stream,
 };
 
 const ADDRESS_BYTES: usize = 80;
+// Keep the published plaitPeer* status values separate from the NCCL enum.
+pub(crate) const PLAIT_PEER_INVALID_ARGUMENT: NcclResult = 2;
+const PLAIT_PEER_INVALID_USAGE: NcclResult = 3;
+pub(crate) const PLAIT_PEER_UNSUPPORTED: NcclResult = 4;
 pub const PLAIT_PEER_BUSY: NcclResult = 5;
+
+fn set_error(message: impl Into<String>) -> NcclResult {
+    crate::set_error(message);
+    PLAIT_PEER_INVALID_USAGE
+}
+
+fn peer_status(nccl_status: NcclResult) -> NcclResult {
+    match nccl_status {
+        NCCL_INVALID_ARGUMENT => PLAIT_PEER_INVALID_ARGUMENT,
+        NCCL_INVALID_USAGE => PLAIT_PEER_INVALID_USAGE,
+        status => status,
+    }
+}
 
 #[repr(C)]
 pub struct PlaitPeerCollective {
@@ -81,18 +97,18 @@ impl PlaitPeerRequest {
         stream: u64,
     ) -> Result<Self, NcclResult> {
         let Transport::Peers(group) = &comm.transport else {
-            return Err(NCCL_UNSUPPORTED);
+            return Err(PLAIT_PEER_UNSUPPORTED);
         };
         let Some((op, input_bytes, output_bytes)) = operation.plan(comm) else {
-            return Err(NCCL_INVALID_ARGUMENT);
+            return Err(PLAIT_PEER_INVALID_ARGUMENT);
         };
         if op.reads_input(comm.rank) && input_bytes != 0 && send == 0 {
-            return Err(NCCL_INVALID_ARGUMENT);
+            return Err(PLAIT_PEER_INVALID_ARGUMENT);
         }
         group.live().map_err(|error| set_error(error.to_string()))?;
         let staging_bytes = input_bytes
             .checked_add(output_bytes)
-            .ok_or(NCCL_INVALID_ARGUMENT)?;
+            .ok_or(PLAIT_PEER_INVALID_ARGUMENT)?;
         let admission = group.requests.admit(staging_bytes).ok_or(PLAIT_PEER_BUSY)?;
         let input = stage_peer_input(
             comm,
@@ -102,7 +118,8 @@ impl PlaitPeerRequest {
             input_bytes,
             stream as *mut c_void,
             &mut Phases::new(false),
-        )?;
+        )
+        .map_err(peer_status)?;
         let completion = Dispatcher::submit(group, op, input, admission).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
                 PLAIT_PEER_BUSY
@@ -128,13 +145,13 @@ impl PlaitPeerRequest {
         recv_bytes: usize,
     ) -> Result<&'a PeerGroup, NcclResult> {
         let Transport::Peers(group) = &comm.transport else {
-            return Err(NCCL_UNSUPPORTED);
+            return Err(PLAIT_PEER_UNSUPPORTED);
         };
         if !self.owner.ptr_eq(&Arc::downgrade(group))
             || self.output_bytes != recv_bytes
             || (recv_bytes != 0 && recv == 0)
         {
-            return Err(NCCL_INVALID_ARGUMENT);
+            return Err(PLAIT_PEER_INVALID_ARGUMENT);
         }
         Ok(group)
     }
@@ -160,7 +177,7 @@ impl PlaitPeerRequest {
         if output.bytes.is_empty() {
             return Ok(());
         }
-        synchronize_stream(comm, stream as *mut c_void)?;
+        synchronize_stream(comm, stream as *mut c_void).map_err(peer_status)?;
         group.live().map_err(|error| set_error(error.to_string()))?;
         comm.runtime
             .copy_host_to_device(recv, &output.bytes)
@@ -261,13 +278,13 @@ pub unsafe extern "C" fn plaitPeerListen(
         || listener.is_null()
         || member.is_null()
     {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     }
     let Ok(address) = unsafe { CStr::from_ptr(address) }.to_str() else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     let Ok(address) = address.parse() else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     let (version, grant, ticket) = unsafe { (*version, *grant, *ticket) };
     let bound = match RanklessListener::bind(address, ticket, grant.scoped(version.into())) {
@@ -280,7 +297,7 @@ pub unsafe extern "C" fn plaitPeerListen(
         .get_mut(..endpoint.len())
         .filter(|target| target.len() < ADDRESS_BYTES)
     else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     target.copy_from_slice(endpoint.as_bytes());
     unsafe {
@@ -303,7 +320,7 @@ pub unsafe extern "C" fn plaitPeerSetReplicatedEgressBytes(
     bytes: u64,
 ) -> NcclResult {
     let Some(listener) = (unsafe { listener.as_mut() }) else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     listener.set_replicated_egress_bytes(bytes);
     NCCL_SUCCESS
@@ -329,25 +346,25 @@ pub unsafe extern "C" fn plaitPeerConnect(
         || count == 0
         || count > (i32::MAX as usize).min(isize::MAX as usize / size_of::<PlaitPeerMember>())
     {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     }
     let backend = match backend {
         0 => BackendKind::Cuda,
         1 => BackendKind::Rocm,
         2 => BackendKind::Huawei,
         3 => BackendKind::Ppu,
-        _ => return NCCL_INVALID_ARGUMENT,
+        _ => return PLAIT_PEER_INVALID_ARGUMENT,
     };
     let pointer = unsafe { *listener };
     if pointer.is_null() {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     }
     let Some(manifest) = (unsafe { std::slice::from_raw_parts(members, count) })
         .iter()
         .map(PlaitPeerMember::decode)
         .collect::<Option<Vec<_>>>()
     else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     let bound = unsafe {
         listener.write(ptr::null_mut());
@@ -391,10 +408,10 @@ pub unsafe extern "C" fn plaitPeerDeviceSlot(
     slot: *mut i32,
 ) -> NcclResult {
     if comm.is_null() || device.is_null() || slot.is_null() {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     }
     let Some(value) = unsafe { &*comm }.peer_slot(unsafe { *device }.into()) else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     unsafe {
         slot.write(value as i32);
@@ -408,12 +425,12 @@ pub unsafe extern "C" fn plaitPeerDeviceSlot(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plaitPeerCancel(comm: *const Comm) -> NcclResult {
     let Some(comm) = (unsafe { comm.as_ref() }) else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     if comm.cancel_peers() {
         NCCL_SUCCESS
     } else {
-        NCCL_UNSUPPORTED
+        PLAIT_PEER_UNSUPPORTED
     }
 }
 
@@ -422,10 +439,10 @@ pub unsafe extern "C" fn plaitPeerCancel(comm: *const Comm) -> NcclResult {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plaitPeerFailed(comm: *const Comm, failed: *mut i32) -> NcclResult {
     if comm.is_null() || failed.is_null() {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     }
     let Some(value) = unsafe { &*comm }.peers_failed() else {
-        return NCCL_UNSUPPORTED;
+        return PLAIT_PEER_UNSUPPORTED;
     };
     unsafe {
         failed.write(i32::from(value));
@@ -441,10 +458,10 @@ pub unsafe extern "C" fn plaitPeerManifestDigest(
     digest: *mut [u8; 32],
 ) -> NcclResult {
     if comm.is_null() || digest.is_null() {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     }
     let Some(value) = unsafe { &*comm }.peer_manifest_digest() else {
-        return NCCL_UNSUPPORTED;
+        return PLAIT_PEER_UNSUPPORTED;
     };
     unsafe {
         digest.write(value);
@@ -464,10 +481,10 @@ pub unsafe extern "C" fn plaitPeerCollectiveSubmit(
     request: *mut *mut PlaitPeerRequest,
 ) -> NcclResult {
     let (Some(comm), Some(operation)) = (unsafe { (comm.as_ref(), operation.as_ref()) }) else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     if request.is_null() {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     }
     let request_value = match PlaitPeerRequest::submit(comm, operation, send as u64, stream as u64)
     {
@@ -486,10 +503,10 @@ pub unsafe extern "C" fn plaitPeerRequestTest(
     ready: *mut i32,
 ) -> NcclResult {
     let Some(request) = (unsafe { request.as_mut() }) else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     if ready.is_null() {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     }
     unsafe { ready.write(i32::from(request.ready())) };
     NCCL_SUCCESS
@@ -508,10 +525,10 @@ pub unsafe extern "C" fn plaitPeerRequestWait(
     stream: *mut c_void,
 ) -> NcclResult {
     let (Some(comm), Some(request)) = (unsafe { (comm.as_ref(), request.as_mut()) }) else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     let Some(pending) = (unsafe { request.as_ref() }) else {
-        return NCCL_INVALID_ARGUMENT;
+        return PLAIT_PEER_INVALID_ARGUMENT;
     };
     let group = match pending.destination(comm, recv as u64, recv_bytes) {
         Ok(group) => group,

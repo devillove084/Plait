@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use crate::{
-    Comm, DataType, NCCL_INVALID_ARGUMENT, NCCL_INVALID_USAGE, NCCL_SUCCESS,
+    Comm, DataType, NCCL_INTERNAL_ERROR, NCCL_INVALID_ARGUMENT, NCCL_INVALID_USAGE, NCCL_SUCCESS,
     NCCL_UNHANDLED_CUDA_ERROR, NcclResult, Transport, set_error, synchronize_stream,
 };
 
@@ -29,15 +29,19 @@ struct Call {
     bytes: usize,
     stream: *mut c_void,
     buffer: Buffer,
+    scope: usize,
 }
 
 #[derive(Default)]
 struct Group {
-    depth: usize,
+    scopes: Vec<usize>,
+    next_scope: usize,
     calls: Vec<Call>,
+    deferred: Vec<Deferred>,
     error: Option<NcclResult>,
-    immediate: bool,
 }
+
+type Deferred = (usize, Box<dyn FnOnce() -> NcclResult + Send>);
 
 thread_local! {
     static GROUP: RefCell<Group> = RefCell::new(Group::default());
@@ -45,37 +49,26 @@ thread_local! {
 
 pub(crate) fn start() -> NcclResult {
     GROUP.with(|group| {
-        group.borrow_mut().depth += 1;
+        let mut group = group.borrow_mut();
+        let scope = group.next_scope;
+        group.scopes.push(scope);
+        group.next_scope += 1;
     });
     NCCL_SUCCESS
 }
 
 pub(crate) fn active() -> bool {
-    GROUP.with(|group| group.borrow().depth > 0)
-}
-
-pub(crate) fn before_immediate() -> Result<(), NcclResult> {
-    GROUP.with(|group| {
-        let mut group = group.borrow_mut();
-        if let Some(status) = group.error {
-            return Err(status);
-        }
-        if !group.calls.is_empty() {
-            group.error = Some(NCCL_INVALID_USAGE);
-            return Err(NCCL_INVALID_USAGE);
-        }
-        if group.depth > 0 {
-            group.immediate = true;
-        }
-        Ok(())
-    })
+    GROUP.with(|group| !group.borrow().scopes.is_empty())
 }
 
 pub(crate) fn forget(comm: *const Comm) {
     GROUP.with(|group| {
         let mut group = group.borrow_mut();
-        if group.calls.iter().any(|call| call.comm == comm) {
+        if group.calls.iter().any(|call| call.comm == comm)
+            || group.deferred.iter().any(|(key, _)| *key == comm.addr())
+        {
             group.calls.clear();
+            group.deferred.clear();
             group.error = Some(NCCL_INVALID_USAGE);
         }
     });
@@ -84,23 +77,112 @@ pub(crate) fn forget(comm: *const Comm) {
 pub(crate) fn end() -> NcclResult {
     let batch = GROUP.with(|group| {
         let mut group = group.borrow_mut();
-        if group.depth == 0 {
+        if group.scopes.pop().is_none() {
             return Err(NCCL_INVALID_USAGE);
         }
-        group.depth -= 1;
-        if group.depth > 0 {
-            return Ok(Vec::new());
+        if !group.scopes.is_empty() {
+            return Ok(None);
         }
         let batch = std::mem::take(&mut *group);
-        batch.error.map_or(Ok(batch.calls), Err)
+        batch.error.map_or(Ok(Some(batch)), Err)
     });
-    batch.map_or_else(|status| status, execute)
+    match batch {
+        Err(status) => status,
+        Ok(None) => NCCL_SUCCESS,
+        Ok(Some(batch)) if batch.deferred.is_empty() => execute_grouped_calls(batch.calls),
+        Ok(Some(batch)) => execute_deferred(batch.deferred),
+    }
+}
+
+pub(crate) fn defer(key: usize, call: impl FnOnce() -> NcclResult + Send + 'static) -> NcclResult {
+    GROUP.with(|group| {
+        let mut group = group.borrow_mut();
+        if group.scopes.is_empty() {
+            return NCCL_INVALID_USAGE;
+        }
+        if !group.calls.is_empty() {
+            group.error = Some(NCCL_INVALID_USAGE);
+        }
+        if let Some(status) = group.error {
+            return status;
+        }
+        group.deferred.push((key, Box::new(call)));
+        NCCL_SUCCESS
+    })
+}
+
+pub(crate) fn defer_collective(
+    comm: *mut Comm,
+    send: *const c_void,
+    recv: *mut c_void,
+    stream: *mut c_void,
+    call: impl FnOnce(*mut Comm, *const c_void, *mut c_void, *mut c_void) -> NcclResult + Send + 'static,
+) -> NcclResult {
+    // The C caller keeps these objects live through the outermost GroupEnd.
+    let (comm, send, recv, stream) = (
+        comm.expose_provenance(),
+        send.expose_provenance(),
+        recv.expose_provenance(),
+        stream.expose_provenance(),
+    );
+    defer(comm, move || {
+        call(
+            std::ptr::with_exposed_provenance_mut(comm),
+            std::ptr::with_exposed_provenance(send),
+            std::ptr::with_exposed_provenance_mut(recv),
+            std::ptr::with_exposed_provenance_mut(stream),
+        )
+    })
+}
+
+fn execute_deferred(calls: Vec<Deferred>) -> NcclResult {
+    let mut lanes = BTreeMap::<_, Vec<_>>::new();
+    for (key, call) in calls {
+        lanes.entry(key).or_default().push(call);
+    }
+    if lanes.len() == 1 {
+        return execute_lane(lanes.into_values().next().unwrap());
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = lanes
+            .into_values()
+            .map(|calls| {
+                scope.spawn(move || {
+                    let status = execute_lane(calls);
+                    let error = (status != NCCL_SUCCESS)
+                        .then(|| crate::LAST_ERROR.with(|error| error.borrow().clone()));
+                    (status, error)
+                })
+            })
+            .collect();
+        let mut status = NCCL_SUCCESS;
+        for worker in workers {
+            let (result, error) = worker
+                .join()
+                .unwrap_or((NCCL_INTERNAL_ERROR, Default::default()));
+            if status == NCCL_SUCCESS && result != NCCL_SUCCESS {
+                status = result;
+                crate::LAST_ERROR.with(|slot| *slot.borrow_mut() = error.unwrap_or_default());
+            }
+        }
+        status
+    })
+}
+
+fn execute_lane(calls: Vec<Box<dyn FnOnce() -> NcclResult + Send>>) -> NcclResult {
+    for call in calls {
+        let status = call();
+        if status != NCCL_SUCCESS {
+            return status;
+        }
+    }
+    NCCL_SUCCESS
 }
 
 fn invalid_argument() -> NcclResult {
     GROUP.with(|group| {
         let mut group = group.borrow_mut();
-        if group.depth > 0 {
+        if !group.scopes.is_empty() {
             group.error = Some(NCCL_INVALID_ARGUMENT);
         }
     });
@@ -110,18 +192,82 @@ fn invalid_argument() -> NcclResult {
 fn submit(mut calls: Vec<Call>) -> NcclResult {
     let accepted = GROUP.with(|group| {
         let mut group = group.borrow_mut();
-        if group.immediate {
+        if !group.deferred.is_empty() {
             group.error = Some(NCCL_INVALID_USAGE);
         }
         if let Some(status) = group.error {
             return Err(status);
         }
-        if group.depth > 0 {
+        if let Some(&scope) = group.scopes.last() {
+            for call in &mut calls {
+                call.scope = scope;
+            }
             group.calls.append(&mut calls);
         }
         Ok(())
     });
     accepted.map_or_else(|status| status, |()| execute(calls))
+}
+
+fn reads_previous_receive(calls: &[Call]) -> bool {
+    let Some(first) = calls.first() else {
+        return false;
+    };
+    if calls.iter().all(|call| call.scope == first.scope) {
+        return false;
+    }
+    let mut receives = BTreeMap::<_, Vec<_>>::new();
+    for call in calls {
+        let prior = receives
+            .entry((call.comm.addr(), call.stream.addr()))
+            .or_default();
+        match call.buffer {
+            Buffer::Receive(target) => {
+                prior.push((
+                    call.scope,
+                    target.addr()..target.addr().saturating_add(call.bytes),
+                ));
+            }
+            Buffer::Send(source) => {
+                let start = source.addr();
+                let end = start.saturating_add(call.bytes);
+                if prior.iter().any(|(scope, target)| {
+                    *scope != call.scope && start < target.end && target.start < end
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn execute_grouped_calls(calls: Vec<Call>) -> NcclResult {
+    if !reads_previous_receive(&calls) {
+        return execute(calls);
+    }
+    // Nested exchange rounds can consume earlier receives on the same stream.
+    // Every round publishes before any later round stages its sends.
+    let mut lanes = BTreeMap::<_, (usize, usize)>::new();
+    let mut rounds: Vec<Vec<Call>> = Vec::new();
+    for call in calls {
+        let (scope, round) = lanes.entry(call.comm.addr()).or_insert((call.scope, 0));
+        if *scope != call.scope {
+            *scope = call.scope;
+            *round += 1;
+        }
+        if *round == rounds.len() {
+            rounds.push(Vec::new());
+        }
+        rounds[*round].push(call);
+    }
+    for round in rounds {
+        let status = execute(round);
+        if status != NCCL_SUCCESS {
+            return status;
+        }
+    }
+    NCCL_SUCCESS
 }
 
 fn point_to_point(
@@ -152,6 +298,7 @@ fn point_to_point(
         bytes,
         stream,
         buffer,
+        scope: 0,
     }])
 }
 
@@ -185,7 +332,7 @@ pub(crate) fn all_to_all(
     comm: *const Comm,
     stream: *mut c_void,
 ) -> NcclResult {
-    if send.is_null() || recv.is_null() || comm.is_null() || send == recv.cast_const() {
+    if send.is_null() || recv.is_null() || comm.is_null() {
         return invalid_argument();
     }
     let Some(dtype) = DataType::from_raw(datatype) else {
@@ -198,6 +345,7 @@ pub(crate) fn all_to_all(
     if bytes.checked_mul(world).is_none() {
         return invalid_argument();
     }
+    // Every send is staged before any receive is published, including aliases.
     let mut calls = Vec::new();
     if bytes > 0 {
         for peer in 0..world {
@@ -213,8 +361,83 @@ pub(crate) fn all_to_all(
                     bytes,
                     stream,
                     buffer,
+                    scope: 0,
                 });
             }
+        }
+    }
+    submit(calls)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RootedExchange {
+    Gather,
+    Scatter,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rooted_exchange(
+    exchange: RootedExchange,
+    send: *const c_void,
+    recv: *mut c_void,
+    count: usize,
+    datatype: i32,
+    root: i32,
+    comm: *const Comm,
+    stream: *mut c_void,
+) -> NcclResult {
+    if comm.is_null() || root < 0 {
+        return invalid_argument();
+    }
+    let Some(dtype) = DataType::from_raw(datatype) else {
+        return invalid_argument();
+    };
+    let Some(bytes) = count.checked_mul(dtype.bytes()) else {
+        return invalid_argument();
+    };
+    let root = root as usize;
+    let state = unsafe { &*comm };
+    if root >= state.world || bytes.checked_mul(state.world).is_none() {
+        return invalid_argument();
+    }
+    if bytes == 0 {
+        return submit(Vec::new());
+    }
+    let is_root = state.rank == root;
+    let mut calls = Vec::new();
+    let mut add = |peer, buffer| {
+        calls.push(Call {
+            comm,
+            peer,
+            dtype,
+            bytes,
+            stream,
+            buffer,
+            scope: 0,
+        });
+    };
+    match exchange {
+        RootedExchange::Gather => {
+            if send.is_null() || (is_root && recv.is_null()) {
+                return invalid_argument();
+            }
+            add(root, Buffer::Send(send));
+            if is_root {
+                for peer in 0..state.world {
+                    add(peer, Buffer::Receive(recv.wrapping_byte_add(peer * bytes)));
+                }
+            }
+        }
+        RootedExchange::Scatter => {
+            if recv.is_null() || (is_root && send.is_null()) {
+                return invalid_argument();
+            }
+            if is_root {
+                for peer in 0..state.world {
+                    add(peer, Buffer::Send(send.wrapping_byte_add(peer * bytes)));
+                }
+            }
+            add(root, Buffer::Receive(recv));
         }
     }
     submit(calls)
