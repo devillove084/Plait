@@ -8,10 +8,12 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::control::{
-    join_committed_context_group, join_committed_decode_context_group,
+    join_committed_context_group, join_committed_decode_context_group, join_committed_expert_group,
     join_committed_group_with_egress, join_committed_model_group,
 };
-use crate::{CommHandle, ContextParallelLayout, JoinGroup, Transport, backend_from_env};
+use crate::{
+    CommHandle, ContextParallelLayout, ExpertParallelLayout, JoinGroup, Transport, backend_from_env,
+};
 
 fn control_addresses(address: &str, seeds: Vec<String>) -> PyResult<(SocketAddr, Vec<SocketAddr>)> {
     let listen = address
@@ -257,6 +259,54 @@ pub(super) fn join_versioned_context_group(
     })
     .map_err(|error| {
         PyRuntimeError::new_err(format!("Plait context group join for {version:?}: {error}"))
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (address, seeds, version, devices, slot, device, timeout_ms, layout, replicated_egress_bytes=None))]
+pub(super) fn join_versioned_expert_group(
+    py: Python<'_>,
+    address: &str,
+    seeds: Vec<String>,
+    version: &str,
+    devices: Vec<(String, u32)>,
+    slot: usize,
+    device: usize,
+    timeout_ms: u32,
+    layout: (usize, usize, usize, usize),
+    replicated_egress_bytes: Option<u64>,
+) -> PyResult<[CommHandle; 6]> {
+    let request = join_request(address, seeds, version, devices, slot)?;
+    let version = request.version;
+    let backend = backend_from_env().map_err(PyValueError::new_err)?;
+    let timeout = Duration::from_millis(u64::from(timeout_ms));
+    let (tensor, prefill, decode, data) = layout;
+    let layout = ExpertParallelLayout {
+        context: ContextParallelLayout {
+            tensor,
+            prefill,
+            decode,
+        },
+        data,
+    };
+    py.allow_threads(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let axes = runtime.block_on(join_committed_expert_group(
+            request,
+            backend,
+            device,
+            timeout,
+            layout,
+            replicated_egress_bytes,
+        ))?;
+        Ok::<_, std::io::Error>(axes.map(|comm| CommHandle {
+            ptr: comm.into_raw(),
+        }))
+    })
+    .map_err(|error| {
+        PyRuntimeError::new_err(format!("Plait expert group join for {version:?}: {error}"))
     })
 }
 

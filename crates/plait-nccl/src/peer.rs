@@ -26,7 +26,9 @@ mod frame;
 mod rankless;
 pub(crate) mod requests;
 #[cfg(feature = "control")]
-pub use rankless::ContextParallelLayout;
+pub(crate) use rankless::ModelScopes;
+#[cfg(feature = "control")]
+pub use rankless::{ContextParallelLayout, ExpertParallelLayout};
 pub use rankless::{RanklessListener, RanklessMember};
 
 const COLLECTIVE_LANE: u8 = 0;

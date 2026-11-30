@@ -61,6 +61,7 @@ tlc -deadlock -config specs/PlaitRanklessPeerJoin.cfg specs/PlaitRanklessPeerJoi
 tlc -deadlock -config specs/PlaitRanklessLayout.cfg specs/PlaitRanklessLayout.tla
 tlc -deadlock -config specs/PlaitMixedPeerAxes.cfg specs/PlaitMixedPeerAxes.tla
 tlc -deadlock -config specs/PlaitMixedPeerAxesOdd.cfg specs/PlaitMixedPeerAxes.tla
+tlc -deadlock -config specs/PlaitExpertPeerAxes.cfg specs/PlaitExpertPeerAxes.tla
 tlc -deadlock -config specs/PlaitPeerRevocation.cfg specs/PlaitPeerRevocation.tla
 tlc -deadlock -config specs/PlaitPeerFailover.cfg specs/PlaitPeerFailover.tla
 tlc -deadlock -config specs/PlaitHostQuarantine.cfg specs/PlaitHostQuarantine.tla

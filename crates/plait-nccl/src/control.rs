@@ -18,15 +18,16 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
 
+use crate::peer::ModelScopes;
 use crate::{
-    BackendKind, Comm, ContextParallelLayout, PeerGroup, RanklessComm, RanklessListener,
-    create_runtime,
+    BackendKind, Comm, ContextParallelLayout, ExpertParallelLayout, PeerGroup, RanklessComm,
+    RanklessListener, create_runtime,
 };
 
 enum JoinAxes {
     Single,
     TensorPipeline(usize),
-    Context(ContextParallelLayout),
+    Model(ModelScopes),
 }
 
 impl JoinAxes {
@@ -34,7 +35,7 @@ impl JoinAxes {
         match self {
             Self::Single => 1,
             Self::TensorPipeline(_) => 2,
-            Self::Context(layout) => layout.scope_count(),
+            Self::Model(layout) => layout.count(),
         }
     }
 }
@@ -125,7 +126,8 @@ pub async fn join_committed_decode_context_group(
         prefill: 1,
         decode: decode_context_parallel,
     };
-    if !layout.valid(request.layout.len()) {
+    let scopes = ModelScopes::Context(layout);
+    if !scopes.valid(request.layout.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid TP, PP and DCP geometry",
@@ -137,7 +139,7 @@ pub async fn join_committed_decode_context_group(
         device,
         timeout,
         replicated_egress_bytes,
-        JoinAxes::Context(layout),
+        JoinAxes::Model(scopes),
     )
     .await?
     .try_into()
@@ -165,11 +167,41 @@ pub async fn join_committed_context_group(
         device,
         timeout,
         replicated_egress_bytes,
-        JoinAxes::Context(layout),
+        JoinAxes::Model(ModelScopes::Context(layout)),
     )
     .await?
     .try_into()
     .map_err(|_| io::Error::other("expected TP, PP, DCP and PCP communicators"))
+}
+
+/// Join TP, PP, DCP, PCP, DP and EP scopes under a single device grant.
+/// EP includes each replica's workers in the same pipeline stage.
+pub async fn join_committed_expert_group(
+    request: JoinGroup,
+    backend: BackendKind,
+    device: usize,
+    timeout: Duration,
+    layout: ExpertParallelLayout,
+    replicated_egress_bytes: Option<u64>,
+) -> io::Result<[RanklessComm; 6]> {
+    let scopes = ModelScopes::Expert(layout);
+    if !scopes.valid(request.layout.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid DP, TP, PP, PCP and DCP geometry for the expert group",
+        ));
+    }
+    join(
+        request,
+        backend,
+        device,
+        timeout,
+        replicated_egress_bytes,
+        JoinAxes::Model(scopes),
+    )
+    .await?
+    .try_into()
+    .map_err(|_| io::Error::other("expected TP, PP, DCP, PCP, DP and EP communicators"))
 }
 
 async fn join(
@@ -313,12 +345,18 @@ async fn connect(
             JoinAxes::TensorPipeline(tp) => listener
                 .connect_axes(manifest.members, &order, tp, timeout, remaining)
                 .map(|(tensor, pipeline)| vec![tensor, pipeline]),
-            JoinAxes::Context(context) if context.prefill == 1 => listener
-                .connect_context_axes::<3>(manifest.members, &order, context, timeout, remaining)
-                .map(Vec::from),
-            JoinAxes::Context(context) => listener
-                .connect_context_axes::<4>(manifest.members, &order, context, timeout, remaining)
-                .map(|groups| Vec::from(groups)),
+            JoinAxes::Model(scopes) => match scopes.count() {
+                3 => listener
+                    .connect_model_scopes::<3>(manifest.members, &order, scopes, timeout, remaining)
+                    .map(Vec::from),
+                4 => listener
+                    .connect_model_scopes::<4>(manifest.members, &order, scopes, timeout, remaining)
+                    .map(Vec::from),
+                6 => listener
+                    .connect_model_scopes::<6>(manifest.members, &order, scopes, timeout, remaining)
+                    .map(Vec::from),
+                _ => unreachable!("unsupported model scope count"),
+            },
         }
     })
     .await

@@ -31,10 +31,6 @@ pub struct ContextParallelLayout {
 
 #[cfg(feature = "control")]
 impl ContextParallelLayout {
-    pub(crate) fn scope_count(self) -> usize {
-        if self.prefill > 1 { 4 } else { 3 }
-    }
-
     pub(crate) fn valid(self, width: usize) -> bool {
         let Some(stage) = self.tensor.checked_mul(self.prefill) else {
             return false;
@@ -43,7 +39,7 @@ impl ContextParallelLayout {
             return false;
         }
         if self.prefill == 1 {
-            self.decode > 1 && self.tensor % self.decode == 0
+            self.tensor % self.decode == 0
         } else {
             [1, self.prefill, stage].contains(&self.decode)
         }
@@ -70,6 +66,106 @@ impl ContextParallelLayout {
                 .step_by(self.tensor)
                 .collect(),
         ]
+    }
+}
+
+/// MoE layout ordered by DP, PP, PCP, then TP.
+#[cfg(feature = "control")]
+#[derive(Clone, Copy)]
+pub struct ExpertParallelLayout {
+    pub context: ContextParallelLayout,
+    pub data: usize,
+}
+
+#[cfg(feature = "control")]
+#[derive(Clone, Copy)]
+pub(crate) enum ModelScopes {
+    Context(ContextParallelLayout),
+    Expert(ExpertParallelLayout),
+}
+
+#[cfg(feature = "control")]
+impl ModelScopes {
+    pub(crate) fn count(self) -> usize {
+        match self {
+            Self::Context(context) => {
+                if context.prefill > 1 {
+                    4
+                } else {
+                    3
+                }
+            }
+            Self::Expert(_) => 6,
+        }
+    }
+
+    pub(crate) fn valid(self, width: usize) -> bool {
+        match self {
+            Self::Context(context) => {
+                (context.prefill > 1 || context.decode > 1) && context.valid(width)
+            }
+            Self::Expert(expert) => {
+                width.checked_rem(expert.data) == Some(0)
+                    && expert.context.valid(width / expert.data)
+            }
+        }
+    }
+
+    fn members(self, width: usize, slot: usize) -> [Vec<usize>; 6] {
+        match self {
+            Self::Context(context) => {
+                let [tp, pp, dcp, pcp] = context.members(width, slot);
+                [tp, pp, dcp, pcp, Vec::new(), Vec::new()]
+            }
+            Self::Expert(expert) => {
+                let replica_width = width / expert.data;
+                let local = slot % replica_width;
+                let replica_start = slot - local;
+                let [tp, pp, dcp, pcp] =
+                    expert
+                        .context
+                        .members(replica_width, local)
+                        .map(|mut members| {
+                            for member in &mut members {
+                                *member += replica_start;
+                            }
+                            members
+                        });
+                let stage_width = expert.context.tensor * expert.context.prefill;
+                let stage_start = local - local % stage_width;
+                let dp = (local..width).step_by(replica_width).collect();
+                let ep = (stage_start..width)
+                    .step_by(replica_width)
+                    .flat_map(|start| start..start + stage_width)
+                    .collect();
+                [tp, pp, dcp, pcp, dp, ep]
+            }
+        }
+    }
+
+    fn wire_digest(self, binding: &GrantBinding) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        let context = match self {
+            Self::Context(context) => {
+                if context.prefill > 1 {
+                    digest.update(b"plait-peer-context-v1");
+                    digest.update((context.prefill as u64).to_le_bytes());
+                } else {
+                    digest.update(b"plait-peer-decode-context-v1");
+                }
+                context
+            }
+            Self::Expert(expert) => {
+                digest.update(b"plait-peer-expert-v1");
+                digest.update((expert.data as u64).to_le_bytes());
+                digest.update((expert.context.prefill as u64).to_le_bytes());
+                expert.context
+            }
+        };
+        digest.update(binding.handshake_digest);
+        digest.update((context.tensor as u64).to_le_bytes());
+        digest.update((context.decode as u64).to_le_bytes());
+        digest.finalize().into()
     }
 }
 
@@ -190,20 +286,20 @@ impl RanklessListener {
     }
 
     #[cfg(feature = "control")]
-    pub(crate) fn connect_context_axes<const SCOPES: usize>(
+    pub(crate) fn connect_model_scopes<const SCOPES: usize>(
         self,
         members: Vec<RanklessMember>,
         layout: &[DeviceId],
-        context: ContextParallelLayout,
+        scopes: ModelScopes,
         timeout: Duration,
         bootstrap_timeout: Duration,
     ) -> io::Result<[Arc<PeerGroup>; SCOPES]> {
         let (slot, endpoints, binding) = self.resolve(members, Some(layout))?;
         let width = endpoints.len();
-        if !context.valid(width) || SCOPES != context.scope_count() {
-            return Err(invalid("invalid TP, PP, PCP and DCP geometry"));
+        if !scopes.valid(width) || SCOPES != scopes.count() {
+            return Err(invalid("invalid committed model scope geometry"));
         }
-        let axes = context.members(width, slot);
+        let axes = scopes.members(width, slot);
         let mut expected = vec![[false; SCOPES]; width];
         for (axis, members) in axes.iter().take(SCOPES).enumerate() {
             for &member in members {
@@ -212,17 +308,7 @@ impl RanklessListener {
         }
 
         // Overlapping scopes use separate streams bound to the same grant.
-        let mut digest = Sha256::new();
-        if context.prefill > 1 {
-            digest.update(b"plait-peer-context-v1");
-            digest.update((context.prefill as u64).to_le_bytes());
-        } else {
-            digest.update(b"plait-peer-decode-context-v1");
-        }
-        digest.update(binding.handshake_digest);
-        digest.update((context.tensor as u64).to_le_bytes());
-        digest.update((context.decode as u64).to_le_bytes());
-        let manifest = self.listener.wire_digest(digest.finalize().into());
+        let manifest = self.listener.wire_digest(scopes.wire_digest(&binding));
         let requests = requests::Dispatcher::from_env(self.listener.staging_ceiling)?;
         let mut links = self.listener.connect_link_sets(
             &endpoints,
@@ -396,14 +482,14 @@ mod tests {
                 scope.spawn(move || {
                     let timeout = Duration::from_secs(5);
                     let [tp, pp, dcp] = listener
-                        .connect_context_axes(
+                        .connect_model_scopes(
                             members,
                             layout,
-                            ContextParallelLayout {
+                            ModelScopes::Context(ContextParallelLayout {
                                 tensor: 4,
                                 prefill: 1,
                                 decode: 2,
-                            },
+                            }),
                             timeout,
                             timeout,
                         )
@@ -501,7 +587,13 @@ mod tests {
                 workers.spawn(move || {
                     let timeout = Duration::from_secs(5);
                     let groups = listener
-                        .connect_context_axes::<4>(members, layout, context, timeout, timeout)
+                        .connect_model_scopes::<4>(
+                            members,
+                            layout,
+                            ModelScopes::Context(context),
+                            timeout,
+                            timeout,
+                        )
                         .unwrap();
                     let stage_start = ((slot / 4) * 4) as u8;
                     let slot = slot as u8;
@@ -525,6 +617,96 @@ mod tests {
                                     .execute(Collective::AllGather(DataType::Uint8), &[slot])
                                     .unwrap();
                                 assert_eq!(gathered, ranks);
+                            });
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn experts_span_data_replicas_within_each_pipeline_stage() {
+        let layout = (0..8)
+            .map(|slot| DeviceId::new(NodeId::from_bytes([slot; 16]), 0))
+            .collect::<Vec<_>>();
+        let version = GroupVersion {
+            group: GroupId(NodeId::from_bytes([19; 16])),
+            epoch: 2,
+        };
+        let listeners = layout
+            .iter()
+            .enumerate()
+            .map(|(slot, &device)| {
+                RanklessListener::bind(
+                    "127.0.0.1:0".parse().unwrap(),
+                    [slot as u8; 16],
+                    WorkerGrant {
+                        version,
+                        device,
+                        incarnation: 1,
+                        fence: 1,
+                    },
+                )
+                .unwrap()
+                .with_staging_ceiling(4)
+            })
+            .collect::<Vec<_>>();
+        let members = listeners
+            .iter()
+            .map(RanklessListener::member)
+            .collect::<Vec<_>>();
+        let digest = GroupManifest::new(version, members.clone())
+            .unwrap()
+            .digest();
+        let expert = ExpertParallelLayout {
+            context: ContextParallelLayout {
+                tensor: 2,
+                prefill: 1,
+                decode: 1,
+            },
+            data: 2,
+        };
+        assert!(!ModelScopes::Expert(ExpertParallelLayout { data: 3, ..expert }).valid(8));
+        std::thread::scope(|workers| {
+            for (slot, listener) in listeners.into_iter().enumerate() {
+                let layout = &layout;
+                let members = members.clone();
+                workers.spawn(move || {
+                    let timeout = Duration::from_secs(5);
+                    let [tp, pp, _, _, dp, ep] = listener
+                        .connect_model_scopes::<6>(
+                            members,
+                            layout,
+                            ModelScopes::Expert(expert),
+                            timeout,
+                            timeout,
+                        )
+                        .unwrap();
+                    let reservation = dp.requests.admit(3).unwrap();
+                    assert!(ep.requests.admit(2).is_none());
+                    drop(reservation);
+                    let slot = slot as u8;
+                    let replica = slot & !3;
+                    let stage = slot & 2;
+                    let local = slot & 3;
+                    let expected = [
+                        vec![replica + stage, replica + stage + 1],
+                        vec![replica + slot % 2, replica + slot % 2 + 2],
+                        vec![local, local + 4],
+                        vec![stage, stage + 1, stage + 4, stage + 5],
+                    ];
+                    std::thread::scope(|axes| {
+                        for (group, ranks) in [tp, pp, dp, ep].into_iter().zip(expected) {
+                            axes.spawn(move || {
+                                assert_eq!(group.manifest_digest(), Some(digest));
+                                assert_eq!(ranks[group.slot()], slot);
+                                assert_eq!(
+                                    group
+                                        .execute(Collective::AllGather(DataType::Uint8), &[slot])
+                                        .unwrap(),
+                                    ranks,
+                                );
                             });
                         }
                     });

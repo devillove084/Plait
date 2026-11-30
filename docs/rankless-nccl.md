@@ -746,6 +746,21 @@ grant's staging limit. A worker reports ready after both axes connect. Ending
 its grant closes both communicators. Rust clients can use
 `join_committed_model_group` to obtain the two communicators.
 
+For MoE, set `expert_parallel: true` and `data_parallel` in the launch
+recipe. The width is DP × PP × PCP × TP. With coupled DP replicas,
+set `workers_per_host_multiple` in the placement recipe to PP × PCP × TP.
+The vLLM multiprocess executor keeps each replica on one host and supports
+hosts contributing different numbers of replicas.
+
+The device order is DP, PP, PCP, then TP. Workers in a DP subgroup share
+the same local slot across replicas. Workers in an EP subgroup share one
+pipeline stage across replicas. vLLM uses the DP subgroup for ordinary
+MoE exchange and the EP subgroup when the inputs are sequence-parallel.
+The current backend dispatches with AllGatherV and combines with
+ReduceScatterV. Expert placement is fixed for the lifetime of each version.
+Prepare a successor to change the layout. Rust clients can obtain the six
+communication scopes with `join_committed_expert_group`.
+
 #### Verify four-vendor TP4 over HTTP
 
 The integration test installed vLLM `0.31.0+plait.acea9b5ad` and the Plait

@@ -27,6 +27,14 @@ produces a counterexample to `ExpiryUsesCurrentEvidence`. One trace commits a
 stale expiry after a renewal. The other commits expiry after the live
 version set changes.
 
+The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
+layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered
+slot lists with equivalence classes over worker coordinates. The four
+replica-local axes stay within a replica. DP crosses replicas at the same
+local slot, EP crosses replicas within one pipeline stage, and every
+participant agrees on the transposed DCP order. Run
+`tlc -deadlock -config specs/PlaitExpertPeerAxes.cfg specs/PlaitExpertPeerAxes.tla`.
+
 ## Symbolic proof results
 
 TLAPS `e4d66f4` reran both proof modules in strict mode against release

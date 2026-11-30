@@ -358,6 +358,30 @@ class NCCLLibrary:
         self._comms.update(axes)
         return axes
 
+    def join_versioned_expert_group(
+        self,
+        host: str,
+        seeds: list[str],
+        version: str,
+        devices: list[tuple[str, int]],
+        slot: int,
+        layout: tuple[int, int, int, int],
+        *,
+        replicated_egress_bytes: int | None = None,
+    ) -> tuple[CommHandle, CommHandle, CommHandle, CommHandle, CommHandle, CommHandle]:
+        """Join TP, PP, DCP, PCP, DP and EP for a (TP, PCP, DCP, DP) layout."""
+        if self.device is None:
+            raise ValueError("a versioned group requires the local accelerator index")
+        address = f"[{host}]:0" if ":" in host else f"{host}:0"
+        timeout_ms = int(os.environ.get("PLAIT_NCCL_TIMEOUT_MS", "120000"))
+        tp, pp, dcp, pcp, dp, ep = _plait_nccl.join_versioned_expert_group(
+            address, seeds, version, devices, slot, self.device, timeout_ms,
+            layout, replicated_egress_bytes,
+        )
+        axes = tuple(CommHandle(comm) for comm in (tp, pp, dcp, pcp, dp, ep))
+        self._comms.update(axes)
+        return axes
+
     def ncclAllReduce(self, sendbuff, recvbuff, count: int, datatype: int, op: int, comm: CommHandle, stream) -> None:
         send = _ptr(sendbuff)
         recv = _ptr(recvbuff)
