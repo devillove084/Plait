@@ -306,6 +306,31 @@ class NCCLLibrary:
         self._comms.update((tensor, pipeline))
         return tensor, pipeline
 
+    def join_versioned_decode_context_group(
+        self,
+        host: str,
+        seeds: list[str],
+        version: str,
+        devices: list[tuple[str, int]],
+        slot: int,
+        tensor_parallel: int,
+        decode_context_parallel: int,
+        *,
+        replicated_egress_bytes: int | None = None,
+    ) -> tuple[CommHandle, CommHandle, CommHandle]:
+        """Join the version's TP, PP and DCP scopes using one device grant."""
+        if self.device is None:
+            raise ValueError("a versioned group requires the local accelerator index")
+        address = f"[{host}]:0" if ":" in host else f"{host}:0"
+        timeout_ms = int(os.environ.get("PLAIT_NCCL_TIMEOUT_MS", "120000"))
+        tp, pp, dcp = _plait_nccl.join_versioned_decode_context_group(
+            address, seeds, version, devices, slot, self.device, timeout_ms,
+            tensor_parallel, decode_context_parallel, replicated_egress_bytes,
+        )
+        tensor, pipeline, context = CommHandle(tp), CommHandle(pp), CommHandle(dcp)
+        self._comms.update((tensor, pipeline, context))
+        return tensor, pipeline, context
+
     def ncclAllReduce(self, sendbuff, recvbuff, count: int, datatype: int, op: int, comm: CommHandle, stream) -> None:
         send = _ptr(sendbuff)
         recv = _ptr(recvbuff)

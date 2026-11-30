@@ -18,7 +18,24 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
 
+use crate::peer::decode_context_shape;
 use crate::{BackendKind, Comm, PeerGroup, RanklessComm, RanklessListener, create_runtime};
+
+enum JoinAxes {
+    Single,
+    TensorPipeline(usize),
+    DecodeContext { tensor: usize, context: usize },
+}
+
+impl JoinAxes {
+    fn count(&self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::TensorPipeline(_) => 2,
+            Self::DecodeContext { .. } => 3,
+        }
+    }
+}
 
 /// A caller's local device grant identity and the desired collective slot order.
 pub struct JoinGroup {
@@ -53,10 +70,10 @@ pub(crate) async fn join_committed_group_with_egress(
         device,
         timeout,
         replicated_egress_bytes,
-        None,
+        JoinAxes::Single,
     )
     .await
-    .map(|(group, _)| group)
+    .map(|mut groups| groups.pop().expect("single-axis join produced a group"))
 }
 
 /// Join both communication axes of a rectangular vLLM-style model layout.
@@ -76,19 +93,55 @@ pub async fn join_committed_model_group(
             "mixed layout requires nontrivial TP and PP sizes",
         ));
     }
-    let (tensor, pipeline) = join(
+    let [tensor, pipeline] = join(
         request,
         backend,
         device,
         timeout,
         replicated_egress_bytes,
-        Some(tensor_parallel),
+        JoinAxes::TensorPipeline(tensor_parallel),
     )
-    .await?;
-    Ok((
-        tensor,
-        pipeline.expect("mixed group has a pipeline communicator"),
-    ))
+    .await?
+    .try_into()
+    .map_err(|_| io::Error::other("expected TP and PP communicators"))?;
+    Ok((tensor, pipeline))
+}
+
+/// Join TP, PP and DCP scopes under one published endpoint and device grant.
+/// Without prefill context parallelism, DCP subdivides each TP row.
+pub async fn join_committed_decode_context_group(
+    request: JoinGroup,
+    backend: BackendKind,
+    device: usize,
+    timeout: Duration,
+    tensor_parallel: usize,
+    decode_context_parallel: usize,
+    replicated_egress_bytes: Option<u64>,
+) -> io::Result<[RanklessComm; 3]> {
+    if !decode_context_shape(
+        request.layout.len(),
+        tensor_parallel,
+        decode_context_parallel,
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TP, PP and DCP geometry",
+        ));
+    }
+    join(
+        request,
+        backend,
+        device,
+        timeout,
+        replicated_egress_bytes,
+        JoinAxes::DecodeContext {
+            tensor: tensor_parallel,
+            context: decode_context_parallel,
+        },
+    )
+    .await?
+    .try_into()
+    .map_err(|_| io::Error::other("expected TP, PP and DCP communicators"))
 }
 
 async fn join(
@@ -97,8 +150,8 @@ async fn join(
     device: usize,
     timeout: Duration,
     replicated_egress_bytes: Option<u64>,
-    tensor_parallel: Option<usize>,
-) -> io::Result<(RanklessComm, Option<RanklessComm>)> {
+    axes: JoinAxes,
+) -> io::Result<Vec<RanklessComm>> {
     let layout: BTreeSet<_> = request.layout.iter().copied().collect();
     if layout.len() != request.layout.len()
         || !layout.contains(&request.member)
@@ -128,7 +181,7 @@ async fn join(
             device,
             deadline,
             timeout,
-            (replicated_egress_bytes, tensor_parallel),
+            (replicated_egress_bytes, axes),
         ),
     )
     .await
@@ -142,9 +195,9 @@ async fn connect(
     device: usize,
     deadline: Instant,
     timeout: Duration,
-    transport_options: (Option<u64>, Option<usize>),
-) -> io::Result<(RanklessComm, Option<RanklessComm>)> {
-    let (replicated_egress_bytes, tensor_parallel) = transport_options;
+    transport_options: (Option<u64>, JoinAxes),
+) -> io::Result<Vec<RanklessComm>> {
+    let (replicated_egress_bytes, axes) = transport_options;
     let failure_scope = match std::env::var("PLAIT_DEVICE_FAILURE_SCOPE") {
         Err(std::env::VarError::NotPresent) => DeviceFailureScope::default(),
         Ok(value) if value == "host" => DeviceFailureScope::Host,
@@ -197,10 +250,9 @@ async fn connect(
         .into_iter()
         .find(|grant| grant.device == member)
         .ok_or_else(|| io::Error::other("this device has no grant for this group"))?;
-    let runtime = create_runtime(backend, device).map_err(io::Error::other)?;
-    let pipeline_runtime = tensor_parallel
+    let runtimes = (0..axes.count())
         .map(|_| create_runtime(backend, device).map_err(io::Error::other))
-        .transpose()?;
+        .collect::<io::Result<Vec<_>>>()?;
     let mut listener = RanklessListener::bind(listen, *session.as_bytes(), grant)?;
     if let Some(bytes) = replicated_egress_bytes {
         listener.set_replicated_egress_bytes(bytes);
@@ -224,20 +276,30 @@ async fn connect(
 
     let listener = listener.with_staging_ceiling(control.staging_bytes(grant).await);
     // Other local participants may be using this runtime to finish their joins.
-    let (group, pipeline) = tokio::task::spawn_blocking(move || {
+    let groups = tokio::task::spawn_blocking(move || {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if let Some(tp) = tensor_parallel {
-            let (group, pipeline) =
-                listener.connect_axes(manifest.members, &order, tp, timeout, remaining)?;
-            Ok((group, Some(pipeline)))
-        } else {
-            let group = listener.connect(manifest.members, Some(&order), timeout, remaining)?;
-            Ok::<_, io::Error>((group, None))
+        match axes {
+            JoinAxes::Single => listener
+                .connect(manifest.members, Some(&order), timeout, remaining)
+                .map(|group| vec![group]),
+            JoinAxes::TensorPipeline(tp) => listener
+                .connect_axes(manifest.members, &order, tp, timeout, remaining)
+                .map(|(tensor, pipeline)| vec![tensor, pipeline]),
+            JoinAxes::DecodeContext { tensor, context } => listener
+                .connect_decode_context_axes(
+                    manifest.members,
+                    &order,
+                    tensor,
+                    context,
+                    timeout,
+                    remaining,
+                )
+                .map(|groups| Vec::from(groups)),
         }
     })
     .await
     .map_err(io::Error::other)??;
-    let digest = group
+    let digest = groups[0]
         .manifest_digest()
         .ok_or_else(|| io::Error::other("peer group failed during startup"))?;
     control
@@ -260,15 +322,16 @@ async fn connect(
         },
         attempted: OnceLock::new(),
     });
-    group.watch_grant(reporter.clone());
-    let mut watched = vec![Arc::downgrade(&group)];
-    let pipeline = pipeline.zip(pipeline_runtime).map(|(pipeline, runtime)| {
-        pipeline.watch_grant(reporter);
-        watched.push(Arc::downgrade(&pipeline));
-        Comm::rankless_from_peers(pipeline, device, runtime)
-    });
+    let watched = groups.iter().map(Arc::downgrade).collect();
+    for group in &groups {
+        group.watch_grant(reporter.clone());
+    }
     executor.spawn(control.watch(watched, grant, OpId::new(session, 4), closes));
-    Ok((Comm::rankless_from_peers(group, device, runtime), pipeline))
+    Ok(groups
+        .into_iter()
+        .zip(runtimes)
+        .map(|(group, runtime)| Comm::rankless_from_peers(group, device, runtime))
+        .collect())
 }
 
 #[cfg(feature = "python")]

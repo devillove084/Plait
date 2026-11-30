@@ -136,6 +136,88 @@ impl RanklessListener {
         Ok((tensor, pipeline))
     }
 
+    #[cfg(feature = "control")]
+    pub(crate) fn connect_decode_context_axes(
+        self,
+        members: Vec<RanklessMember>,
+        layout: &[DeviceId],
+        tensor_parallel: usize,
+        decode_context_parallel: usize,
+        timeout: Duration,
+        bootstrap_timeout: Duration,
+    ) -> io::Result<[Arc<PeerGroup>; 3]> {
+        let (slot, endpoints, binding) = self.resolve(members, Some(layout))?;
+        let width = endpoints.len();
+        if !decode_context_shape(width, tensor_parallel, decode_context_parallel) {
+            return Err(invalid("invalid TP, PP and DCP geometry"));
+        }
+        let tensor_slot = slot % tensor_parallel;
+        let stage = slot / tensor_parallel;
+        let row_start = stage * tensor_parallel;
+        let context_start = slot - tensor_slot % decode_context_parallel;
+        let axes = [
+            (row_start..row_start + tensor_parallel).collect::<Vec<_>>(),
+            (tensor_slot..width).step_by(tensor_parallel).collect(),
+            (context_start..context_start + decode_context_parallel).collect(),
+        ];
+        let slots = [tensor_slot, stage, tensor_slot % decode_context_parallel];
+        let mut expected = vec![[false; 3]; width];
+        for (axis, members) in axes.iter().enumerate() {
+            for &member in members {
+                expected[member][axis] = true;
+            }
+        }
+
+        // A pair in the same DCP and TP groups needs two independent streams.
+        // The layout digest and lane number bind both streams to this grant.
+        let mut digest = Sha256::new();
+        digest.update(b"plait-peer-decode-context-v1");
+        digest.update(binding.handshake_digest);
+        digest.update((tensor_parallel as u64).to_le_bytes());
+        digest.update((decode_context_parallel as u64).to_le_bytes());
+        let manifest = self.listener.wire_digest(digest.finalize().into());
+        let requests = requests::Dispatcher::from_env(self.listener.staging_ceiling)?;
+        let mut links = self.listener.connect_link_sets(
+            &endpoints,
+            &expected,
+            Bootstrap::new(slot, manifest, timeout, bootstrap_timeout)?,
+        )?;
+        Ok(std::array::from_fn(|axis| {
+            let members = &axes[axis];
+            let mut digest = Sha256::new();
+            digest.update(manifest);
+            digest.update([axis as u8]);
+            digest.update((members[0] as u64).to_le_bytes());
+            let devices = members
+                .iter()
+                .map(|&member| binding.devices[member])
+                .collect();
+            let links = members
+                .iter()
+                .map(|&member| links[member][axis].take())
+                .collect();
+            PeerGroup::new(
+                slots[axis],
+                links,
+                digest.finalize().into(),
+                timeout,
+                if axis == 0 {
+                    self.listener.replicated_egress_bytes
+                } else {
+                    None
+                },
+                requests.share_staging(),
+                Some(GrantBinding {
+                    devices,
+                    digest: binding.digest,
+                    handshake_digest: manifest,
+                    #[cfg(feature = "python")]
+                    local_grant: self.grant,
+                }),
+            )
+        }))
+    }
+
     fn resolve(
         &self,
         members: Vec<RanklessMember>,
@@ -187,6 +269,11 @@ impl RanklessListener {
     }
 }
 
+#[cfg(feature = "control")]
+pub(crate) fn decode_context_shape(width: usize, tp: usize, dcp: usize) -> bool {
+    dcp > 1 && tp >= dcp && tp % dcp == 0 && width > 0 && width % tp == 0
+}
+
 fn order_members(
     members: Vec<RanklessMember>,
     layout: &[DeviceId],
@@ -221,6 +308,90 @@ mod tests {
     use crate::{DataType, ReduceOp};
     use plait_core::NodeId;
     use plait_core::group::{GroupId, GroupVersion};
+
+    #[test]
+    fn decode_context_uses_independent_lanes_within_each_tensor_row() {
+        let version = GroupVersion {
+            group: GroupId(NodeId::from_bytes([7; 16])),
+            epoch: 2,
+        };
+        let layout = (0..8)
+            .map(|slot| DeviceId::new(NodeId::from_bytes([slot; 16]), 0))
+            .collect::<Vec<_>>();
+        let listeners = layout
+            .iter()
+            .enumerate()
+            .map(|(slot, &device)| {
+                RanklessListener::bind(
+                    "127.0.0.1:0".parse().unwrap(),
+                    [slot as u8; 16],
+                    WorkerGrant {
+                        version,
+                        device,
+                        incarnation: 1,
+                        fence: 1,
+                    },
+                )
+                .unwrap()
+                .with_staging_ceiling(4)
+            })
+            .collect::<Vec<_>>();
+        let members = listeners
+            .iter()
+            .map(RanklessListener::member)
+            .collect::<Vec<_>>();
+        let digest = GroupManifest::new(version, members.clone())
+            .unwrap()
+            .digest();
+        std::thread::scope(|scope| {
+            for (slot, listener) in listeners.into_iter().enumerate() {
+                let members = members.clone();
+                let layout = &layout;
+                scope.spawn(move || {
+                    let timeout = Duration::from_secs(5);
+                    let [tp, pp, dcp] = listener
+                        .connect_decode_context_axes(members, layout, 4, 2, timeout, timeout)
+                        .unwrap();
+                    assert_eq!((tp.world(), pp.world(), dcp.world()), (4, 2, 2));
+                    assert_eq!(
+                        (tp.slot(), pp.slot(), dcp.slot()),
+                        (slot % 4, slot / 4, slot % 2)
+                    );
+                    assert_eq!(dcp.manifest_digest(), Some(digest));
+                    assert_eq!(dcp.device_slot(layout[slot ^ 1]), Some((slot ^ 1) % 2));
+                    assert_eq!(dcp.device_slot(layout[slot ^ 2]), None);
+                    let reservation = tp.requests.admit(3).unwrap();
+                    assert!(dcp.requests.admit(2).is_none());
+                    drop(reservation);
+
+                    std::thread::scope(|axes| {
+                        let tensor = axes.spawn(|| {
+                            tp.execute(
+                                Collective::AllReduce(DataType::Int32, ReduceOp::Sum),
+                                &(slot as i32).to_ne_bytes(),
+                            )
+                            .unwrap()
+                        });
+                        let pipeline = axes.spawn(|| {
+                            pp.execute(Collective::AllGather(DataType::Uint8), &[slot as u8])
+                                .unwrap()
+                        });
+                        let context = dcp
+                            .execute(Collective::AllGather(DataType::Uint8), &[slot as u8])
+                            .unwrap();
+                        let pair_start = (slot & !1) as u8;
+                        assert_eq!(context, [pair_start, pair_start + 1]);
+                        assert_eq!(
+                            pipeline.join().unwrap(),
+                            [(slot % 4) as u8, (slot % 4 + 4) as u8]
+                        );
+                        let total = 6 + 16 * (slot / 4) as i32;
+                        assert_eq!(tensor.join().unwrap(), total.to_ne_bytes());
+                    });
+                });
+            }
+        });
+    }
 
     #[test]
     fn mixed_axes_have_distinct_peers_and_share_the_grant_staging_budget() {

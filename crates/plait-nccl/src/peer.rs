@@ -25,6 +25,8 @@ use crate::{DataType, ReduceOp, host_reduce, reduce_bytes, reduce_fp8_to_f32, re
 mod frame;
 mod rankless;
 pub(crate) mod requests;
+#[cfg(feature = "control")]
+pub(crate) use rankless::decode_context_shape;
 pub use rankless::{RanklessListener, RanklessMember};
 
 const COLLECTIVE_LANE: u8 = 0;
@@ -154,6 +156,17 @@ impl Listener {
         expected: &[bool],
         bootstrap: Bootstrap,
     ) -> io::Result<Vec<Option<Link>>> {
+        let expected: Vec<_> = expected.iter().map(|&peer| [peer]).collect();
+        self.connect_link_sets(members, &expected, bootstrap)
+            .map(|rows| rows.into_iter().map(|[link]| link).collect())
+    }
+
+    fn connect_link_sets<const SCOPES: usize>(
+        &self,
+        members: &[Endpoint],
+        expected: &[[bool; SCOPES]],
+        bootstrap: Bootstrap,
+    ) -> io::Result<Vec<[Option<Link>; SCOPES]>> {
         let slot = bootstrap.slot;
         if members.len() != expected.len()
             || members.len() > i32::MAX as usize
@@ -176,7 +189,9 @@ impl Listener {
         {
             return Err(io::Error::other("invalid peer group manifest"));
         }
-        let mut connections = (0..members.len()).map(|_| [None, None]).collect::<Vec<_>>();
+        let mut connections = (0..members.len())
+            .map(|_| std::array::from_fn(|_| [None, None]))
+            .collect::<Vec<_>>();
         let (incoming, local_and_outgoing) = connections.split_at_mut(slot);
         thread::scope(|scope| {
             let inbound =
@@ -190,21 +205,24 @@ impl Listener {
             dialed.and(accepted)
         })?;
         let mut links = Vec::with_capacity(members.len());
-        for (index, [collective, direct]) in connections.into_iter().enumerate() {
-            let link = match (collective, direct) {
-                (Some(collective), Some(direct)) => {
-                    collective.set_nonblocking(true)?;
-                    Some(Link {
-                        collective,
-                        direct_write: Mutex::new(None),
-                        direct_read: Mutex::new(()),
-                        direct,
-                    })
-                }
-                (None, None) if index == slot || !expected[index] => None,
-                _ => return Err(io::Error::other("peer group is missing a wire lane")),
-            };
-            links.push(link);
+        for (index, scopes) in connections.into_iter().enumerate() {
+            let mut row = std::array::from_fn(|_| None);
+            for (scope, [collective, direct]) in scopes.into_iter().enumerate() {
+                row[scope] = match (collective, direct) {
+                    (Some(collective), Some(direct)) => {
+                        collective.set_nonblocking(true)?;
+                        Some(Link {
+                            collective,
+                            direct_write: Mutex::new(None),
+                            direct_read: Mutex::new(()),
+                            direct,
+                        })
+                    }
+                    (None, None) if index == slot || !expected[index][scope] => None,
+                    _ => return Err(io::Error::other("peer group is missing a wire lane")),
+                };
+            }
+            links.push(row);
         }
         Ok(links)
     }
@@ -248,59 +266,64 @@ impl Bootstrap {
         })
     }
 
-    fn accept_lower(
+    fn accept_lower<const SCOPES: usize>(
         &self,
         listener: &TcpListener,
-        expected: &[bool],
-        incoming: &mut [WireLanes],
+        expected: &[[bool; SCOPES]],
+        incoming: &mut [[WireLanes; SCOPES]],
     ) -> io::Result<()> {
-        for _ in 0..expected.iter().filter(|&&member| member).count() * 2 {
+        for _ in 0..expected.iter().flatten().filter(|&&member| member).count() * 2 {
             let mut stream = accept(listener, self.deadline)?;
             configure(&stream, remaining(self.deadline)?)?;
             let mut hello = [0; 45];
             stream.read_exact(&mut hello)?;
             let source = u32::from_le_bytes(hello[4..8].try_into().unwrap()) as usize;
             let lane = hello[44];
+            let scope = usize::from(lane / 2);
+            let socket = usize::from(lane % 2);
             if source >= self.slot
-                || !expected[source]
-                || lane > DIRECT_LANE
-                || incoming[source][lane as usize].is_some()
+                || scope >= SCOPES
+                || !expected[source][scope]
+                || incoming[source][scope][socket].is_some()
                 || hello != greeting(&self.manifest, source, self.slot, lane)
             {
                 return Err(io::Error::other("wrong peer group greeting"));
             }
             stream.write_all(&greeting(&self.manifest, self.slot, source, lane))?;
             configure(&stream, self.timeout)?;
-            incoming[source][lane as usize] = Some(stream);
+            incoming[source][scope][socket] = Some(stream);
         }
         Ok(())
     }
 
-    fn dial_higher(
+    fn dial_higher<const SCOPES: usize>(
         &self,
         members: &[Endpoint],
-        expected: &[bool],
-        outgoing: &mut [WireLanes],
+        expected: &[[bool; SCOPES]],
+        outgoing: &mut [[WireLanes; SCOPES]],
     ) -> io::Result<()> {
-        for (offset, ((member, pair), &expected)) in
+        for (offset, ((member, scopes), expected)) in
             members.iter().zip(outgoing).zip(expected).enumerate()
         {
-            if !expected {
-                continue;
-            }
             let target = self.slot + 1 + offset;
-            for lane in [COLLECTIVE_LANE, DIRECT_LANE] {
-                let mut stream =
-                    TcpStream::connect_timeout(&member.address, remaining(self.deadline)?)?;
-                configure(&stream, remaining(self.deadline)?)?;
-                stream.write_all(&greeting(&self.manifest, self.slot, target, lane))?;
-                let mut reply = [0; 45];
-                stream.read_exact(&mut reply)?;
-                if reply != greeting(&self.manifest, target, self.slot, lane) {
-                    return Err(io::Error::other("wrong peer group acknowledgement"));
+            for (scope, (pair, &expected)) in scopes.iter_mut().zip(expected).enumerate() {
+                if !expected {
+                    continue;
                 }
-                configure(&stream, self.timeout)?;
-                pair[lane as usize] = Some(stream);
+                for socket in [COLLECTIVE_LANE, DIRECT_LANE] {
+                    let lane = (scope * 2) as u8 + socket;
+                    let mut stream =
+                        TcpStream::connect_timeout(&member.address, remaining(self.deadline)?)?;
+                    configure(&stream, remaining(self.deadline)?)?;
+                    stream.write_all(&greeting(&self.manifest, self.slot, target, lane))?;
+                    let mut reply = [0; 45];
+                    stream.read_exact(&mut reply)?;
+                    if reply != greeting(&self.manifest, target, self.slot, lane) {
+                        return Err(io::Error::other("wrong peer group acknowledgement"));
+                    }
+                    configure(&stream, self.timeout)?;
+                    pair[socket as usize] = Some(stream);
+                }
             }
         }
         Ok(())
