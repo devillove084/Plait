@@ -26,7 +26,7 @@ mod frame;
 mod rankless;
 pub(crate) mod requests;
 #[cfg(feature = "control")]
-pub(crate) use rankless::decode_context_shape;
+pub use rankless::ContextParallelLayout;
 pub use rankless::{RanklessListener, RanklessMember};
 
 const COLLECTIVE_LANE: u8 = 0;

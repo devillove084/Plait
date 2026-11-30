@@ -20,6 +20,59 @@ pub struct RanklessListener {
     grant: WorkerGrant,
 }
 
+/// Context axes within a DP replica ordered by PP, PCP, then TP.
+#[cfg(feature = "control")]
+#[derive(Clone, Copy)]
+pub struct ContextParallelLayout {
+    pub tensor: usize,
+    pub prefill: usize,
+    pub decode: usize,
+}
+
+#[cfg(feature = "control")]
+impl ContextParallelLayout {
+    pub(crate) fn scope_count(self) -> usize {
+        if self.prefill > 1 { 4 } else { 3 }
+    }
+
+    pub(crate) fn valid(self, width: usize) -> bool {
+        let Some(stage) = self.tensor.checked_mul(self.prefill) else {
+            return false;
+        };
+        if stage == 0 || width == 0 || width % stage != 0 || self.decode == 0 {
+            return false;
+        }
+        if self.prefill == 1 {
+            self.decode > 1 && self.tensor % self.decode == 0
+        } else {
+            [1, self.prefill, stage].contains(&self.decode)
+        }
+    }
+
+    fn members(self, width: usize, slot: usize) -> [Vec<usize>; 4] {
+        let stage_width = self.tensor * self.prefill;
+        let local = slot % stage_width;
+        let stage_start = slot - local;
+        let tensor_slot = local % self.tensor;
+        let prefill_slot = local / self.tensor;
+        let row_start = slot - tensor_slot;
+        let decode_position = tensor_slot * self.prefill + prefill_slot;
+        let decode_start = decode_position - decode_position % self.decode;
+        [
+            (row_start..row_start + self.tensor).collect(),
+            (local..width).step_by(stage_width).collect(),
+            (decode_start..decode_start + self.decode)
+                .map(|index| {
+                    stage_start + (index % self.prefill) * self.tensor + index / self.prefill
+                })
+                .collect(),
+            (stage_start + tensor_slot..stage_start + stage_width)
+                .step_by(self.tensor)
+                .collect(),
+        ]
+    }
+}
+
 impl RanklessListener {
     pub fn bind(address: SocketAddr, ticket: [u8; 16], grant: WorkerGrant) -> io::Result<Self> {
         let listener = Listener::bind_in_epoch(address, ticket, grant.version)?;
@@ -137,44 +190,38 @@ impl RanklessListener {
     }
 
     #[cfg(feature = "control")]
-    pub(crate) fn connect_decode_context_axes(
+    pub(crate) fn connect_context_axes<const SCOPES: usize>(
         self,
         members: Vec<RanklessMember>,
         layout: &[DeviceId],
-        tensor_parallel: usize,
-        decode_context_parallel: usize,
+        context: ContextParallelLayout,
         timeout: Duration,
         bootstrap_timeout: Duration,
-    ) -> io::Result<[Arc<PeerGroup>; 3]> {
+    ) -> io::Result<[Arc<PeerGroup>; SCOPES]> {
         let (slot, endpoints, binding) = self.resolve(members, Some(layout))?;
         let width = endpoints.len();
-        if !decode_context_shape(width, tensor_parallel, decode_context_parallel) {
-            return Err(invalid("invalid TP, PP and DCP geometry"));
+        if !context.valid(width) || SCOPES != context.scope_count() {
+            return Err(invalid("invalid TP, PP, PCP and DCP geometry"));
         }
-        let tensor_slot = slot % tensor_parallel;
-        let stage = slot / tensor_parallel;
-        let row_start = stage * tensor_parallel;
-        let context_start = slot - tensor_slot % decode_context_parallel;
-        let axes = [
-            (row_start..row_start + tensor_parallel).collect::<Vec<_>>(),
-            (tensor_slot..width).step_by(tensor_parallel).collect(),
-            (context_start..context_start + decode_context_parallel).collect(),
-        ];
-        let slots = [tensor_slot, stage, tensor_slot % decode_context_parallel];
-        let mut expected = vec![[false; 3]; width];
-        for (axis, members) in axes.iter().enumerate() {
+        let axes = context.members(width, slot);
+        let mut expected = vec![[false; SCOPES]; width];
+        for (axis, members) in axes.iter().take(SCOPES).enumerate() {
             for &member in members {
                 expected[member][axis] = true;
             }
         }
 
-        // A pair in the same DCP and TP groups needs two independent streams.
-        // The layout digest and lane number bind both streams to this grant.
+        // Overlapping scopes use separate streams bound to the same grant.
         let mut digest = Sha256::new();
-        digest.update(b"plait-peer-decode-context-v1");
+        if context.prefill > 1 {
+            digest.update(b"plait-peer-context-v1");
+            digest.update((context.prefill as u64).to_le_bytes());
+        } else {
+            digest.update(b"plait-peer-decode-context-v1");
+        }
         digest.update(binding.handshake_digest);
-        digest.update((tensor_parallel as u64).to_le_bytes());
-        digest.update((decode_context_parallel as u64).to_le_bytes());
+        digest.update((context.tensor as u64).to_le_bytes());
+        digest.update((context.decode as u64).to_le_bytes());
         let manifest = self.listener.wire_digest(digest.finalize().into());
         let requests = requests::Dispatcher::from_env(self.listener.staging_ceiling)?;
         let mut links = self.listener.connect_link_sets(
@@ -184,6 +231,10 @@ impl RanklessListener {
         )?;
         Ok(std::array::from_fn(|axis| {
             let members = &axes[axis];
+            let local_slot = members
+                .iter()
+                .position(|&member| member == slot)
+                .expect("each context scope includes its local device");
             let mut digest = Sha256::new();
             digest.update(manifest);
             digest.update([axis as u8]);
@@ -197,7 +248,7 @@ impl RanklessListener {
                 .map(|&member| links[member][axis].take())
                 .collect();
             PeerGroup::new(
-                slots[axis],
+                local_slot,
                 links,
                 digest.finalize().into(),
                 timeout,
@@ -267,11 +318,6 @@ impl RanklessListener {
         let endpoints = members.into_iter().map(|member| member.endpoint).collect();
         Ok((slot, endpoints, binding))
     }
-}
-
-#[cfg(feature = "control")]
-pub(crate) fn decode_context_shape(width: usize, tp: usize, dcp: usize) -> bool {
-    dcp > 1 && tp >= dcp && tp % dcp == 0 && width > 0 && width % tp == 0
 }
 
 fn order_members(
@@ -350,7 +396,17 @@ mod tests {
                 scope.spawn(move || {
                     let timeout = Duration::from_secs(5);
                     let [tp, pp, dcp] = listener
-                        .connect_decode_context_axes(members, layout, 4, 2, timeout, timeout)
+                        .connect_context_axes(
+                            members,
+                            layout,
+                            ContextParallelLayout {
+                                tensor: 4,
+                                prefill: 1,
+                                decode: 2,
+                            },
+                            timeout,
+                            timeout,
+                        )
                         .unwrap();
                     assert_eq!((tp.world(), pp.world(), dcp.world()), (4, 2, 2));
                     assert_eq!(
@@ -387,6 +443,90 @@ mod tests {
                         );
                         let total = 6 + 16 * (slot / 4) as i32;
                         assert_eq!(tensor.join().unwrap(), total.to_ne_bytes());
+                    });
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn prefill_and_full_decode_context_use_distinct_ordered_scopes() {
+        let layout = (0..8)
+            .map(|slot| DeviceId::new(NodeId::from_bytes([slot; 16]), 0))
+            .collect::<Vec<_>>();
+        let version = GroupVersion {
+            group: GroupId(NodeId::from_bytes([17; 16])),
+            epoch: 3,
+        };
+        let listeners = layout
+            .iter()
+            .enumerate()
+            .map(|(slot, &device)| {
+                RanklessListener::bind(
+                    "127.0.0.1:0".parse().unwrap(),
+                    [slot as u8; 16],
+                    WorkerGrant {
+                        version,
+                        device,
+                        incarnation: 1,
+                        fence: 1,
+                    },
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let members = listeners
+            .iter()
+            .map(RanklessListener::member)
+            .collect::<Vec<_>>();
+        let digest = GroupManifest::new(version, members.clone())
+            .unwrap()
+            .digest();
+        let context = ContextParallelLayout {
+            tensor: 2,
+            prefill: 2,
+            decode: 4,
+        };
+        assert!(
+            !ContextParallelLayout {
+                decode: 3,
+                ..context
+            }
+            .valid(8)
+        );
+        std::thread::scope(|workers| {
+            for (slot, listener) in listeners.into_iter().enumerate() {
+                let layout = &layout;
+                let members = members.clone();
+                workers.spawn(move || {
+                    let timeout = Duration::from_secs(5);
+                    let groups = listener
+                        .connect_context_axes::<4>(members, layout, context, timeout, timeout)
+                        .unwrap();
+                    let stage_start = ((slot / 4) * 4) as u8;
+                    let slot = slot as u8;
+                    let expected = [
+                        vec![slot & !1, (slot & !1) + 1],
+                        vec![slot % 4, slot % 4 + 4],
+                        vec![
+                            stage_start,
+                            stage_start + 2,
+                            stage_start + 1,
+                            stage_start + 3,
+                        ],
+                        vec![stage_start + slot % 2, stage_start + slot % 2 + 2],
+                    ];
+                    std::thread::scope(|axes| {
+                        for (group, ranks) in groups.into_iter().zip(expected) {
+                            axes.spawn(move || {
+                                assert_eq!(group.manifest_digest(), Some(digest));
+                                assert_eq!(ranks[group.slot()], slot);
+                                let gathered = group
+                                    .execute(Collective::AllGather(DataType::Uint8), &[slot])
+                                    .unwrap();
+                                assert_eq!(gathered, ranks);
+                            });
+                        }
                     });
                 });
             }

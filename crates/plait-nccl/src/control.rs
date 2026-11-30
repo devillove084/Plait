@@ -18,13 +18,15 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
 
-use crate::peer::decode_context_shape;
-use crate::{BackendKind, Comm, PeerGroup, RanklessComm, RanklessListener, create_runtime};
+use crate::{
+    BackendKind, Comm, ContextParallelLayout, PeerGroup, RanklessComm, RanklessListener,
+    create_runtime,
+};
 
 enum JoinAxes {
     Single,
     TensorPipeline(usize),
-    DecodeContext { tensor: usize, context: usize },
+    Context(ContextParallelLayout),
 }
 
 impl JoinAxes {
@@ -32,7 +34,7 @@ impl JoinAxes {
         match self {
             Self::Single => 1,
             Self::TensorPipeline(_) => 2,
-            Self::DecodeContext { .. } => 3,
+            Self::Context(layout) => layout.scope_count(),
         }
     }
 }
@@ -118,11 +120,12 @@ pub async fn join_committed_decode_context_group(
     decode_context_parallel: usize,
     replicated_egress_bytes: Option<u64>,
 ) -> io::Result<[RanklessComm; 3]> {
-    if !decode_context_shape(
-        request.layout.len(),
-        tensor_parallel,
-        decode_context_parallel,
-    ) {
+    let layout = ContextParallelLayout {
+        tensor: tensor_parallel,
+        prefill: 1,
+        decode: decode_context_parallel,
+    };
+    if !layout.valid(request.layout.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid TP, PP and DCP geometry",
@@ -134,14 +137,39 @@ pub async fn join_committed_decode_context_group(
         device,
         timeout,
         replicated_egress_bytes,
-        JoinAxes::DecodeContext {
-            tensor: tensor_parallel,
-            context: decode_context_parallel,
-        },
+        JoinAxes::Context(layout),
     )
     .await?
     .try_into()
     .map_err(|_| io::Error::other("expected TP, PP and DCP communicators"))
+}
+
+/// Join TP, PP, DCP and PCP scopes on a layout with prefill context parallelism.
+pub async fn join_committed_context_group(
+    request: JoinGroup,
+    backend: BackendKind,
+    device: usize,
+    timeout: Duration,
+    layout: ContextParallelLayout,
+    replicated_egress_bytes: Option<u64>,
+) -> io::Result<[RanklessComm; 4]> {
+    if layout.prefill < 2 || !layout.valid(request.layout.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TP, PP, PCP and DCP geometry",
+        ));
+    }
+    join(
+        request,
+        backend,
+        device,
+        timeout,
+        replicated_egress_bytes,
+        JoinAxes::Context(layout),
+    )
+    .await?
+    .try_into()
+    .map_err(|_| io::Error::other("expected TP, PP, DCP and PCP communicators"))
 }
 
 async fn join(
@@ -285,15 +313,11 @@ async fn connect(
             JoinAxes::TensorPipeline(tp) => listener
                 .connect_axes(manifest.members, &order, tp, timeout, remaining)
                 .map(|(tensor, pipeline)| vec![tensor, pipeline]),
-            JoinAxes::DecodeContext { tensor, context } => listener
-                .connect_decode_context_axes(
-                    manifest.members,
-                    &order,
-                    tensor,
-                    context,
-                    timeout,
-                    remaining,
-                )
+            JoinAxes::Context(context) if context.prefill == 1 => listener
+                .connect_context_axes::<3>(manifest.members, &order, context, timeout, remaining)
+                .map(Vec::from),
+            JoinAxes::Context(context) => listener
+                .connect_context_axes::<4>(manifest.members, &order, context, timeout, remaining)
                 .map(|groups| Vec::from(groups)),
         }
     })

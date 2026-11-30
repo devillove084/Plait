@@ -39,9 +39,11 @@ use backend::{
 };
 #[cfg(feature = "control")]
 pub use control::{
-    JoinGroup, join_committed_decode_context_group, join_committed_group,
-    join_committed_model_group,
+    JoinGroup, join_committed_context_group, join_committed_decode_context_group,
+    join_committed_group, join_committed_model_group,
 };
+#[cfg(feature = "control")]
+pub use peer::ContextParallelLayout;
 use peer::{Collective, PeerGroup};
 pub use peer::{
     Endpoint as PeerEndpoint, Listener as PeerListener, RanklessListener, RanklessMember,
@@ -2943,6 +2945,10 @@ fn _plait_nccl(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     module.add_function(wrap_pyfunction!(
         python_control::join_versioned_decode_context_group,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        python_control::join_versioned_context_group,
         module
     )?)?;
     module.add_function(wrap_pyfunction!(take_last_error, module)?)?;
