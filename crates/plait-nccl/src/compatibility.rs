@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::{CudaContext, sys};
@@ -21,6 +21,8 @@ use crate::{
 pub(crate) struct State {
     registrations: Mutex<HashMap<usize, (usize, usize)>>,
     operators: Mutex<HashMap<i32, PreMulSum>>,
+    pub(crate) lifecycle: Option<crate::communicator::Lifecycle>,
+    pub(crate) finalized: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -42,7 +44,7 @@ struct ConfigHeader {
     version: u32,
 }
 
-fn blocking_config(config: *const c_void) -> Result<(), NcclResult> {
+pub(crate) fn blocking_config(config: *const c_void) -> Result<(), NcclResult> {
     if config.is_null() {
         return Ok(());
     }
@@ -75,7 +77,7 @@ fn cuda_ok(status: sys::CUresult) -> Result<(), NcclResult> {
     }
 }
 
-fn current_cuda_device() -> Result<usize, NcclResult> {
+pub(crate) fn current_cuda_device() -> Result<usize, NcclResult> {
     cuda_ok(unsafe { sys::cuInit(0) })?;
     let mut device = 0;
     match unsafe { sys::cuCtxGetDevice(&mut device) } {

@@ -16,6 +16,7 @@ control = ["dep:plait-net", "dep:tokio"]
 python = ["pyo3", "control"]
 
 [dependencies]
+bincode.workspace = true
 cudarc.workspace = true
 plait-core.workspace = true
 plait-collective.workspace = true
@@ -24,6 +25,7 @@ tokio = { workspace = true, optional = true }
 half = "2"
 libc = "0.2"
 libloading = "0.8"
+serde.workspace = true
 sha2.workspace = true
 pyo3 = { version = "0.23", optional = true, features = ["extension-module"] }
 

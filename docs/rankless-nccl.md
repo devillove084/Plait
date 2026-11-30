@@ -2838,6 +2838,20 @@ Dependent nested point-to-point rounds publish each receive before a later
 round stages its input. The host C ABI uses NCCL result codes. The native
 `plaitPeer*` entry points retain their existing status values.
 
+For blocking CUDA callers, `ncclCommInitRankScalable` uses the first ID
+to exchange peer endpoints, then opens direct links between members.
+Set `PLAIT_NCCL_MASTER_ADDR` to an address on the first host that every
+participant can reach when bootstrapping across hosts.
+
+On handles from that entry point, `ncclCommSplit` orders each color by
+key and parent slot. `ncclCommShrink` builds new links using the surviving
+members. With `NCCL_SHRINK_ABORT`, it first closes the parent data links
+to unblock pending operations. For a grow, the parent slot 0 reserves a
+one-use ID with `ncclCommGetUniqueId`. Existing members keep their slots
+and joiners use the assigned new slots. Each operation returns a new
+handle. Finalize the retired handle after its work drains, or wait for
+canceled calls to return and abort it.
+
 | Backend | Setting | Device adapter |
 | --- | --- | --- |
 | NVIDIA CUDA | `PLAIT_NCCL_BACKEND=cuda` (default) | CUDA driver copies and stream synchronization |

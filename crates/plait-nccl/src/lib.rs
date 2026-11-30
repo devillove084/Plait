@@ -19,6 +19,7 @@ use half::{bf16, f16};
 use plait_core::group::GroupFault;
 
 mod backend;
+mod communicator;
 mod compatibility;
 #[cfg(feature = "control")]
 mod control;
@@ -672,6 +673,13 @@ fn device_to_host(
 }
 
 fn synchronize_stream(comm: &Comm, stream: *mut std::ffi::c_void) -> Result<(), NcclResult> {
+    if comm
+        .compatibility
+        .finalized
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(NCCL_INVALID_USAGE);
+    }
     if let Transport::Peers(group) = &comm.transport {
         group.live().map_err(|error| set_error(error.to_string()))?;
     }
@@ -1822,6 +1830,13 @@ pub extern "C" fn ncclAllReduce(
             bytes,
             stream,
         );
+    }
+    if comm
+        .compatibility
+        .finalized
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return NCCL_INVALID_USAGE;
     }
     if let Some(kernel) = &comm.kernel {
         if matches!(
