@@ -15,7 +15,19 @@ pub(super) struct Cuda {
     context: Arc<CudaContext>,
     kernel: PeerSumKernel,
     output: Option<OutputFence>,
-    copy_reduce: bool,
+    copy_reduce: CopyReduce,
+}
+
+enum CopyReduce {
+    Direct,
+    Staged,
+    StagedAtFourPeers,
+}
+
+impl CopyReduce {
+    fn enabled(&self, peers: usize) -> bool {
+        matches!(self, Self::Staged) || (matches!(self, Self::StagedAtFourPeers) && peers == 4)
+    }
 }
 
 struct OutputFence {
@@ -35,8 +47,21 @@ impl Cuda {
             } else {
                 None
             };
-        let copy_reduce =
-            std::env::var_os("PLAIT_NCCL_CUDA_COPY_REDUCE").is_some_and(|value| value == "1");
+        let copy_reduce = match std::env::var_os("PLAIT_NCCL_CUDA_COPY_REDUCE") {
+            Some(value) if value == "1" => CopyReduce::Staged,
+            // The large-message staged path was faster on a four-device
+            // SM12 group. Keep the explicit override for other layouts.
+            None if matches!(
+                context.attribute(
+                    sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+                ),
+                Ok(12)
+            ) =>
+            {
+                CopyReduce::StagedAtFourPeers
+            }
+            _ => CopyReduce::Direct,
+        };
         Ok(Self {
             device,
             context,
@@ -176,7 +201,7 @@ impl Backend for Cuda {
             2
         };
         let bytes = count as usize * scalar_bytes;
-        let staged = if self.copy_reduce
+        let staged = if self.copy_reduce.enabled(inputs.len())
             && let Some(scratch) = scratch
             && bytes >= MIN_STAGED_SHARD_BYTES
             && bytes.next_multiple_of(SHARD_ALIGNMENT) * (inputs.len() - 1) <= scratch.bytes
