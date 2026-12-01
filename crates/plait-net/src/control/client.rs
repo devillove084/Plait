@@ -168,6 +168,33 @@ impl Client {
         .await
     }
 
+    /// Start or retry removal after a StageRemove decision has executed.
+    /// The acknowledgement confirms the local seal. Query membership to observe activation.
+    pub async fn begin_voter_handoff(&mut self, node: NodeId, removed: NodeId) -> io::Result<()> {
+        self.exchange(
+            node,
+            "handoff acknowledgement timed out",
+            |request, reply_to| Wire::BeginVoterHandoff {
+                request,
+                removed,
+                reply_to,
+            },
+            |request, wire| match wire {
+                Wire::Ack {
+                    request: answer,
+                    ok,
+                    message,
+                } if answer == request => Some(if ok {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(message))
+                }),
+                _ => None,
+            },
+        )
+        .await
+    }
+
     pub async fn query(&mut self, node: NodeId, op: OpId) -> io::Result<QueryResult> {
         self.exchange(
             node,

@@ -96,12 +96,16 @@ impl HandoffPlan {
         &self.cut
     }
 
-    pub(crate) fn version(&self) -> u64 {
+    pub fn version(&self) -> u64 {
         self.cut.config_version
     }
 
-    pub(crate) fn validate(&self, config: &ClusterConfig) -> Result<(), HandoffError> {
-        if self.version() != config.version() || &self.cut.voters != config.voters() {
+    pub fn validate(&self, config: &ClusterConfig) -> Result<(), HandoffError> {
+        if self.version() != config.version()
+            || &self.cut.voters != config.voters()
+            || !self.cut.signers.is_subset(config.voters())
+            || !QuorumPolicy::majority(config.voters()).acked(&self.cut.signers)
+        {
             return Err(HandoffError::ConfigurationChanged);
         }
         if !config.staged_remove().contains(&self.remove) {
@@ -145,6 +149,10 @@ pub struct PreparedHandoff {
 }
 
 impl PreparedHandoff {
+    pub fn ballot(&self) -> Ballot {
+        self.ballot
+    }
+
     pub fn plan(&self) -> &HandoffPlan {
         &self.plan
     }
@@ -193,6 +201,16 @@ impl ChosenHandoff {
 
     pub fn signers(&self) -> &BTreeSet<NodeId> {
         &self.signers
+    }
+
+    pub fn validate(&self, config: &ClusterConfig) -> Result<(), HandoffError> {
+        self.plan.validate(config)?;
+        if !self.signers.is_subset(config.voters())
+            || !QuorumPolicy::majority(config.voters()).acked(&self.signers)
+        {
+            return Err(HandoffError::MissingMajority);
+        }
+        Ok(())
     }
 
     /// Confirm one identical, frozen history on a majority of successor voters.
@@ -251,6 +269,22 @@ pub struct HandoffReady {
     pub(crate) history: [u8; 32],
 }
 
+impl HandoffReady {
+    pub fn voter(&self) -> NodeId {
+        self.voter
+    }
+
+    pub fn successor_version(&self) -> u64 {
+        self.successor.version()
+    }
+
+    pub fn matches_history(&self, other: &Self) -> bool {
+        self.plan == other.plan
+            && self.successor == other.successor
+            && self.history == other.history
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessorCertificate {
     plan: [u8; 32],
@@ -280,7 +314,7 @@ impl SuccessorCertificate {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffPromise {
     voter: NodeId,
     config_version: u64,
@@ -289,10 +323,52 @@ pub struct HandoffPromise {
     accepted: Option<PreparedHandoff>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl HandoffPromise {
+    pub fn voter(&self) -> NodeId {
+        self.voter
+    }
+
+    pub fn ballot(&self) -> Ballot {
+        self.ballot
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffVote {
     voter: NodeId,
     proposal: PreparedHandoff,
+}
+
+impl HandoffVote {
+    pub fn voter(&self) -> NodeId {
+        self.voter
+    }
+
+    pub fn proposal(&self) -> &PreparedHandoff {
+        &self.proposal
+    }
+}
+
+impl HandoffState {
+    pub fn report(&self) -> &SealReport {
+        &self.report
+    }
+
+    pub fn chosen(&self) -> Option<&ChosenHandoff> {
+        self.chosen.as_ref()
+    }
+
+    pub fn ready(&self) -> Option<&HandoffReady> {
+        self.ready.as_ref()
+    }
+
+    pub fn activation(&self) -> Option<&SuccessorCertificate> {
+        self.activated.as_ref()
+    }
+
+    pub fn promised(&self) -> Option<Ballot> {
+        self.promised
+    }
 }
 
 /// Local handoff evidence for the replica journal. Restore only from this voter's own journal.
@@ -489,6 +565,13 @@ impl HandoffState {
         proposal: &PreparedHandoff,
     ) -> Result<HandoffVote, HandoffError> {
         self.check_ballot(proposal.ballot)?;
+        if self
+            .chosen
+            .as_ref()
+            .is_some_and(|chosen| chosen.plan() != proposal.plan())
+        {
+            return Err(HandoffError::ConflictingPlan);
+        }
         if let Some(previous) = &self.accepted
             && previous.ballot == proposal.ballot
             && previous != proposal

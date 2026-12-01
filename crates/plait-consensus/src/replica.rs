@@ -278,7 +278,7 @@ impl<S: StateMachine> Replica<S> {
 
     /// Allow recovery of the chosen cut on this sealed voter.
     pub fn install_handoff(&mut self, chosen: ChosenHandoff) -> Result<(), HandoffError> {
-        chosen.plan().validate(&self.config)?;
+        chosen.validate(&self.config)?;
         let seal = self.handoff_seal(chosen.plan().version())?;
         if let Some(previous) = &seal.chosen {
             return if previous.plan() == chosen.plan() {
@@ -419,6 +419,24 @@ impl<S: StateMachine> Replica<S> {
                 | Message::CommitInVersion { .. }
                 | Message::RecoverReply { .. } => message,
                 Message::Recover { ballot, .. } if ballot == Ballot::zero(from) => message,
+                Message::Recover {
+                    id,
+                    ballot,
+                    config_version,
+                } if ballot.round > 0
+                    && ballot.node == from
+                    && config_version == self.config.version()
+                    && self.config.is_voter(from) =>
+                {
+                    // An unstaged survivor may have lost the removal decision.
+                    // Let it learn decisions already known here without voting.
+                    if self.records.get(&id).is_some_and(|record| {
+                        matches!(record.phase, Phase::Committed | Phase::Executed)
+                    }) {
+                        self.reply_with_decision(from, id);
+                    }
+                    return;
+                }
                 _ => return,
             },
             message => message,
@@ -729,6 +747,10 @@ impl<S: StateMachine> Replica<S> {
 
     pub fn handoff_state(&self) -> Option<HandoffState> {
         self.handoff.clone()
+    }
+
+    pub fn handoff_evidence(&self) -> Option<&HandoffState> {
+        self.handoff.as_ref()
     }
 
     /// Drain this before ordinary deltas. Activation replaces the replica image

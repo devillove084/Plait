@@ -15,7 +15,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, StreamExt};
-use plait_consensus::{Message, Snapshot};
+use plait_consensus::{
+    Ballot, ChosenHandoff, HandoffPromise, HandoffReady, HandoffVote, Message, PreparedHandoff,
+    SealReport, Snapshot, SuccessorCertificate,
+};
 use plait_core::group::{GroupLookup, GroupReply};
 use plait_core::serving::{GroupId, GroupView, ServingError, ServingLookup, ServingView};
 use plait_core::{Command, NodeId, OpId};
@@ -108,6 +111,39 @@ pub enum Wire {
         request: u64,
         lookup: GroupLookup,
         view: Box<GroupReply>,
+    },
+    BeginVoterHandoff {
+        request: u64,
+        removed: NodeId,
+        reply_to: String,
+    },
+    VoterHandoff(Box<HandoffMessage>),
+}
+
+/// Control-plane messages between configured voters on the trusted TCP mesh.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum HandoffMessage {
+    Prepare {
+        version: u64,
+        removed: NodeId,
+        ballot: Ballot,
+    },
+    Promise {
+        seal: SealReport,
+        promise: HandoffPromise,
+    },
+    HigherPromise {
+        version: u64,
+        attempted: Ballot,
+        floor: Ballot,
+    },
+    Accept(PreparedHandoff),
+    Vote(HandoffVote),
+    Chosen(ChosenHandoff),
+    Ready(HandoffReady),
+    Activated(SuccessorCertificate),
+    Probe {
+        version: u64,
     },
 }
 

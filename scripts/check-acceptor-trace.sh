@@ -70,3 +70,6 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_ACTIVATION_TRACE check_trace PlaitHandoffActiva
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_DURABLE_HANDOFF_TRACE check_trace PlaitDurableHandoffTrace \
     "ExpectedEvents PersistedFences" \
     -p plait-node --lib storage::tests::sealed_handoff_keeps_the_ballot_and_freezes_after_restart
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_TCP_HANDOFF_TRACE check_trace PlaitTcpHandoffTrace \
+    "ExpectedEvents ProcessHandoff" \
+    -p plait-node --test cluster durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts

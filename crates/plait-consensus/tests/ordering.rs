@@ -1098,6 +1098,59 @@ fn late_successor_replays_queued_decisions_and_discards_unchosen_work() {
 }
 
 #[test]
+fn an_unstaged_survivor_can_learn_the_removal_decision_from_a_sealed_voter() {
+    let [left, right, removed] = [
+        node("stage-left"),
+        node("stage-right"),
+        node("stage-departed"),
+    ];
+    let mut sim = Sim::new(&[left, right, removed]);
+    let intent = sim.propose(
+        left,
+        Command::Membership(MembershipChange::StageRemove { node: removed }),
+    );
+    sim.deliver_where(|from, to, message| {
+        (*from == left
+            && *to == right
+            && matches!(message, Message::PreAccept { id, .. } if *id == intent))
+            || (*from == right
+                && *to == left
+                && matches!(message, Message::PreAcceptReply { id, .. } if *id == intent))
+    });
+    assert!(sim.nodes[&left].config().staged_remove().contains(&removed));
+    assert!(
+        !sim.nodes[&right]
+            .config()
+            .staged_remove()
+            .contains(&removed)
+    );
+    sim.queue.clear();
+    sim.nodes.remove(&removed);
+    sim.nodes
+        .get_mut(&left)
+        .unwrap()
+        .seal_volatile_epoch(0)
+        .unwrap();
+    let promises = sim.nodes[&left].durable_snapshot().1.promises;
+    sim.tick_all(500);
+    sim.pump();
+    assert!(
+        sim.nodes[&right]
+            .config()
+            .staged_remove()
+            .contains(&removed)
+    );
+    assert_eq!(sim.nodes[&left].durable_snapshot().1.promises, promises);
+    assert!(
+        sim.nodes
+            .get_mut(&right)
+            .unwrap()
+            .seal_volatile_epoch(0)
+            .is_ok()
+    );
+}
+
+#[test]
 fn handoff_recovers_a_dependency_missing_at_the_new_proposer() {
     let trace = std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_some();
     let [target, witness, proposer] = [

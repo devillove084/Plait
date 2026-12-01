@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 mod execution_host;
 mod observation;
 mod storage;
+mod voter_handoff;
 use observation::PendingObservation;
 pub use plait_net::control::{Client, QueryResult, discover_voters};
 pub use storage::StorageMode;
@@ -187,6 +188,7 @@ impl RunningNode {
             last_ready: 0,
             started: Instant::now(),
             observations: BTreeMap::new(),
+            voter_handoff: voter_handoff::Driver::default(),
             execution_hosts: execution_host::HostWatch::default(),
             next_hosted_pd_scan: 0,
         };
@@ -241,6 +243,7 @@ struct NodeState {
     last_ready: u64,
     started: Instant,
     observations: BTreeMap<(NodeId, u64), PendingObservation>,
+    voter_handoff: voter_handoff::Driver,
     execution_hosts: execution_host::HostWatch,
     next_hosted_pd_scan: u64,
 }
@@ -284,6 +287,13 @@ impl NodeState {
                 Event::Tick => {
                     let now = self.now();
                     self.replica.tick(now);
+                    if self.journal.is_some() {
+                        self.voter_handoff.tick(
+                            &mut self.replica,
+                            now,
+                            self.options.retry_ms.max(10),
+                        );
+                    }
                     if self.joined && self.replica.config().is_voter(self.id) {
                         for operation in self
                             .execution_hosts
@@ -347,6 +357,43 @@ impl NodeState {
             Wire::Consensus(message) => {
                 if self.joined {
                     self.replica.handle(from, message, now);
+                }
+            }
+            Wire::BeginVoterHandoff {
+                request,
+                removed,
+                reply_to,
+            } => {
+                let result = if self.joined {
+                    self.voter_handoff.begin(&mut self.replica, removed)
+                } else {
+                    Err(plait_consensus::HandoffError::JournalRequired)
+                };
+                self.persist()?;
+                self.transport.set_peer(from, reply_to);
+                let _ = self
+                    .transport
+                    .send(
+                        from,
+                        Wire::Ack {
+                            request,
+                            ok: result.is_ok(),
+                            message: result
+                                .err()
+                                .map_or_else(String::new, |error| error.to_string()),
+                        },
+                    )
+                    .await;
+            }
+            Wire::VoterHandoff(message) => {
+                if self.joined && self.journal.is_some() {
+                    self.voter_handoff.receive(
+                        &mut self.replica,
+                        from,
+                        *message,
+                        now,
+                        self.options.retry_ms.max(10),
+                    );
                 }
             }
             Wire::JoinRequest { node, addr } => {
@@ -828,6 +875,13 @@ impl NodeState {
     }
 
     async fn flush(&mut self) {
+        // The node loop has flushed the journal before exposing any handoff reply.
+        for (to, message) in std::mem::take(&mut self.voter_handoff.outbox) {
+            let _ = self
+                .transport
+                .send(to, Wire::VoterHandoff(Box::new(message)))
+                .await;
+        }
         for outbound in self.replica.take_outbox() {
             if let Err(error) = self
                 .transport

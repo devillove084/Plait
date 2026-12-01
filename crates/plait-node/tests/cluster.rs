@@ -7,7 +7,8 @@ use plait_core::serving::{
     ServingResult, ServingRole, ServingView, WorkerDemand, WorkerGrant,
 };
 use plait_core::{
-    ClusterConfig, Command, DeviceId, FuseKind, NodeId, OpId, OpSpec, ShardId, TensorId, TensorKey,
+    ClusterConfig, Command, DeviceId, FuseKind, MembershipChange, NodeId, OpId, OpSpec, ShardId,
+    TensorId, TensorKey,
 };
 use plait_net::{TcpTransport, Wire};
 use plait_node::{Client, JoinTarget, NodeConfig, RunningNode};
@@ -423,6 +424,219 @@ async fn tcp_cluster_proposes_and_fuses_from_every_node() {
             .and_then(|reply| reply.values)
     });
     assert_eq!(values, vec![7.0, 7.0]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts() {
+    use std::net::TcpListener;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::PathBuf;
+    use tokio::process::Command as Process;
+    let trace = std::env::var_os("PLAIT_TLC_TCP_HANDOFF_TRACE").is_some();
+
+    struct StateDir(PathBuf);
+    impl Drop for StateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let voters = ids("process-handoff", 3);
+    let [first, second, removed] = [voters[0], voters[1], voters[2]];
+    let reserved: Vec<_> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let addrs: Vec<_> = reserved
+        .iter()
+        .map(|socket| socket.local_addr().unwrap())
+        .collect();
+    let dir =
+        StateDir(std::env::temp_dir().join(format!("plait-tcp-handoff-{}", NodeId::random())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let launch = |slot: usize, initialize: bool| {
+        let mut child = Process::new(env!("CARGO_BIN_EXE_plait-node"));
+        child
+            .kill_on_drop(true)
+            .arg("run")
+            .args([
+                "--listen",
+                &addrs[slot].to_string(),
+                "--id",
+                &voters[slot].to_string(),
+            ])
+            .arg("--state-dir")
+            .arg(dir.0.join(slot.to_string()))
+            .arg("--no-advertise-devices");
+        if initialize {
+            child.arg("--init-state");
+        }
+        for (peer, address) in voters
+            .iter()
+            .zip(&addrs)
+            .filter(|(peer, _)| **peer != voters[slot])
+        {
+            child.args(["--peer", &format!("{peer}@{address}")]);
+        }
+        child.spawn().unwrap()
+    };
+    let mut children: Vec<_> = reserved
+        .into_iter()
+        .enumerate()
+        .map(|(slot, socket)| {
+            drop(socket);
+            launch(slot, true)
+        })
+        .collect();
+    for (voter, addr) in voters.iter().zip(&addrs) {
+        wait_until!(
+            "voter startup",
+            plait_net::probe_voter(*addr).await.ok() == Some(*voter)
+        );
+    }
+    let mut client = Client::new().await.unwrap();
+    for (voter, addr) in voters.iter().zip(&addrs) {
+        client.add_peer(*voter, addr.to_string());
+    }
+    assert!(client.begin_voter_handoff(first, removed).await.is_err());
+
+    children[2].kill().await.unwrap();
+    let signal = children[2].wait().await.unwrap().signal();
+    assert_eq!(signal, Some(libc::SIGKILL));
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_TCP_HANDOFF_TRACE [event |-> \"voter_lost\", oldVoters |-> {}, signal |-> {}]",
+            voters.len(),
+            signal.unwrap()
+        );
+    }
+    let op = OpId::new(first, 1);
+    client
+        .submit(
+            first,
+            Command::Membership(MembershipChange::StageRemove { node: removed }),
+        )
+        .await
+        .unwrap();
+    for voter in [first, second] {
+        wait_until!(
+            "old quorum applies removal intent",
+            client
+                .query(voter, op)
+                .await
+                .is_ok_and(|view| view.executed >= 1 && view.voters.len() == 3)
+        );
+    }
+
+    // Leave the first initiator alone so it can publish its seal but cannot
+    // choose a successor. A different voter restarts the election.
+    children[1].kill().await.unwrap();
+    client.begin_voter_handoff(first, removed).await.unwrap();
+    let blocked = client.submit(first, Command::Nop).await.unwrap_err();
+    assert!(blocked.to_string().contains("sealed"));
+    children[0].kill().await.unwrap();
+    children[0] = launch(0, false);
+    wait_until!(
+        "sealed initiator restarts",
+        plait_net::probe_voter(addrs[0]).await.ok() == Some(first)
+    );
+    wait_until!(
+        "replayed seal rejects an ordinary proposal",
+        client
+            .submit(first, Command::Nop)
+            .await
+            .is_err_and(|error| error.to_string().contains("sealed"))
+    );
+    if trace {
+        let view = client.query(first, op).await.unwrap();
+        eprintln!(
+            "PLAIT_TLC_TCP_HANDOFF_TRACE [event |-> \"sealed_restart\", oldVoters |-> {}, competingReplicas |-> {}]",
+            view.voters.len(),
+            usize::from(children[1].try_wait().unwrap().is_none())
+        );
+    }
+    children[1] = launch(1, false);
+    wait_until!(
+        "other survivor restarts",
+        plait_net::probe_voter(addrs[1]).await.ok() == Some(second)
+    );
+
+    client.begin_voter_handoff(second, removed).await.unwrap();
+    let survivors = BTreeSet::from([first, second]);
+    for voter in [first, second] {
+        wait_until!(
+            "successor activates on both survivors",
+            client.query(voter, op).await.is_ok_and(|view| view
+                .voters
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                == survivors)
+        );
+    }
+    if trace {
+        let mut activated = 0;
+        for voter in &survivors {
+            let view = client.query(*voter, op).await.unwrap();
+            activated += usize::from(view.voters.into_iter().collect::<BTreeSet<_>>() == survivors);
+        }
+        eprintln!(
+            "PLAIT_TLC_TCP_HANDOFF_TRACE [event |-> \"successor_active\", active |-> {activated}, newVoters |-> {}]",
+            survivors.len()
+        );
+    }
+    let spec = OpSpec {
+        id: op,
+        kind: FuseKind::Sum,
+        contributors: survivors,
+        tensor: TensorKey::new(TensorId(1), ShardId(0)),
+        epoch: 1,
+    };
+    client
+        .submit(first, Command::DeclareOp(spec))
+        .await
+        .unwrap();
+    for voter in [first, second] {
+        wait_until!(
+            "successor commits application metadata",
+            client
+                .query(voter, op)
+                .await
+                .is_ok_and(|view| view.declared)
+        );
+        client
+            .submit(
+                voter,
+                Command::Contribute {
+                    op,
+                    contributor: voter,
+                    values: vec![2.0],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    for voter in [first, second] {
+        wait_until!(
+            "successor applies joint result",
+            client
+                .query(voter, op)
+                .await
+                .is_ok_and(|view| view.values == Some(vec![4.0]))
+        );
+    }
+    if trace {
+        let mut matching = 0;
+        for voter in [first, second] {
+            let view = client.query(voter, op).await.unwrap();
+            matching += usize::from(view.values == Some(vec![4.0]));
+        }
+        eprintln!(
+            "PLAIT_TLC_TCP_HANDOFF_TRACE [event |-> \"successor_decided\", matching |-> {matching}]"
+        );
+    }
+    for child in &mut children[..2] {
+        child.kill().await.unwrap();
+    }
 }
 
 #[tokio::test]
