@@ -39,9 +39,11 @@ Reduce(w) ==
     LET s == calls[w]
     IN /\ ~failed /\ phase[w] = "Reduce"
        /\ \A p \in Workers : published[p][Bank(s)] >= s + 1
+       \* Sharded CUDA Sum can overwrite its own inactive bank for input staging.
+       /\ written' = [written EXCEPT ![w][1 - Bank(s)] = 0]
        /\ reduced' = [reduced EXCEPT ![w][Bank(s)] = s + 1]
        /\ phase' = [phase EXCEPT ![w] = "Gather"]
-       /\ UNCHANGED <<calls, written, published, issued, pending, failed>>
+       /\ UNCHANGED <<calls, published, issued, pending, failed>>
 
 \* A copy reads just its source's reduced shard. It can be in flight
 \* while other owners are still reducing their disjoint shards.

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use cudarc::driver::{CudaContext, CudaEvent, DriverError, sys};
 use plait_collective::ipc::{PeerSumKernel, PeerSumType, VmmRegion};
 
-use super::{Backend, Buffers, MAX_PEERS, Mapping, Mode, SHARD_ALIGNMENT};
+use super::{Backend, Buffers, MAX_PEERS, Mapping, Mode, SHARD_ALIGNMENT, Scratch};
 use crate::BackendError;
 
 const MIN_STAGED_SHARD_BYTES: usize = 256 * 1024;
@@ -15,7 +15,7 @@ pub(super) struct Cuda {
     context: Arc<CudaContext>,
     kernel: PeerSumKernel,
     output: Option<OutputFence>,
-    reduce_scratch: Option<VmmRegion>,
+    copy_reduce: bool,
 }
 
 struct OutputFence {
@@ -24,11 +24,7 @@ struct OutputFence {
 }
 
 impl Cuda {
-    pub(super) fn new(
-        device: usize,
-        context: Arc<CudaContext>,
-        bank_bytes: usize,
-    ) -> io::Result<Self> {
+    pub(super) fn new(device: usize, context: Arc<CudaContext>) -> io::Result<Self> {
         let kernel = PeerSumKernel::current(context.clone()).map_err(io::Error::other)?;
         let output =
             if std::env::var_os("PLAIT_NCCL_CUDA_DEFER_OUTPUT").is_some_and(|value| value == "1") {
@@ -39,25 +35,20 @@ impl Cuda {
             } else {
                 None
             };
-        let reduce_scratch = if bank_bytes >= 2 * MIN_STAGED_SHARD_BYTES
-            && std::env::var_os("PLAIT_NCCL_CUDA_COPY_REDUCE").is_some_and(|value| value == "1")
-        {
-            VmmRegion::alloc(device, bank_bytes).ok()
-        } else {
-            None
-        };
+        let copy_reduce =
+            std::env::var_os("PLAIT_NCCL_CUDA_COPY_REDUCE").is_some_and(|value| value == "1");
         Ok(Self {
             device,
             context,
             kernel,
             output,
-            reduce_scratch,
+            copy_reduce,
         })
     }
 
     fn copy_reduce_inputs(
         &self,
-        scratch: &VmmRegion,
+        scratch: u64,
         inputs: &[u64],
         owner: usize,
         bytes: usize,
@@ -70,7 +61,7 @@ impl Cuda {
         addresses[owner] = inputs[owner];
         for step in 1..inputs.len() {
             let peer = (owner + step) % inputs.len();
-            let target = scratch.device_address() + ((step - 1) * stride) as u64;
+            let target = scratch + ((step - 1) * stride) as u64;
             if let Err(error) = self.copy(target, inputs[peer], bytes, buffers.stream) {
                 let _ = self.wait(buffers.stream);
                 return Err(error);
@@ -175,6 +166,7 @@ impl Backend for Cuda {
         count: i32,
         inputs: &[u64],
         buffers: Buffers,
+        scratch: Option<Scratch>,
     ) -> Result<(), BackendError> {
         let stream = buffers.stream as sys::CUstream;
         let mut addresses = [0u64; MAX_PEERS];
@@ -184,12 +176,20 @@ impl Backend for Cuda {
             2
         };
         let bytes = count as usize * scalar_bytes;
-        let staged = if let Some(scratch) = &self.reduce_scratch
+        let staged = if self.copy_reduce
+            && let Some(scratch) = scratch
             && bytes >= MIN_STAGED_SHARD_BYTES
-            && bytes.next_multiple_of(SHARD_ALIGNMENT) * (inputs.len() - 1) <= scratch.bytes()
+            && bytes.next_multiple_of(SHARD_ALIGNMENT) * (inputs.len() - 1) <= scratch.bytes
             && let Some(owner) = inputs.iter().position(|address| *address == buffers.output)
         {
-            self.copy_reduce_inputs(scratch, inputs, owner, bytes, buffers, &mut addresses)?;
+            self.copy_reduce_inputs(
+                scratch.address,
+                inputs,
+                owner,
+                bytes,
+                buffers,
+                &mut addresses,
+            )?;
             true
         } else {
             false

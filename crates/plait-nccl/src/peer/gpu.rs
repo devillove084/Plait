@@ -68,11 +68,9 @@ pub(super) enum Device {
 }
 
 impl Device {
-    fn open(self, bank_bytes: usize) -> io::Result<Box<dyn Backend>> {
+    fn open(self) -> io::Result<Box<dyn Backend>> {
         match self {
-            Self::Cuda(device, context) => {
-                Ok(Box::new(cuda::Cuda::new(device, context, bank_bytes)?))
-            }
+            Self::Cuda(device, context) => Ok(Box::new(cuda::Cuda::new(device, context)?)),
             Self::Ppu(device) => Ok(Box::new(ppu::Ppu::new(device)?)),
         }
     }
@@ -119,7 +117,13 @@ trait Backend: Send + Sync {
         count: i32,
         inputs: &[u64],
         buffers: Buffers,
+        scratch: Option<Scratch>,
     ) -> Result<(), BackendError>;
+}
+
+struct Scratch {
+    address: u64,
+    bytes: usize,
 }
 
 pub(super) struct Lane {
@@ -154,7 +158,7 @@ impl Offer {
         let token = *NodeId::random().as_bytes();
         let socket = UnixDatagram::bind_addr(&socket_address(&address)?)?;
         socket.set_read_timeout(Some(timeout))?;
-        let backend = device.open(region_bytes / 2)?;
+        let backend = device.open()?;
         let (region, handle) = backend.allocate(region_bytes)?;
         Ok(Self {
             address,
@@ -302,7 +306,7 @@ impl Lane {
         count: i32,
         buffers: Buffers,
     ) -> Result<(), BackendError> {
-        self.reduce(bank, dtype, count, 0, buffers)?;
+        self.reduce(bank, dtype, count, 0, buffers, None)?;
         self.finish_output(buffers)
     }
 
@@ -317,7 +321,14 @@ impl Lane {
         // Each lane writes just its assigned shard, and that output aliases
         // its own input at the same element. The other lanes read other shards.
         buffers.output = self.address(self.slot, bank, shard.start);
-        self.reduce(bank, dtype, count, shard.start, buffers)?;
+        // Every lane has published this sequence after draining the previous
+        // sequence's output reads. Only the owner uses its inactive bank as
+        // scratch and the reduction completes before that owner reuses it.
+        let scratch = Scratch {
+            address: self.address(self.slot, 1 - bank, 0),
+            bytes: self.bank_bytes,
+        };
+        self.reduce(bank, dtype, count, shard.start, buffers, Some(scratch))?;
         self.backend.wait(buffers.stream)
     }
 
@@ -328,13 +339,19 @@ impl Lane {
         count: i32,
         offset: usize,
         buffers: Buffers,
+        scratch: Option<Scratch>,
     ) -> Result<(), BackendError> {
         let mut inputs = [0u64; MAX_PEERS];
         for (peer, input) in inputs[..self.regions.len()].iter_mut().enumerate() {
             *input = self.address(peer, bank, offset);
         }
-        self.backend
-            .reduce(dtype, count, &inputs[..self.regions.len()], buffers)
+        self.backend.reduce(
+            dtype,
+            count,
+            &inputs[..self.regions.len()],
+            buffers,
+            scratch,
+        )
     }
 
     pub(super) fn gather(

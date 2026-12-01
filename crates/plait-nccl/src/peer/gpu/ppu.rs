@@ -391,6 +391,7 @@ impl Backend for Ppu {
         mut count: i32,
         inputs: &[u64],
         buffers: Buffers,
+        _scratch: Option<super::Scratch>,
     ) -> Result<(), BackendError> {
         let index = match dtype {
             PeerSumType::Float32 => 0,
