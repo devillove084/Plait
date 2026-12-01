@@ -381,6 +381,94 @@ fn membership_remove_excludes_node_from_quorum() {
 }
 
 #[test]
+fn dependency_lookup_learns_a_decision_from_a_surviving_voter_in_the_previous_epoch() {
+    let [requester, survivor, removed] = [node("requester"), node("survivor"), node("removed")];
+    let old = ClusterConfig::bootstrap([requester, survivor, removed]);
+    let mut new = old.clone();
+    new.apply(&MembershipChange::StageRemove { node: removed })
+        .unwrap();
+    new.apply(&MembershipChange::CommitRemove { node: removed })
+        .unwrap();
+
+    let mut lagging = Replica::new(survivor, old, Book::default(), Options::default());
+    let first = InstanceId {
+        proposer: removed,
+        counter: 1,
+    };
+    let second = InstanceId {
+        proposer: survivor,
+        counter: 1,
+    };
+    let first_value = Value {
+        command: publish(10),
+        attrs: Attrs::new(1, BTreeSet::new()),
+        ballot: Ballot::zero(removed),
+    };
+    lagging.handle(
+        removed,
+        Message::Commit {
+            id: first,
+            value: first_value,
+        },
+        1,
+    );
+    lagging.take_outbox();
+
+    let mut current = Replica::new(requester, new, Book::default(), Options::default());
+    let value = Value {
+        command: publish(20),
+        attrs: Attrs::new(2, BTreeSet::from([first])),
+        ballot: Ballot::zero(survivor),
+    };
+    current.handle(survivor, Message::Commit { id: second, value }, 2);
+    assert!(current.machine().order.is_empty());
+    current.tick(3);
+    let probe =
+        current
+            .take_outbox()
+            .into_iter()
+            .find_map(|outbound| {
+                (outbound.to == survivor && matches!(
+            outbound.message, Message::Recover { id, config_version: 1, .. } if id == first
+        )).then_some(outbound.message)
+            })
+            .expect("current replica asked the surviving voter to resolve the dependency");
+    lagging.handle(requester, probe, 4);
+    let reply = lagging
+        .take_outbox()
+        .into_iter()
+        .find_map(|outbound| {
+            (outbound.to == requester && matches!(
+            outbound.message, Message::RecoverReply { id, config_version: 0, .. } if id == first
+        )).then_some(outbound.message)
+        })
+        .expect("the lagging replica already knows the old decision");
+    let mut non_decision = reply.clone();
+    if let Message::RecoverReply {
+        state: Some(state), ..
+    } = &mut non_decision
+    {
+        state.phase = Phase::Accepted;
+    } else {
+        panic!("dependency probe should return the chosen value");
+    }
+    current.handle(survivor, non_decision, 5);
+    current.handle(removed, reply.clone(), 6);
+    let mut future = reply.clone();
+    if let Message::RecoverReply { config_version, .. } = &mut future {
+        *config_version = 2;
+    }
+    current.handle(survivor, future, 7);
+    assert!(current.machine().order.is_empty());
+
+    current.handle(survivor, reply, 8);
+    assert_eq!(current.config().version(), 1);
+    assert_eq!(current.machine().order, [first, second]);
+    assert_eq!(current.machine().value, 20);
+    assert!(current.violations().is_empty());
+}
+
+#[test]
 fn duplicate_initial_preaccept_returns_the_original_vote() {
     let [owner, voter, other] = [node("owner"), node("voter"), node("other")];
     let config = ClusterConfig::bootstrap([owner, voter, other]);

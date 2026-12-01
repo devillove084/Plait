@@ -11,6 +11,7 @@ tlc -deadlock -config specs/PlaitOrderingLive.cfg specs/PlaitOrderingSmall.tla
 tlc -deadlock -config specs/PlaitOrderingNetwork.cfg specs/PlaitOrderingNetwork.tla
 tlc -deadlock -config specs/PlaitFastRecovery.cfg specs/PlaitFastRecovery.tla
 tlc -deadlock -config specs/PlaitPeerLocalBanks.cfg specs/PlaitPeerLocalBanks.tla
+tlc -deadlock -config specs/PlaitMembershipFence.cfg specs/PlaitMembershipFence.tla
 tlc -deadlock -config specs/PlaitAsyncReduction.cfg specs/PlaitAsyncReduction.tla
 tlc -deadlock -config specs/PlaitAsyncReductionStalled.cfg specs/PlaitAsyncReduction.tla
 tlc -deadlock -config specs/PlaitAsyncReductionRevoked.cfg specs/PlaitAsyncReduction.tla

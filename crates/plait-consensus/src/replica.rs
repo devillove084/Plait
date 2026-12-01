@@ -317,8 +317,10 @@ impl<S: StateMachine> Replica<S> {
                 state,
                 config_version,
             } => {
-                // Dependency fetches may relay a decision, but never vote in a recovery.
-                if config_version == self.config.version()
+                // A surviving voter may still be on the previous membership
+                // version. Learning an already committed dependency preserves
+                // the original decision across the handoff.
+                if config_version <= self.config.version()
                     && self.config.is_voter(from)
                     && self.needs_decision(id)
                 {
