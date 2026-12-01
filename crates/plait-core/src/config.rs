@@ -11,7 +11,8 @@ use crate::identity::NodeId;
 ///
 /// Reconfiguration is deliberately conservative:
 ///
-/// * a stage command is acknowledged by **every** current voter;
+/// * a removal intent is ordered by the current quorum and preserves its voters;
+/// * staging an addition requires every voter;
 /// * a commit command is acknowledged by every old voter and, for an addition,
 ///   by the joining node as well.
 ///
@@ -72,8 +73,8 @@ impl ClusterConfig {
     }
 
     /// Quorum policy for a command. Ordinary commands use a majority (and a
-    /// larger fast quorum); membership commands require the exact set that
-    /// must observe them.
+    /// larger fast quorum). Promotion and removal commits name the voters
+    /// that must observe the change.
     pub fn quorum_for(&self, command: &Command) -> Result<QuorumPolicy, ConfigError> {
         let change = match command.membership() {
             None => return Ok(QuorumPolicy::majority(&self.voters)),
@@ -108,7 +109,7 @@ impl ClusterConfig {
                 if self.staged_remove.contains(node) {
                     return Err(ConfigError::AlreadyStaged(*node));
                 }
-                Ok(QuorumPolicy::unanimous(self.voters.clone()))
+                Ok(QuorumPolicy::majority(&self.voters))
             }
             MembershipChange::CommitRemove { node } => {
                 if !self.staged_remove.contains(node) {

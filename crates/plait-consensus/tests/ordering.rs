@@ -381,6 +381,33 @@ fn membership_remove_excludes_node_from_quorum() {
 }
 
 #[test]
+fn removal_intent_can_commit_when_the_target_is_unreachable() {
+    let ids = [node("intent-a"), node("intent-b"), node("intent-c")];
+    let mut sim = Sim::new(&ids);
+    let target = ids[2];
+    for survivor in [ids[0], ids[1]] {
+        sim.blocked.insert((survivor, target));
+        sim.blocked.insert((target, survivor));
+    }
+    let intent = sim.propose(
+        ids[0],
+        Command::Membership(MembershipChange::StageRemove { node: target }),
+    );
+    sim.pump();
+    for survivor in [ids[0], ids[1]] {
+        let replica = &sim.nodes[&survivor];
+        assert!(sim.book(survivor).applied.contains(&intent));
+        assert!(replica.config().staged_remove().contains(&target));
+        assert!(replica.config().is_voter(target));
+        assert_eq!(replica.config().version(), 0);
+    }
+    sim.propose(ids[1], publish(7));
+    sim.pump();
+    assert_eq!(sim.book(ids[0]).value, 7);
+    assert_eq!(sim.book(ids[1]).value, 7);
+}
+
+#[test]
 fn restart_rebuilds_a_pending_cycle_that_depends_on_executed_history() {
     let [local, sender] = [node("snapshot-local"), node("snapshot-sender")];
     let config = ClusterConfig::bootstrap([local, sender]);

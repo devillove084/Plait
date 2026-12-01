@@ -345,15 +345,17 @@ impl NodeState {
                 }
             }
             Wire::JoinRequest { node, addr } => {
-                self.transport.set_peer(node, addr.clone());
-                if !self.joined || node == self.id {
+                if !self.joined
+                    || !self.replica.config().is_voter(self.id)
+                    || from != node
+                    || self.replica.config().is_voter(node)
+                {
                     return Ok(());
                 }
-                if self.replica.config().is_member(node) {
+                self.transport.set_peer(node, addr.clone());
+                if self.replica.config().staged_add().contains(&node) {
                     self.send_snapshot(node).await;
-                } else if self.replica.config().is_voter(self.id)
-                    && self.staged_proposed.insert(node)
-                {
+                } else if self.staged_proposed.insert(node) {
                     self.propose(
                         Command::Membership(plait_core::MembershipChange::StageAdd { node, addr }),
                         now,
@@ -361,7 +363,11 @@ impl NodeState {
                 }
             }
             Wire::SnapshotRequest { node } => {
-                if self.joined && self.replica.config().is_member(node) {
+                if self.joined
+                    && self.replica.config().is_voter(self.id)
+                    && from == node
+                    && self.replica.config().staged_add().contains(&node)
+                {
                     self.send_snapshot(node).await;
                 }
             }
@@ -369,10 +375,12 @@ impl NodeState {
                 snapshot,
                 mut peers,
             } => {
-                if self.joined {
-                    return Ok(());
-                }
-                if !snapshot.config.is_member(self.id) {
+                if self.joined
+                    || self.join.as_ref().is_none_or(|seed| seed.node != from)
+                    || !snapshot.config.is_voter(from)
+                    || snapshot.config.is_voter(self.id)
+                    || !snapshot.config.staged_add().contains(&self.id)
+                {
                     return Ok(());
                 }
                 // The sender's peer table may omit its own address. Keep the

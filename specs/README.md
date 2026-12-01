@@ -27,6 +27,18 @@ produces a counterexample to `ExpiryUsesCurrentEvidence`. One trace commits a
 stale expiry after a renewal. The other commits expiry after the live
 version set changes.
 
+The [in-memory membership handoff](PlaitMembershipFenceLearner.cfg)
+retires a crashed voting identity and models its replacement as a learner
+with a fresh identity. TLC exhausted 178,461 states with five old voters,
+one unavailable voter, and one voter eligible to restart. After an old
+majority seals its reports, no old quorum can authorize a new instance.
+The new configuration activates after a majority installs the recovered
+cut. The model starts from an agreed successor and represents recovery
+of that cut as one installation action per voter. The
+[identity reuse case](PlaitMembershipFenceVolatile.cfg) loses a late old
+decision and the [unanimous seal case](PlaitMembershipFenceUnanimous.cfg)
+fails to activate.
+
 The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
 layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered
 slot lists with equivalence classes over worker coordinates. The four

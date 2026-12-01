@@ -102,8 +102,8 @@ pub enum MembershipChange {
     /// Promote a staged learner. This instance must be acknowledged by every
     /// old voter and the new node, so no node silently joins the quorum.
     CommitAdd { node: NodeId },
-    /// Begin removing a voter. After this executes it is excluded from new
-    /// configurations but remains available to acknowledge the commit phase.
+    /// Record removal intent in the current configuration. Voting rights
+    /// change when the removal commit executes.
     StageRemove { node: NodeId },
     /// Remove a staged node. Every voter in the old configuration must ack.
     CommitRemove { node: NodeId },

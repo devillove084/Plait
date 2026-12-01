@@ -9,7 +9,7 @@ use plait_core::serving::{
 use plait_core::{
     ClusterConfig, Command, DeviceId, FuseKind, NodeId, OpId, OpSpec, ShardId, TensorId, TensorKey,
 };
-use plait_net::TcpTransport;
+use plait_net::{TcpTransport, Wire};
 use plait_node::{Client, JoinTarget, NodeConfig, RunningNode};
 
 fn ids(prefix: &str, count: usize) -> Vec<NodeId> {
@@ -423,6 +423,73 @@ async fn tcp_cluster_proposes_and_fuses_from_every_node() {
             .and_then(|reply| reply.values)
     });
     assert_eq!(values, vec![7.0, 7.0]);
+}
+
+#[tokio::test]
+async fn a_join_snapshot_cannot_restore_a_voters_identity() {
+    let [seed_id, old_id] = [NodeId::random(), NodeId::random()];
+    let mut seed = TcpTransport::bind(seed_id, "127.0.0.1:0", BTreeMap::new())
+        .await
+        .unwrap();
+    let restarted = RunningNode::start(NodeConfig {
+        id: old_id,
+        listen: "127.0.0.1:0".into(),
+        peers: BTreeMap::new(),
+        join: Some(JoinTarget {
+            node: seed_id,
+            addr: seed.local_addr().into(),
+        }),
+        options: Default::default(),
+        advertise_devices: false,
+    })
+    .await
+    .unwrap();
+    seed.set_peer(old_id, restarted.addr());
+    let snapshot = plait_consensus::Snapshot {
+        config: ClusterConfig::bootstrap([seed_id, old_id]),
+        counters: BTreeMap::new(),
+        records: Vec::new(),
+        executed_order: Vec::new(),
+    };
+    seed.send(
+        old_id,
+        Wire::Snapshot {
+            snapshot,
+            peers: BTreeMap::new(),
+        },
+    )
+    .await
+    .unwrap();
+    seed.send(
+        old_id,
+        Wire::Submit {
+            request: 1,
+            command: Command::Nop,
+            reply_to: seed.local_addr().into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (ok, message) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let (
+                _,
+                Wire::Ack {
+                    request: 1,
+                    ok,
+                    message,
+                },
+            ) = seed.recv().await.expect("seed transport closed")
+            {
+                break (ok, message);
+            }
+        }
+    })
+    .await
+    .expect("submission following the snapshot");
+    assert!(!ok);
+    assert_eq!(message, "this node is not a voter");
 }
 
 #[tokio::test]
