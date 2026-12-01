@@ -314,3 +314,42 @@ extern "C" __global__ void plait_add_f16(
         dst[i] = __hadd(dst[i], src[i]);
     }
 }
+
+struct PlaitPeerInputs {
+    const void* ptrs[16];
+};
+
+__device__ inline float plait_read(float value) { return value; }
+__device__ inline float plait_read(__half value) { return __half2float(value); }
+__device__ inline float plait_read(__nv_bfloat16 value) { return __bfloat162float(value); }
+
+template <typename T>
+__device__ void plait_peer_sum(T* output, PlaitPeerInputs inputs, int peers, int elements) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= elements) {
+        return;
+    }
+    float sum = plait_read(static_cast<const T*>(inputs.ptrs[0])[i]);
+    for (int slot = 1; slot < peers; ++slot) {
+        sum += plait_read(static_cast<const T*>(inputs.ptrs[slot])[i]);
+    }
+    output[i] = static_cast<T>(sum);
+}
+
+extern "C" __global__ void plait_peer_sum_f32(
+    float* output, PlaitPeerInputs inputs, int peers, int elements)
+{
+    plait_peer_sum(output, inputs, peers, elements);
+}
+
+extern "C" __global__ void plait_peer_sum_f16(
+    __half* output, PlaitPeerInputs inputs, int peers, int elements)
+{
+    plait_peer_sum(output, inputs, peers, elements);
+}
+
+extern "C" __global__ void plait_peer_sum_bf16(
+    __nv_bfloat16* output, PlaitPeerInputs inputs, int peers, int elements)
+{
+    plait_peer_sum(output, inputs, peers, elements);
+}

@@ -1,0 +1,458 @@
+//! A process-shared lane for small collectives in one Linux memory namespace.
+
+use std::cell::UnsafeCell;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use plait_core::NodeId;
+
+use super::{Link, PeerGroup, frame, requests};
+use crate::profile::Timer;
+
+pub(super) const SLOT_BYTES: usize = 64 * 1024;
+const MAX_PEERS: usize = 16;
+const BANKS: usize = 2;
+const OFFER_BYTES: usize = 24;
+const SEALS: libc::c_int = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+const FAILURE_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+#[repr(C, align(64))]
+struct Mailbox {
+    published: [AtomicU64; BANKS],
+    descriptor: [UnsafeCell<Proposal>; BANKS],
+}
+
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct Proposal {
+    descriptor: [u8; 24],
+    route: u8,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Route {
+    Tcp,
+    Shared,
+    Cuda,
+}
+
+#[repr(C, align(64))]
+struct Header {
+    nonce: [u8; 16],
+    event: AtomicU32,
+    aborted: AtomicU32,
+    mailboxes: [Mailbox; MAX_PEERS],
+}
+
+pub(super) struct Arena {
+    mapping: NonNull<Header>,
+    size: usize,
+    peers: usize,
+    slot: usize,
+    _staging: requests::Reservation,
+}
+
+// SAFETY: PeerGroup serializes collective execution for its slot. Payloads and
+// descriptors are published with release/acquire; abort can touch only atomics.
+unsafe impl Send for Arena {}
+unsafe impl Sync for Arena {}
+
+impl Arena {
+    pub(super) fn negotiate(
+        slot: usize,
+        links: &[Option<Link>],
+        timeout: Duration,
+        dispatcher: &requests::Dispatcher,
+        with_payload: bool,
+    ) -> io::Result<Option<Self>> {
+        let peers = links.len();
+        if !(2..=MAX_PEERS).contains(&peers) {
+            return Ok(None);
+        }
+        let size = if with_payload {
+            size_of::<Header>() + peers * BANKS * SLOT_BYTES
+        } else {
+            size_of::<Header>()
+        };
+        let mut staging = dispatcher.reserve_buffer(size.div_ceil(peers));
+        // Slot zero publishes an anonymous file descriptor at initialization.
+        // All members exchange equal offers and retain independent mappings.
+        let mut offer = [0; OFFER_BYTES];
+        let mut local = None;
+        if slot == 0
+            && let Some(reservation) = staging.take()
+        {
+            if let Ok((arena, file, nonce)) = Self::create(slot, peers, size, reservation) {
+                offer[..4].copy_from_slice(&std::process::id().to_le_bytes());
+                offer[4..8].copy_from_slice(&file.as_raw_fd().to_le_bytes());
+                offer[8..].copy_from_slice(&nonce);
+                local = Some((arena, Some(file)));
+            }
+        }
+        let offers = exchange(links, &offer, *b"PLAIT-PEER-LOCAL-OFFER-1", timeout)?;
+        if slot != 0
+            && let Some(reservation) = staging
+        {
+            let offer = &offers[0];
+            let pid = u32::from_le_bytes(offer[..4].try_into().unwrap());
+            let fd = i32::from_le_bytes(offer[4..8].try_into().unwrap());
+            let nonce: [u8; 16] = offer[8..].try_into().unwrap();
+            if pid != 0
+                && let Ok(file) = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(format!("/proc/{pid}/fd/{fd}"))
+                && let Ok(arena) = Self::import(&file, slot, peers, size, nonce, reservation)
+            {
+                local = Some((arena, None));
+            }
+        }
+        let readiness = [u8::from(local.is_some())];
+        let confirmations = exchange(links, &readiness, *b"PLAIT-PEER-LOCAL-READY-1", timeout)?;
+        if links
+            .iter()
+            .zip(confirmations)
+            .any(|(link, ack)| link.is_some() && ack != [1])
+        {
+            return Ok(None);
+        }
+        Ok(local.map(|(arena, _file)| arena))
+    }
+
+    fn create(
+        slot: usize,
+        peers: usize,
+        size: usize,
+        staging: requests::Reservation,
+    ) -> io::Result<(Self, File, [u8; 16])> {
+        // SAFETY: the name is a static C string and the returned fd is owned.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"plait-peer-arena".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let allocation = unsafe { libc::posix_fallocate(fd, 0, size as libc::off_t) };
+        if allocation != 0 {
+            return Err(io::Error::from_raw_os_error(allocation));
+        }
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, SEALS) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let arena = Self::map(&file, slot, peers, size, staging)?;
+        let nonce = *NodeId::random().as_bytes();
+        // SAFETY: no peer can open the file before the offer is sent.
+        unsafe {
+            arena.mapping.as_ptr().write(Header {
+                nonce,
+                event: AtomicU32::new(0),
+                aborted: AtomicU32::new(0),
+                mailboxes: std::array::from_fn(|_| Mailbox {
+                    published: std::array::from_fn(|_| AtomicU64::new(0)),
+                    descriptor: std::array::from_fn(|_| {
+                        UnsafeCell::new(Proposal {
+                            descriptor: [0; 24],
+                            route: Route::Tcp as u8,
+                        })
+                    }),
+                }),
+            });
+        }
+        Ok((arena, file, nonce))
+    }
+
+    fn import(
+        file: &File,
+        slot: usize,
+        peers: usize,
+        size: usize,
+        nonce: [u8; 16],
+        staging: requests::Reservation,
+    ) -> io::Result<Self> {
+        let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+        if seals < 0 || seals & SEALS != SEALS || file.metadata()?.len() != size as u64 {
+            return Err(io::Error::other("invalid local collective arena"));
+        }
+        let arena = Self::map(file, slot, peers, size, staging)?;
+        if arena.header().nonce != nonce {
+            return Err(io::Error::other(
+                "local collective arena does not match its offer",
+            ));
+        }
+        Ok(arena)
+    }
+
+    fn map(
+        file: &File,
+        slot: usize,
+        peers: usize,
+        size: usize,
+        staging: requests::Reservation,
+    ) -> io::Result<Self> {
+        // SAFETY: the sealed fd owns size initialized bytes. The mapping and
+        // header alignment are guaranteed by mmap page alignment.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let mapping = NonNull::new(raw.cast()).expect("non-null mmap");
+        Ok(Self {
+            mapping,
+            size,
+            peers,
+            slot,
+            _staging: staging,
+        })
+    }
+
+    fn header(&self) -> &Header {
+        // SAFETY: the mapping outlives self and its header was initialized at creation.
+        unsafe { self.mapping.as_ref() }
+    }
+
+    fn payload(&self, bank: usize, slot: usize) -> *mut u8 {
+        let offset = size_of::<Header>() + (bank * self.peers + slot) * SLOT_BYTES;
+        // SAFETY: both indices are bounded by the negotiated layout.
+        unsafe { self.mapping.as_ptr().cast::<u8>().add(offset) }
+    }
+
+    pub(super) fn abort(&self) {
+        self.header().aborted.store(1, Ordering::Release);
+        self.wake();
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.header().aborted.load(Ordering::Acquire) != 0
+    }
+
+    fn wake(&self) {
+        let event = &self.header().event;
+        event.fetch_add(1, Ordering::Release);
+        // SAFETY: a naturally aligned shared futex word lives in the mapping.
+        unsafe {
+            libc::syscall(libc::SYS_futex, event.as_ptr(), libc::FUTEX_WAKE, i32::MAX);
+        }
+    }
+
+    pub(super) fn run(
+        &self,
+        group: &PeerGroup,
+        sequence: u64,
+        descriptor: [u8; 24],
+        input: Option<&[u8]>,
+        fold: impl FnOnce(&[&[u8]]) -> Vec<u8>,
+        wire: &mut Timer,
+        reduce: &mut Timer,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let proposal = if input.is_some() {
+            Route::Shared
+        } else {
+            Route::Tcp
+        };
+        let (bank, route) = self.arrive(group, sequence, descriptor, proposal, input, wire)?;
+        if route != Route::Shared {
+            return Ok(None);
+        }
+        let bytes = input.expect("shared route requires local data").len();
+        Ok(Some(reduce.measure(|| {
+            let mut slices = [&[][..]; MAX_PEERS];
+            for (slot, slice) in slices[..self.peers].iter_mut().enumerate() {
+                // SAFETY: the ready barrier still protects this bank during fold.
+                *slice = unsafe { std::slice::from_raw_parts(self.payload(bank, slot), bytes) };
+            }
+            fold(&slices[..self.peers])
+        })))
+    }
+
+    pub(super) fn bank(sequence: u64) -> usize {
+        (sequence % BANKS as u64) as usize
+    }
+
+    pub(super) fn arrive(
+        &self,
+        group: &PeerGroup,
+        sequence: u64,
+        descriptor: [u8; 24],
+        proposal: Route,
+        input: Option<&[u8]>,
+        wire: &mut Timer,
+    ) -> io::Result<(usize, Route)> {
+        if input.is_some_and(|input| input.len() > SLOT_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "local collective input too large",
+            ));
+        }
+        let bank = Self::bank(sequence);
+        let generation = sequence + 1;
+        let header = self.header();
+        let lane = &header.mailboxes[self.slot];
+        wire.measure(|| {
+            // SAFETY: a process writes only its current slot. A bank is reused
+            // only after all peers published into the other bank, which they
+            // cannot do until their previous reads of this bank have finished.
+            unsafe {
+                lane.descriptor[bank].get().write(Proposal {
+                    descriptor,
+                    route: proposal as u8,
+                });
+                if let Some(input) = input {
+                    self.payload(bank, self.slot)
+                        .copy_from_nonoverlapping(input.as_ptr(), input.len());
+                }
+            }
+            lane.published[bank].store(generation, Ordering::Release);
+            self.wake();
+            self.wait_published(bank, generation, group)?;
+            let mut route = proposal;
+            for lane in &header.mailboxes[..self.peers] {
+                // SAFETY: all descriptors in this bank are published.
+                let other = unsafe { *lane.descriptor[bank].get() };
+                if other.descriptor != descriptor {
+                    return Err(io::Error::other(
+                        "local peers submitted different collective descriptors",
+                    ));
+                }
+                if other.route != proposal as u8 {
+                    route = Route::Tcp;
+                }
+            }
+            Ok((bank, route))
+        })
+    }
+
+    fn wait_published(&self, bank: usize, generation: u64, group: &PeerGroup) -> io::Result<()> {
+        let header = self.header();
+        let end = Instant::now()
+            .checked_add(group.timeout)
+            .ok_or_else(|| io::Error::other("local collective timeout overflow"))?;
+        loop {
+            let event = header.event.load(Ordering::Acquire);
+            if self.failed() {
+                return Err(io::Error::other("local peer communicator has failed"));
+            }
+            if header.mailboxes[..self.peers]
+                .iter()
+                .all(|lane| lane.published[bank].load(Ordering::Acquire) >= generation)
+            {
+                return Ok(());
+            }
+            let time = end.saturating_duration_since(Instant::now());
+            if time.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "local peer collective exchange",
+                ));
+            }
+            let time = time.min(FAILURE_POLL_INTERVAL);
+            let timeout = libc::timespec {
+                tv_sec: time.as_secs().try_into().unwrap_or(libc::time_t::MAX),
+                tv_nsec: time.subsec_nanos().into(),
+            };
+            // SAFETY: use the shared futex variant; event values close lost wakeups.
+            let status = unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    header.event.as_ptr(),
+                    libc::FUTEX_WAIT,
+                    event,
+                    &timeout,
+                )
+            };
+            if status < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ETIMEDOUT) {
+                    check_peer_connections(&group.links)?;
+                }
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::EAGAIN | libc::EINTR | libc::ETIMEDOUT)
+                ) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+fn check_peer_connections(links: &[Option<Link>]) -> io::Result<()> {
+    let mut fds = [libc::pollfd {
+        fd: -1,
+        events: libc::POLLRDHUP,
+        revents: 0,
+    }; MAX_PEERS];
+    for (fd, link) in fds.iter_mut().zip(links.iter().flatten()) {
+        fd.fd = link.collective.as_raw_fd();
+    }
+    // SAFETY: the sockets and the poll array outlive the zero-timeout poll.
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    let disconnected = libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+    if fds.iter().any(|fd| fd.revents & disconnected != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "local peer connection closed",
+        ));
+    }
+    Ok(())
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // SAFETY: the mapping is owned by this value.
+        unsafe { libc::munmap(self.mapping.as_ptr().cast(), self.size) };
+    }
+}
+
+pub(super) fn exchange<const N: usize>(
+    links: &[Option<Link>],
+    own: &[u8; N],
+    header: [u8; 24],
+    timeout: Duration,
+) -> io::Result<Vec<[u8; N]>> {
+    let mut received = vec![[0; N]; links.len()];
+    frame::exchange_all(
+        links
+            .iter()
+            .zip(&mut received)
+            .enumerate()
+            .filter_map(|(slot, (link, response))| {
+                Some((
+                    slot,
+                    &link.as_ref()?.collective,
+                    own.as_slice(),
+                    response.as_mut_slice(),
+                ))
+            }),
+        &header,
+        timeout,
+        &mut Timer::new(false),
+        None,
+    )?;
+    Ok(received)
+}

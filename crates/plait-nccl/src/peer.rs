@@ -23,6 +23,12 @@ use crate::profile::Timer;
 use crate::{DataType, ReduceOp, host_reduce, reduce_bytes, reduce_fp8_to_f32, reduce_slices};
 
 mod frame;
+#[cfg(target_os = "linux")]
+mod gpu;
+#[cfg(target_os = "linux")]
+pub(crate) use gpu::Buffers as CudaBuffers;
+#[cfg(target_os = "linux")]
+mod local;
 mod rankless;
 pub(crate) mod requests;
 #[cfg(feature = "control")]
@@ -42,6 +48,20 @@ pub struct Listener {
     version: Option<GroupVersion>,
     staging_ceiling: usize,
     replicated_egress_bytes: Option<u64>,
+    local_shm: bool,
+    local_ipc: bool,
+    #[cfg(target_os = "linux")]
+    cuda: Option<(usize, Arc<cudarc::driver::CudaContext>)>,
+}
+
+#[derive(Default)]
+struct LocalOptions {
+    #[cfg(target_os = "linux")]
+    shm: bool,
+    #[cfg(target_os = "linux")]
+    ipc: bool,
+    #[cfg(target_os = "linux")]
+    cuda: Option<(usize, Arc<cudarc::driver::CudaContext>)>,
 }
 
 impl Listener {
@@ -85,6 +105,12 @@ impl Listener {
             version,
             staging_ceiling: usize::MAX,
             replicated_egress_bytes: None,
+            local_shm: cfg!(target_os = "linux")
+                && std::env::var("PLAIT_NCCL_LOCAL_SHM").as_deref() == Ok("1"),
+            local_ipc: cfg!(target_os = "linux")
+                && std::env::var("PLAIT_NCCL_LOCAL_IPC").as_deref() == Ok("1"),
+            #[cfg(target_os = "linux")]
+            cuda: None,
         })
     }
 
@@ -129,7 +155,8 @@ impl Listener {
             &expected,
             Bootstrap::new(slot, manifest, timeout, bootstrap_timeout)?,
         )?;
-        Ok(PeerGroup::new(
+        let use_local = self.local_scope(members.iter().map(|member| member.address));
+        PeerGroup::new(
             slot,
             links,
             manifest,
@@ -137,10 +164,48 @@ impl Listener {
             self.replicated_egress_bytes,
             requests,
             binding,
-        ))
+            use_local,
+        )
     }
 
-    fn wire_digest(&self, manifest: [u8; 32]) -> [u8; 32] {
+    pub(crate) fn set_local_runtime(
+        &mut self,
+        _device: usize,
+        _runtime: &dyn crate::DeviceRuntime,
+    ) {
+        #[cfg(target_os = "linux")]
+        if self.local_ipc {
+            self.cuda = _runtime.cuda_context().map(|context| (_device, context));
+        }
+    }
+
+    fn local_scope(&self, _addresses: impl Iterator<Item = SocketAddr>) -> LocalOptions {
+        #[cfg(target_os = "linux")]
+        {
+            let mut addresses = _addresses;
+            if (self.local_shm || self.local_ipc)
+                && addresses
+                    .next()
+                    .is_some_and(|first| addresses.all(|peer| peer.ip() == first.ip()))
+            {
+                return LocalOptions {
+                    shm: self.local_shm,
+                    ipc: self.local_ipc,
+                    cuda: self.cuda.clone(),
+                };
+            }
+        }
+        LocalOptions::default()
+    }
+
+    fn wire_digest(&self, mut manifest: [u8; 32]) -> [u8; 32] {
+        if self.local_shm || self.local_ipc {
+            let mut digest = Sha256::new();
+            digest.update(b"plait-peer-local-v2");
+            digest.update([u8::from(self.local_shm), u8::from(self.local_ipc)]);
+            digest.update(manifest);
+            manifest = digest.finalize().into();
+        }
         if let Some(bytes) = self.replicated_egress_bytes {
             let mut digest = Sha256::new();
             digest.update(b"plait-peer-all-reduce-egress-v1");
@@ -459,6 +524,12 @@ pub(crate) struct PeerGroup {
     pub(crate) requests: requests::Dispatcher,
     failed: AtomicBool,
     binding: Option<GrantBinding>,
+    #[cfg(target_os = "linux")]
+    local: Option<local::Arena>,
+    #[cfg(target_os = "linux")]
+    local_shm: bool,
+    #[cfg(target_os = "linux")]
+    cuda: Option<gpu::Lane>,
     #[cfg(feature = "control")]
     grant_watch: std::sync::OnceLock<Arc<crate::control::GrantReporter>>,
 }
@@ -470,6 +541,7 @@ struct CollectiveOrder {
 }
 
 impl PeerGroup {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         slot: usize,
         links: Vec<Option<Link>>,
@@ -478,8 +550,40 @@ impl PeerGroup {
         replicated_egress_bytes: Option<u64>,
         requests: requests::Dispatcher,
         binding: Option<GrantBinding>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+        use_local: LocalOptions,
+    ) -> io::Result<Arc<Self>> {
+        #[cfg(target_os = "linux")]
+        let (local, cuda) = {
+            let arena = if use_local.shm || use_local.ipc {
+                local::Arena::negotiate(slot, &links, timeout, &requests, use_local.shm)?
+            } else {
+                None
+            };
+            let cuda = if use_local.ipc && arena.is_some() {
+                gpu::Lane::negotiate(slot, &links, timeout, use_local.cuda)?
+            } else {
+                None
+            };
+            if slot == 0 {
+                if cuda.is_some() {
+                    eprintln!(
+                        "plait-nccl: local CUDA VMM lane enabled for {} peers",
+                        links.len()
+                    );
+                }
+                if use_local.shm && arena.is_some() {
+                    eprintln!(
+                        "plait-nccl: local shared-memory lane enabled for {} peers",
+                        links.len()
+                    );
+                }
+            }
+            let arena = arena.filter(|_| use_local.shm || cuda.is_some());
+            (arena, cuda)
+        };
+        Ok(Arc::new(Self {
             slot,
             links,
             profile_group: u128::from_le_bytes(manifest[..16].try_into().unwrap()),
@@ -490,9 +594,15 @@ impl PeerGroup {
             requests,
             failed: AtomicBool::new(false),
             binding,
+            #[cfg(target_os = "linux")]
+            local,
+            #[cfg(target_os = "linux")]
+            local_shm: use_local.shm,
+            #[cfg(target_os = "linux")]
+            cuda,
             #[cfg(feature = "control")]
             grant_watch: std::sync::OnceLock::new(),
-        })
+        }))
     }
 
     pub(crate) fn live(&self) -> io::Result<()> {
@@ -503,6 +613,10 @@ impl PeerGroup {
     }
 
     pub(crate) fn is_failed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.local.as_ref().is_some_and(local::Arena::failed) {
+            return true;
+        }
         self.failed.load(Ordering::Acquire)
     }
 
@@ -561,6 +675,10 @@ impl PeerGroup {
     }
 
     fn disconnect(&self, _fault: Option<GroupFault>) {
+        #[cfg(target_os = "linux")]
+        if let Some(arena) = &self.local {
+            arena.abort();
+        }
         for link in self.links.iter().flatten() {
             let _ = link.collective.shutdown(Shutdown::Both);
             let _ = link.direct.shutdown(Shutdown::Both);
@@ -668,6 +786,16 @@ impl PeerGroup {
         wire: &mut Timer,
         fold: &mut Timer,
     ) -> io::Result<Vec<u8>> {
+        self.execute_in_order(sequence, || {
+            self.run(collective, sequence, input, wire, fold)
+        })
+    }
+
+    fn execute_in_order<T>(
+        &self,
+        sequence: u64,
+        execute: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
         let order = self
             .turn
             .wait_while(self.order.lock().unwrap(), |order| {
@@ -676,14 +804,21 @@ impl PeerGroup {
             .unwrap();
         self.live()?;
         drop(order);
-        let result = self.run(collective, sequence, input, wire, fold);
+        let result = execute();
         match &result {
             Ok(_) => {
                 self.order.lock().unwrap().completed += 1;
                 self.turn.notify_all();
             }
             Err(error) if error.kind() == io::ErrorKind::Unsupported => self.cancel(),
-            Err(_) => self.fail(GroupFault::Transport),
+            Err(error) => match error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<crate::BackendError>())
+            {
+                Some(crate::BackendError::WorkerUnavailable(_)) => self.fail_unavailable_worker(),
+                Some(crate::BackendError::Operation(_)) => self.fail(GroupFault::Device),
+                None => self.fail(GroupFault::Transport),
+            },
         }
         result
     }
@@ -696,10 +831,7 @@ impl PeerGroup {
         wire: &mut Timer,
         fold: &mut Timer,
     ) -> io::Result<Vec<u8>> {
-        let world = self.links.len();
-        let bytes = input.len();
-        let header = collective.header(sequence, bytes, 0);
-        let (_, dtype, op, endpoint) = collective.wire();
+        let (_, dtype, op, _) = collective.wire();
         if matches!(
             collective,
             Collective::AllReduce(..) | Collective::ReduceScatter(..) | Collective::Reduce(..)
@@ -714,7 +846,138 @@ impl PeerGroup {
                 "unsupported host reduction",
             ));
         }
-        if use_replicated_exchange(collective, bytes, world, self.replicated_egress_bytes) {
+        #[cfg(target_os = "linux")]
+        if let Some(arena) = &self.local {
+            let bytes = input.len();
+            let header = collective.header(sequence, bytes, 0);
+            let use_payload = self.local_shm
+                && use_replicated_exchange(
+                    collective,
+                    bytes,
+                    self.world(),
+                    self.replicated_egress_bytes,
+                )
+                && bytes <= local::SLOT_BYTES
+                && matches!(collective, Collective::AllReduce(..));
+            if let Some(output) = arena.run(
+                self,
+                sequence,
+                header,
+                use_payload.then_some(input),
+                |buffers| reduce_slices(op, dtype, buffers),
+                wire,
+                fold,
+            )? {
+                return Ok(output);
+            }
+        }
+        self.run_transport(collective, sequence, input, wire, fold)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cuda_sum(
+        &self,
+        collective: Collective,
+        bytes: usize,
+    ) -> Option<plait_collective::ipc::PeerSumType> {
+        use DataType::{Bfloat16, Float16, Float32};
+        use plait_collective::ipc::PeerSumType;
+        if !self.cuda.as_ref()?.supports(bytes) {
+            return None;
+        }
+        match collective {
+            Collective::AllReduce(Float32, ReduceOp::Sum) => Some(PeerSumType::Float32),
+            Collective::AllReduce(Float16, ReduceOp::Sum) => Some(PeerSumType::Float16),
+            Collective::AllReduce(Bfloat16, ReduceOp::Sum) => Some(PeerSumType::Bfloat16),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn execute_cuda_timed(
+        &self,
+        collective: Collective,
+        dtype: plait_collective::ipc::PeerSumType,
+        buffers: CudaBuffers,
+        runtime: &dyn crate::DeviceRuntime,
+        phases: &mut crate::profile::Phases,
+    ) -> io::Result<()> {
+        let sequence = self.reserve(Ok)?;
+        let lane = self.cuda.as_ref().expect("negotiated CUDA lane");
+        let arena = self
+            .local
+            .as_ref()
+            .expect("CUDA lane needs local rendezvous");
+        let bytes = buffers.bytes;
+        let (_, scalar, _, _) = collective.wire();
+        self.execute_in_order(sequence, || {
+            let bank = local::Arena::bank(sequence);
+            phases
+                .sync
+                .measure(|| lane.publish(bank, buffers))
+                .map_err(io::Error::other)?;
+            let header = collective.header(sequence, bytes, 0);
+            let output = phases.collective.measure(|| {
+                let (_, route) = arena.arrive(
+                    self,
+                    sequence,
+                    header,
+                    local::Route::Cuda,
+                    None,
+                    &mut phases.wire,
+                )?;
+                self.live()?;
+                if route == local::Route::Cuda {
+                    let count = (bytes / scalar.bytes()) as i32;
+                    phases
+                        .fold
+                        .measure(|| lane.fold(bank, dtype, count, buffers))
+                        .map_err(io::Error::other)?;
+                    return Ok(None);
+                }
+
+                // A host-staged request at the same sequence votes for TCP.
+                // Retain the original input until the route is selected.
+                let mut input = vec![0; bytes];
+                phases
+                    .download
+                    .measure(|| runtime.copy_device_to_host(buffers.input, &mut input))
+                    .map_err(io::Error::other)?;
+                self.run_transport(
+                    collective,
+                    sequence,
+                    &input,
+                    &mut phases.wire,
+                    &mut phases.fold,
+                )
+                .map(Some)
+            })?;
+            self.live()?;
+            if let Some(output) = output {
+                phases
+                    .upload
+                    .measure(|| runtime.copy_host_to_device(buffers.output, &output))
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn run_transport(
+        &self,
+        collective: Collective,
+        sequence: u64,
+        input: &[u8],
+        wire: &mut Timer,
+        fold: &mut Timer,
+    ) -> io::Result<Vec<u8>> {
+        let world = self.links.len();
+        let bytes = input.len();
+        let header = collective.header(sequence, bytes, 0);
+        let (_, dtype, op, endpoint) = collective.wire();
+        let replicated =
+            use_replicated_exchange(collective, bytes, world, self.replicated_egress_bytes);
+        if replicated {
             let header = collective.header(sequence, bytes, REPLICATED_EXCHANGE);
             if world == 2
                 && let Collective::AllReduce(dtype, op) = collective

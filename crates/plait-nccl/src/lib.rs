@@ -437,7 +437,7 @@ impl Comm {
     }
 
     fn connect_rankless_with_runtime(
-        listener: RanklessListener,
+        mut listener: RanklessListener,
         members: Vec<RanklessMember>,
         layout: Option<&[plait_core::DeviceId]>,
         device: usize,
@@ -445,6 +445,7 @@ impl Comm {
         timeout: Duration,
         bootstrap_timeout: Duration,
     ) -> Result<RanklessComm, String> {
+        listener.set_local_runtime(device, runtime.as_ref());
         let group = listener
             .connect(members, layout, timeout, bootstrap_timeout)
             .map_err(|error| error.to_string())?;
@@ -495,17 +496,18 @@ impl Comm {
     }
 
     pub fn connect_peers(
-        listener: PeerListener,
+        mut listener: PeerListener,
         members: Vec<PeerEndpoint>,
         slot: usize,
         device: usize,
         timeout: Duration,
     ) -> Result<Box<Self>, String> {
         let world = members.len();
+        let runtime = create_runtime(backend_from_env()?, device)?;
+        listener.set_local_runtime(device, runtime.as_ref());
         let group = listener
             .connect(slot, members, timeout)
             .map_err(|error| error.to_string())?;
-        let runtime = create_runtime(backend_from_env()?, device)?;
         Ok(Box::new(Self::with_peers(
             group, slot, world, device, runtime,
         )))
@@ -699,6 +701,39 @@ fn execute_peer_collective(
 ) -> NcclResult {
     let log = profile::log();
     let mut phases = profile::Phases::new(log.is_some());
+    #[cfg(target_os = "linux")]
+    if let Some(dtype) = group.cuda_sum(op, bytes) {
+        if comm
+            .compatibility
+            .finalized
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return NCCL_INVALID_USAGE;
+        }
+        let buffers = peer::CudaBuffers {
+            input: send as u64,
+            output: recv as u64,
+            bytes,
+            stream: stream as u64,
+        };
+        if let Err(error) =
+            group.execute_cuda_timed(op, dtype, buffers, comm.runtime.as_ref(), &mut phases)
+        {
+            let device_error = error
+                .get_ref()
+                .is_some_and(|source| source.is::<BackendError>());
+            let result = set_error(error.to_string());
+            return if device_error {
+                NCCL_UNHANDLED_CUDA_ERROR
+            } else {
+                result
+            };
+        }
+        if let Some(log) = log {
+            phases.record(log, comm.rank, comm.world, op, bytes);
+        }
+        return NCCL_SUCCESS;
+    }
     let input = match stage_peer_input(comm, group, op, send, bytes, stream, &mut phases) {
         Ok(input) => input,
         Err(error) => return error,
@@ -1863,7 +1898,10 @@ pub extern "C" fn ncclAllReduce(
         return error;
     }
     if op == ReduceOp::Sum
-        && matches!(dtype, DataType::Float32 | DataType::Bfloat16 | DataType::Float16)
+        && matches!(
+            dtype,
+            DataType::Float32 | DataType::Bfloat16 | DataType::Float16
+        )
         && let (Some(ipc), Some(shm)) = (&comm.ipc, &comm.shm)
     {
         let mut ipc = ipc.lock().unwrap();

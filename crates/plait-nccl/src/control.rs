@@ -314,6 +314,7 @@ async fn connect(
         .map(|_| create_runtime(backend, device).map_err(io::Error::other))
         .collect::<io::Result<Vec<_>>>()?;
     let mut listener = RanklessListener::bind(listen, *session.as_bytes(), grant)?;
+    listener.set_local_runtime(device, runtimes[0].as_ref());
     if let Some(bytes) = replicated_egress_bytes {
         listener.set_replicated_egress_bytes(bytes);
     }

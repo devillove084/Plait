@@ -187,6 +187,10 @@ impl RanklessListener {
         self.listener.set_replicated_egress_bytes(bytes);
     }
 
+    pub(crate) fn set_local_runtime(&mut self, device: usize, runtime: &dyn crate::DeviceRuntime) {
+        self.listener.set_local_runtime(device, runtime);
+    }
+
     #[cfg(feature = "control")]
     pub(crate) fn with_staging_ceiling(mut self, bytes: u64) -> Self {
         self.listener.staging_ceiling = usize::try_from(bytes).unwrap_or(usize::MAX);
@@ -254,6 +258,9 @@ impl RanklessListener {
                 .iter()
                 .map(|&index| binding.devices[index])
                 .collect();
+            let use_local = self
+                .listener
+                .local_scope(members.iter().map(|&index| endpoints[index].address));
             let links = members
                 .into_iter()
                 .map(|index| links[index].take())
@@ -272,6 +279,7 @@ impl RanklessListener {
                     #[cfg(feature = "python")]
                     local_grant: self.grant,
                 }),
+                use_local,
             )
         };
         let tensor = axis(
@@ -280,8 +288,8 @@ impl RanklessListener {
             b"tp",
             requests.share_staging(),
             self.listener.replicated_egress_bytes,
-        );
-        let pipeline = axis(pipeline_members, pipeline_slot, b"pp", requests, None);
+        )?;
+        let pipeline = axis(pipeline_members, pipeline_slot, b"pp", requests, None)?;
         Ok((tensor, pipeline))
     }
 
@@ -315,44 +323,51 @@ impl RanklessListener {
             &expected,
             Bootstrap::new(slot, manifest, timeout, bootstrap_timeout)?,
         )?;
-        Ok(std::array::from_fn(|axis| {
-            let members = &axes[axis];
-            let local_slot = members
-                .iter()
-                .position(|&member| member == slot)
-                .expect("each context scope includes its local device");
-            let mut digest = Sha256::new();
-            digest.update(manifest);
-            digest.update([axis as u8]);
-            digest.update((members[0] as u64).to_le_bytes());
-            let devices = members
-                .iter()
-                .map(|&member| binding.devices[member])
-                .collect();
-            let links = members
-                .iter()
-                .map(|&member| links[member][axis].take())
-                .collect();
-            PeerGroup::new(
-                local_slot,
-                links,
-                digest.finalize().into(),
-                timeout,
-                if axis == 0 {
-                    self.listener.replicated_egress_bytes
-                } else {
-                    None
-                },
-                requests.share_staging(),
-                Some(GrantBinding {
-                    devices,
-                    digest: binding.digest,
-                    handshake_digest: manifest,
-                    #[cfg(feature = "python")]
-                    local_grant: self.grant,
-                }),
-            )
-        }))
+        let groups: Vec<_> = (0..SCOPES)
+            .map(|axis| {
+                let members = &axes[axis];
+                let local_slot = members
+                    .iter()
+                    .position(|&member| member == slot)
+                    .expect("each context scope includes its local device");
+                let mut digest = Sha256::new();
+                digest.update(manifest);
+                digest.update([axis as u8]);
+                digest.update((members[0] as u64).to_le_bytes());
+                let devices = members
+                    .iter()
+                    .map(|&member| binding.devices[member])
+                    .collect();
+                let links = members
+                    .iter()
+                    .map(|&member| links[member][axis].take())
+                    .collect();
+                PeerGroup::new(
+                    local_slot,
+                    links,
+                    digest.finalize().into(),
+                    timeout,
+                    if axis == 0 {
+                        self.listener.replicated_egress_bytes
+                    } else {
+                        None
+                    },
+                    requests.share_staging(),
+                    Some(GrantBinding {
+                        devices,
+                        digest: binding.digest,
+                        handshake_digest: manifest,
+                        #[cfg(feature = "python")]
+                        local_grant: self.grant,
+                    }),
+                    self.listener
+                        .local_scope(members.iter().map(|&index| endpoints[index].address)),
+                )
+            })
+            .collect::<io::Result<_>>()?;
+        groups
+            .try_into()
+            .map_err(|_| invalid("wrong number of model scopes"))
     }
 
     fn resolve(

@@ -457,6 +457,14 @@ fn sharded_fp8_allreduce_preserves_uneven_output_ranges() {
 
 fn groups_with_timeout(world: usize, timeout: Duration) -> Vec<Arc<PeerGroup>> {
     let (listeners, members) = listeners(world);
+    connect_test_groups(listeners, members, timeout)
+}
+
+fn connect_test_groups(
+    listeners: Vec<Listener>,
+    members: Vec<Endpoint>,
+    timeout: Duration,
+) -> Vec<Arc<PeerGroup>> {
     thread::scope(|scope| {
         let jobs: Vec<_> = listeners
             .into_iter()
@@ -468,6 +476,131 @@ fn groups_with_timeout(world: usize, timeout: Duration) -> Vec<Arc<PeerGroup>> {
             .collect();
         jobs.into_iter().map(|job| job.join().unwrap()).collect()
     })
+}
+
+#[cfg(target_os = "linux")]
+fn local_groups(world: usize, ceiling: impl Fn(usize) -> usize) -> Vec<Arc<PeerGroup>> {
+    let (mut listeners, members) = listeners(world);
+    for (slot, listener) in listeners.iter_mut().enumerate() {
+        listener.local_shm = true;
+        listener.staging_ceiling = ceiling(slot);
+    }
+    connect_test_groups(listeners, members, Duration::from_secs(3))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_collectives_preserve_sequence_through_payload_and_socket_operations() {
+    let world = 4;
+    let groups = local_groups(world, |_| usize::MAX);
+    assert!(groups.iter().all(|group| group.local.is_some()));
+    thread::scope(|scope| {
+        for (slot, group) in groups.into_iter().enumerate() {
+            scope.spawn(move || {
+                for sequence in 0..256 {
+                    if sequence % 3 == 0 {
+                        let op = Collective::AllGather(DataType::Uint8);
+                        assert_eq!(group.execute(op, &[slot as u8]).unwrap(), [0, 1, 2, 3]);
+                    } else {
+                        let op = Collective::AllReduce(DataType::Uint32, ReduceOp::Sum);
+                        let value = (sequence + slot) as u32;
+                        let total = (world * sequence + 6) as u32;
+                        let result = group.execute(op, &value.to_ne_bytes()).unwrap();
+                        assert_eq!(result, total.to_ne_bytes());
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_negotiation_agrees_to_fallback_when_one_grant_cannot_fit() {
+    let groups = local_groups(2, |slot| if slot == 0 { usize::MAX } else { 0 });
+    assert!(groups.iter().all(|group| group.local.is_none()));
+    thread::scope(|scope| {
+        for group in groups {
+            scope.spawn(move || {
+                let op = Collective::AllReduce(DataType::Uint8, ReduceOp::Sum);
+                assert_eq!(group.execute(op, &[2]).unwrap(), [4]);
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cuda_negotiation_falls_back_without_a_local_cuda_runtime() {
+    let (mut listeners, members) = listeners(3);
+    for listener in &mut listeners {
+        listener.local_ipc = true;
+    }
+    let groups = connect_test_groups(listeners, members, Duration::from_secs(3));
+    assert!(
+        groups
+            .iter()
+            .all(|group| group.cuda.is_none() && group.local.is_none())
+    );
+    thread::scope(|scope| {
+        for group in groups {
+            scope.spawn(move || {
+                let op = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);
+                let one = 0x3f80u16.to_ne_bytes();
+                assert_eq!(group.execute(op, &one).unwrap(), 0x4040u16.to_ne_bytes());
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_descriptor_mismatch_fences_the_group_across_routes() {
+    let groups = local_groups(2, |_| usize::MAX);
+    assert!(groups.iter().all(|group| group.local.is_some()));
+    thread::scope(|scope| {
+        let jobs: Vec<_> = groups
+            .into_iter()
+            .enumerate()
+            .map(|(slot, group)| {
+                scope.spawn(move || {
+                    let op = if slot == 0 {
+                        Collective::AllGather(DataType::Uint8)
+                    } else {
+                        Collective::AllReduce(DataType::Uint8, ReduceOp::Sum)
+                    };
+                    let error = group.execute(op, &[1]).unwrap_err();
+                    assert!(group.is_failed());
+                    assert!(group.execute(op, &[1]).is_err());
+                    error.to_string()
+                })
+            })
+            .collect();
+        let errors: Vec<_> = jobs.into_iter().map(|job| job.join().unwrap()).collect();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("different collective descriptors"))
+        );
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_wait_detects_a_dead_socket_without_an_abort_publication() {
+    let groups = local_groups(2, |_| usize::MAX);
+    assert!(groups.iter().all(|group| group.local.is_some()));
+    groups[1]
+        .link(0)
+        .collective
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    let entered = Instant::now();
+    let op = Collective::AllReduce(DataType::Uint8, ReduceOp::Sum);
+    let error = groups[0].execute(op, &[1]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert!(entered.elapsed() < Duration::from_secs(1));
+    assert!(groups[1].is_failed());
 }
 
 #[test]

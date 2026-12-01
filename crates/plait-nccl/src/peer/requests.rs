@@ -99,8 +99,12 @@ impl Dispatcher {
 
     pub(crate) fn admit(&self, bytes: usize) -> Option<Admission> {
         let slot = Reservation::try_new(&self.pending, 1, QUEUE_DEPTH)?;
-        let staging = Reservation::try_new(&self.staged_bytes, bytes, self.staging_limit)?;
+        let staging = self.reserve_buffer(bytes)?;
         Some(Admission { slot, staging })
+    }
+
+    pub(super) fn reserve_buffer(&self, bytes: usize) -> Option<Reservation> {
+        Reservation::try_new(&self.staged_bytes, bytes, self.staging_limit)
     }
 
     pub(crate) fn submit(
@@ -155,7 +159,7 @@ pub(crate) struct Admission {
     staging: Reservation,
 }
 
-struct Reservation {
+pub(super) struct Reservation {
     used: Arc<AtomicUsize>,
     count: usize,
 }

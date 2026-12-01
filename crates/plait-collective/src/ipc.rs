@@ -384,6 +384,121 @@ impl Drop for AddKernel {
     }
 }
 
+/// A slot-ordered sum over GPU mappings held by the caller.
+pub struct PeerSumKernel {
+    context: Arc<CudaContext>,
+    module: sys::CUmodule,
+    functions: [sys::CUfunction; 3],
+}
+
+#[derive(Clone, Copy)]
+pub enum PeerSumType {
+    Float32,
+    Float16,
+    Bfloat16,
+}
+
+// SAFETY: CUDA module handles are thread-independent and own their context.
+unsafe impl Send for PeerSumKernel {}
+unsafe impl Sync for PeerSumKernel {}
+
+impl PeerSumKernel {
+    pub fn current(context: Arc<CudaContext>) -> Result<Self> {
+        #[cfg(not(plait_collective_image))]
+        {
+            drop(context);
+            Err(CollectiveError::new(
+                "peer sum requires a compiled collective CUDA image",
+            ))
+        }
+        #[cfg(plait_collective_image)]
+        {
+            context.bind_to_thread().map_err(_driver_error)?;
+            let mut module = std::ptr::null_mut();
+            check(
+                unsafe { sys::cuModuleLoadData(&mut module, COLLECTIVE_IMAGE.as_ptr().cast()) },
+                "cuModuleLoadData peer sum",
+            )?;
+            let mut kernel = Self {
+                context,
+                module,
+                functions: [std::ptr::null_mut(); 3],
+            };
+            let names = [
+                c"plait_peer_sum_f32",
+                c"plait_peer_sum_f16",
+                c"plait_peer_sum_bf16",
+            ];
+            for (function, name) in kernel.functions.iter_mut().zip(names) {
+                check(
+                    unsafe { sys::cuModuleGetFunction(function, module, name.as_ptr()) },
+                    "cuModuleGetFunction peer sum",
+                )?;
+            }
+            Ok(kernel)
+        }
+    }
+
+    /// # Safety
+    /// The addresses must be accessible to this context for the requested
+    /// elements, and the stream and mappings must outlive the kernel execution.
+    pub unsafe fn launch(
+        &self,
+        dtype: PeerSumType,
+        inputs: &[u64],
+        mut output: u64,
+        mut count: i32,
+        stream: sys::CUstream,
+    ) -> std::result::Result<(), DriverError> {
+        let mut pointers = [0u64; 16];
+        if inputs.is_empty() || inputs.len() > pointers.len() || count <= 0 {
+            return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
+        self.context.bind_to_thread()?;
+        pointers[..inputs.len()].copy_from_slice(inputs);
+        let mut peers = inputs.len() as i32;
+        let mut args = [
+            std::ptr::from_mut(&mut output).cast::<c_void>(),
+            std::ptr::from_mut(&mut pointers).cast::<c_void>(),
+            std::ptr::from_mut(&mut peers).cast::<c_void>(),
+            std::ptr::from_mut(&mut count).cast::<c_void>(),
+        ];
+        let index = match dtype {
+            PeerSumType::Float32 => 0,
+            PeerSumType::Float16 => 1,
+            PeerSumType::Bfloat16 => 2,
+        };
+        let result = unsafe {
+            sys::cuLaunchKernel(
+                self.functions[index],
+                (count as u32).div_ceil(256),
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if result != sys::CUresult::CUDA_SUCCESS {
+            return Err(DriverError(result));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PeerSumKernel {
+    fn drop(&mut self) {
+        let _ = self.context.bind_to_thread();
+        unsafe {
+            let _ = sys::cuModuleUnload(self.module);
+        }
+    }
+}
+
 fn check(result: sys::CUresult, operation: &'static str) -> Result<()> {
     if result == sys::CUresult::CUDA_SUCCESS {
         Ok(())
@@ -407,6 +522,7 @@ pub struct VmmRegion {
     ptr: sys::CUdeviceptr,
     bytes: usize,
     handle: sys::CUmemGenericAllocationHandle,
+    mapped: bool,
 }
 
 impl VmmRegion {
@@ -445,42 +561,48 @@ impl VmmRegion {
             unsafe { sys::cuMemCreate(&mut handle, bytes, &prop, 0) },
             "cuMemCreate",
         )?;
+        Self::map(context, handle, bytes, granularity, prop.location, true)
+    }
+
+    fn map(
+        context: Arc<CudaContext>,
+        handle: sys::CUmemGenericAllocationHandle,
+        bytes: usize,
+        granularity: usize,
+        location: sys::CUmemLocation,
+        writable: bool,
+    ) -> Result<Self> {
+        let mut region = Self {
+            context,
+            ptr: 0,
+            bytes,
+            handle,
+            mapped: false,
+        };
         let mut ptr = 0;
         check(
             unsafe { sys::cuMemAddressReserve(&mut ptr, bytes, granularity, 0, 0) },
             "cuMemAddressReserve",
         )?;
-        if let Err(error) = check(
+        region.ptr = ptr;
+        check(
             unsafe { sys::cuMemMap(ptr, bytes, 0, handle, 0) },
             "cuMemMap",
-        ) {
-            unsafe {
-                let _ = sys::cuMemAddressFree(ptr, bytes);
-                let _ = sys::cuMemRelease(handle);
-            }
-            return Err(error);
-        }
+        )?;
+        region.mapped = true;
         let access = sys::CUmemAccessDesc {
-            location: prop.location,
-            flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            location,
+            flags: if writable {
+                sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            } else {
+                sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READ
+            },
         };
-        if let Err(error) = check(
+        check(
             unsafe { sys::cuMemSetAccess(ptr, bytes, &access, 1) },
             "cuMemSetAccess",
-        ) {
-            unsafe {
-                let _ = sys::cuMemUnmap(ptr, bytes);
-                let _ = sys::cuMemAddressFree(ptr, bytes);
-                let _ = sys::cuMemRelease(handle);
-            }
-            return Err(error);
-        }
-        Ok(Self {
-            context,
-            ptr,
-            bytes,
-            handle,
-        })
+        )?;
+        Ok(region)
     }
 
     pub fn export_fd(&self) -> Result<i32> {
@@ -503,6 +625,14 @@ impl VmmRegion {
     }
 
     pub fn import_fd(fd: i32, device: usize, bytes: usize) -> Result<Self> {
+        Self::import_fd_with_access(fd, device, bytes, true)
+    }
+
+    pub fn import_read_only(fd: i32, device: usize, bytes: usize) -> Result<Self> {
+        Self::import_fd_with_access(fd, device, bytes, false)
+    }
+
+    fn import_fd_with_access(fd: i32, device: usize, bytes: usize, writable: bool) -> Result<Self> {
         let context = CudaContext::new(device)
             .map_err(|error| CollectiveError::new(format!("CUDA context {device}: {error}")))?;
         context
@@ -519,13 +649,36 @@ impl VmmRegion {
             },
             "cuMemImportFromShareableHandle",
         )?;
-        let mut granularity = 0usize;
-        let mut prop: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
-        prop.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location = sys::CUmemLocation {
+        let granularity = match Self::import_granularity(handle) {
+            Ok(granularity) => granularity,
+            Err(error) => {
+                unsafe {
+                    let _ = sys::cuMemRelease(handle);
+                }
+                return Err(error);
+            }
+        };
+        let location = sys::CUmemLocation {
             type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
             __bindgen_anon_1: sys::CUmemLocation_st__bindgen_ty_1 { id: device as i32 },
         };
+        Self::map(
+            context,
+            handle,
+            bytes.div_ceil(granularity) * granularity,
+            granularity,
+            location,
+            writable,
+        )
+    }
+
+    fn import_granularity(handle: sys::CUmemGenericAllocationHandle) -> Result<usize> {
+        let mut granularity = 0;
+        let mut prop: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
+        check(
+            unsafe { sys::cuMemGetAllocationPropertiesFromHandle(&mut prop, handle) },
+            "cuMemGetAllocationPropertiesFromHandle",
+        )?;
         check(
             unsafe {
                 sys::cuMemGetAllocationGranularity(
@@ -536,36 +689,11 @@ impl VmmRegion {
             },
             "cuMemGetAllocationGranularity",
         )?;
-        let bytes = bytes.div_ceil(granularity) * granularity;
-        let mut ptr = 0;
-        check(
-            unsafe { sys::cuMemAddressReserve(&mut ptr, bytes, granularity, 0, 0) },
-            "cuMemAddressReserve",
-        )?;
-        if let Err(error) = check(
-            unsafe { sys::cuMemMap(ptr, bytes, 0, handle, 0) },
-            "cuMemMap",
-        ) {
-            unsafe {
-                let _ = sys::cuMemAddressFree(ptr, bytes);
-                let _ = sys::cuMemRelease(handle);
-            }
-            return Err(error);
-        }
-        let access = sys::CUmemAccessDesc {
-            location: prop.location,
-            flags: sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
-        };
-        check(
-            unsafe { sys::cuMemSetAccess(ptr, bytes, &access, 1) },
-            "cuMemSetAccess",
-        )?;
-        Ok(Self {
-            context,
-            ptr,
-            bytes,
-            handle,
-        })
+        Ok(granularity)
+    }
+
+    pub fn device_address(&self) -> u64 {
+        self.ptr
     }
 
     pub fn bytes(&self) -> usize {
@@ -624,13 +752,14 @@ impl VmmRegion {
 
 impl Drop for VmmRegion {
     fn drop(&mut self) {
-        if self.ptr == 0 {
-            return;
-        }
         let _ = self.context.bind_to_thread();
         unsafe {
-            let _ = sys::cuMemUnmap(self.ptr, self.bytes);
-            let _ = sys::cuMemAddressFree(self.ptr, self.bytes);
+            if self.mapped {
+                let _ = sys::cuMemUnmap(self.ptr, self.bytes);
+            }
+            if self.ptr != 0 {
+                let _ = sys::cuMemAddressFree(self.ptr, self.bytes);
+            }
             let _ = sys::cuMemRelease(self.handle);
         }
     }
