@@ -114,18 +114,27 @@ impl Cross {
     fn send(peer: &Peer, data: &[u8]) -> Result<(), CrossError> {
         let channels = peer.streams.len();
         thread::scope(|scope| {
+            let mut writers = Vec::with_capacity(channels);
             for (index, stream) in peer.streams.iter().enumerate() {
                 let (start, end) = Self::bounds(data.len(), channels, index);
                 let chunk = &data[start..end];
-                scope.spawn(move || {
-                    let mut stream = stream.lock().unwrap();
+                writers.push(scope.spawn(move || {
+                    let mut stream = stream.lock().map_err(|_| err("cross send lock poisoned"))?;
                     stream
                         .write_all(chunk)
                         .map_err(|error| err(format!("cross send: {error}")))
-                });
+                }));
             }
-        });
-        Ok(())
+            let mut result = Ok(());
+            for writer in writers {
+                let status = writer
+                    .join()
+                    .map_err(|_| err("cross send worker panicked"))
+                    .and_then(|status| status);
+                result = result.and(status);
+            }
+            result
+        })
     }
 
     fn recv(peer: &Peer, bytes: usize) -> Result<Vec<u8>, CrossError> {
@@ -191,5 +200,35 @@ impl Cross {
             Self::Leader(peer) => Self::recv(peer, bytes),
             Self::Root(_) => Err(err("leader recv from root")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Shutdown;
+
+    use super::*;
+
+    #[test]
+    fn failed_channel_write_is_reported_by_collective_send() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let first = TcpStream::connect(address).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let second = TcpStream::connect(address).unwrap();
+        let (_second_receiver, _) = listener.accept().unwrap();
+        second.shutdown(Shutdown::Write).unwrap();
+        let cross = Cross::Leader(Peer {
+            streams: vec![Mutex::new(first), Mutex::new(second)],
+        });
+
+        let error = cross.leader_send(b"data").unwrap_err();
+        assert!(error.0.starts_with("cross send: "));
+        let mut bytes = [0; 2];
+        receiver.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"da");
     }
 }

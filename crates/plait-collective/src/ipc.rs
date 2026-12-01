@@ -2,7 +2,7 @@
 //!
 //! The region owns a real `cuMemAlloc` allocation. `handle()` exports the CUDA
 //! IPC handle; `open()` imports it into another process. Peer copies use
-//! `cuMemcpyPeerAsync`, and the add kernel is loaded from the same cubin as the
+//! `cuMemcpyPeerAsync`, and the add kernel is loaded from the same image as the
 //! single-process collective path. No host staging is used after setup.
 
 use std::ffi::{CString, c_void};
@@ -11,8 +11,8 @@ use std::sync::Arc;
 use cudarc::driver::sys;
 use cudarc::driver::{CudaContext, DriverError};
 
-#[cfg(plait_collective_cubin)]
-use crate::COLLECTIVE_CUBIN;
+#[cfg(plait_collective_image)]
+use crate::COLLECTIVE_IMAGE;
 use crate::{CollectiveError, Result};
 
 /// 64-byte CUDA IPC memory handle, serializable as hex.
@@ -253,7 +253,7 @@ impl Drop for PeerRegion {
     }
 }
 
-/// Add kernel loaded from the collective cubin.
+/// Add kernel loaded from the collective CUDA image.
 pub struct AddKernel {
     context: Arc<CudaContext>,
     module: sys::CUmodule,
@@ -261,7 +261,7 @@ pub struct AddKernel {
 }
 
 impl AddKernel {
-    #[cfg(plait_collective_cubin)]
+    #[cfg(plait_collective_image)]
     pub fn current(device: usize) -> Result<Self> {
         let context = CudaContext::new(device)
             .map_err(|error| CollectiveError::new(format!("CUDA context {device}: {error}")))?;
@@ -271,7 +271,7 @@ impl AddKernel {
         let mut module = std::ptr::null_mut();
         check(
             unsafe {
-                sys::cuModuleLoadData(&mut module, COLLECTIVE_CUBIN.as_ptr().cast::<c_void>())
+                sys::cuModuleLoadData(&mut module, COLLECTIVE_IMAGE.as_ptr().cast::<c_void>())
             },
             "cuModuleLoadData",
         )?;
@@ -288,10 +288,10 @@ impl AddKernel {
         })
     }
 
-    #[cfg(not(plait_collective_cubin))]
+    #[cfg(not(plait_collective_image))]
     pub fn current(_device: usize) -> Result<Self> {
         Err(CollectiveError::new(
-            "cross-process add kernel requires a compiled collectives cubin",
+            "cross-process add kernel requires a compiled collective CUDA image",
         ))
     }
 

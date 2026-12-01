@@ -3,9 +3,9 @@
 This is intentionally opt-in. It is only useful when a model must be tensor
 parallel across hosts; data-parallel and single-host TP should keep bf16/fp16
 activations. The allreduce itself is done by the existing Plait collective:
-the payload is quantized to E4M3, reduced in FP32 inside Plait, and written
-back as FP8. A common per-tensor scale is negotiated with a one-element FP32
-allreduce before the payload.
+the payload is quantized to E4M3, reduced in FP32 inside Plait, and converted
+back to the input dtype after rescaling. A one-element FP32 allreduce
+negotiates the common per-tensor scale before the payload.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import torch
 
 FP8_E4M3 = 10
 FLOAT32 = 7
+REDUCE_MAX = 2
 E4M3_MAX = 448.0
 
 
@@ -78,7 +79,7 @@ def all_reduce_fp8(comm, tensor: torch.Tensor) -> torch.Tensor:
     local_max = tensor.float().abs().max().reshape(1)
     global_max = torch.empty_like(local_max)
     result = comm.all_reduce(
-        local_max.data_ptr(), global_max.data_ptr(), 1, FLOAT32, 0
+        local_max.data_ptr(), global_max.data_ptr(), 1, FLOAT32, REDUCE_MAX
     )
     if result != 0:
         raise RuntimeError(f"Plait NCCL scale allreduce failed: {result}")

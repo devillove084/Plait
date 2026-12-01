@@ -1862,7 +1862,10 @@ pub extern "C" fn ncclAllReduce(
     if let Err(error) = synchronize_stream(comm, stream) {
         return error;
     }
-    if let (Some(ipc), Some(shm)) = (&comm.ipc, &comm.shm) {
+    if op == ReduceOp::Sum
+        && matches!(dtype, DataType::Float32 | DataType::Bfloat16 | DataType::Float16)
+        && let (Some(ipc), Some(shm)) = (&comm.ipc, &comm.shm)
+    {
         let mut ipc = ipc.lock().unwrap();
         if bytes <= ipc.capacity() {
             let shm = shm.lock().unwrap();

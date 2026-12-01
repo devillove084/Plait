@@ -21,13 +21,13 @@ use std::time::Instant;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
-#[cfg(not(plait_collective_cubin))]
+#[cfg(not(plait_collective_image))]
 use cudarc::nvrtc::compile_ptx;
 
-#[cfg(plait_collective_cubin)]
-const COLLECTIVE_CUBIN: &[u8] = include_bytes!(env!("PLAIT_COLLECTIVE_CUBIN"));
+#[cfg(plait_collective_image)]
+const COLLECTIVE_IMAGE: &[u8] = include_bytes!(env!("PLAIT_COLLECTIVE_IMAGE"));
 
-#[cfg(not(plait_collective_cubin))]
+#[cfg(not(plait_collective_image))]
 const ADD_KERNEL: &str = r#"
 extern "C" __global__ void plait_add_inplace(
     float* dst,
@@ -213,9 +213,9 @@ impl PeerGroup {
                         .map_err(|error| CollectiveError::new(format!("new stream: {error}")))?,
                 );
             }
-            #[cfg(plait_collective_cubin)]
-            let ptx = cudarc::nvrtc::Ptx::from_binary(COLLECTIVE_CUBIN.to_vec());
-            #[cfg(not(plait_collective_cubin))]
+            #[cfg(plait_collective_image)]
+            let ptx = cudarc::nvrtc::Ptx::from_binary(COLLECTIVE_IMAGE.to_vec());
+            #[cfg(not(plait_collective_image))]
             let ptx = compile_ptx(ADD_KERNEL)
                 .map_err(|error| CollectiveError::new(format!("NVRTC: {error:?}")))?;
             let module = ctx

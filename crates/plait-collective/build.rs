@@ -5,7 +5,8 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=src/collective.cu");
     println!("cargo:rerun-if-env-changed=PLAIT_NVCC");
-    println!("cargo:rustc-check-cfg=cfg(plait_collective_cubin)");
+    println!("cargo:rerun-if-env-changed=PLAIT_CUDA_ARCH");
+    println!("cargo:rustc-check-cfg=cfg(plait_collective_image)");
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let arch = detect_arch();
@@ -14,19 +15,28 @@ fn main() {
         return;
     };
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let cubin = out.join("collective.cubin");
+    let image = out.join("collective.fatbin");
+    let virtual_arch = arch.replacen("sm_", "compute_", 1);
+    // Keep native code for the build target and portable PTX for compatible
+    // devices on other workers loading the same library.
+    let native = format!("--generate-code=arch={virtual_arch},code={arch}");
     let status = Command::new(&nvcc)
-        .args(["-cubin", "-O3", &format!("-arch={arch}")])
+        .args([
+            "-fatbin",
+            "-O3",
+            &native,
+            "--generate-code=arch=compute_80,code=compute_80",
+        ])
         .arg(manifest.join("src/collective.cu"))
         .arg("-o")
-        .arg(&cubin)
+        .arg(&image)
         .status();
     match status {
         Ok(status) if status.success() => {
-            println!("cargo:rustc-cfg=plait_collective_cubin");
-            println!("cargo:rustc-env=PLAIT_COLLECTIVE_CUBIN={}", cubin.display());
+            println!("cargo:rustc-cfg=plait_collective_image");
+            println!("cargo:rustc-env=PLAIT_COLLECTIVE_IMAGE={}", image.display());
         }
-        _ => eprintln!("plait-collective: cubin compilation failed; using NVRTC fallback"),
+        _ => eprintln!("plait-collective: kernel image compilation failed; using NVRTC fallback"),
     }
 }
 

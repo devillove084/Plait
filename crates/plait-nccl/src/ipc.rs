@@ -46,7 +46,8 @@ impl IpcAllreduce {
             let mut all = [0u8; 128];
             root.read_exact(&mut all)
                 .map_err(|error| error.to_string())?;
-            IpcHandle(all[64..].try_into().map_err(|_| "ipc handle")?)
+            // The first handle is root's receive region, the second is ours.
+            IpcHandle(all[..64].try_into().map_err(|_| "ipc handle")?)
         };
         drop(network);
         let peer_receive = PeerRegion::open(peer_handle, comm.device, capacity)
