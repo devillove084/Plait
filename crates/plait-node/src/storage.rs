@@ -6,7 +6,9 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use bincode::Options as _;
-use plait_consensus::{InstanceId, Record, ReplicaDelta, Snapshot};
+use plait_consensus::{
+    AcceptorState, InstanceId, Phase, Record, Replica, ReplicaDelta, Snapshot, StateMachine,
+};
 use plait_core::NodeId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +18,9 @@ use crate::JoinTarget;
 const MAGIC: &[u8] = b"PLAIT-WAL\x01";
 const HEADER_BYTES: u64 = 16;
 const CHECKSUM_BYTES: u64 = 32;
+const COMPACT_GROWTH_BYTES: u64 = 64 * 1024 * 1024;
+const WAL_NAME: &str = "replica.wal";
+const CHECKPOINT_NAME: &str = "replica.wal.next";
 
 #[derive(Clone, Debug)]
 pub enum StorageMode {
@@ -36,15 +41,32 @@ pub(crate) struct Image {
 enum Frame {
     Image(Image),
     Delta(ReplicaDelta),
+    RecoveryDelta {
+        delta: Option<ReplicaDelta>,
+        acceptor: AcceptorState,
+    },
+    Checkpoint(Recovered),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Recovered {
+    pub image: Image,
+    pub acceptor: AcceptorState,
 }
 
 pub(crate) struct Journal {
+    dir: PathBuf,
     file: File,
     _lock: File,
+    id: NodeId,
+    peers: BTreeMap<NodeId, String>,
+    pending_join: Option<JoinTarget>,
+    bytes: u64,
+    image_bytes: u64,
 }
 
 impl Journal {
-    pub fn open(mode: StorageMode, id: NodeId) -> io::Result<(Self, Option<Image>)> {
+    pub fn open(mode: StorageMode, id: NodeId) -> io::Result<(Self, Option<Recovered>)> {
         let (dir, initialize) = match mode {
             StorageMode::Initialize(path) => (path, true),
             StorageMode::Resume(path) => (path, false),
@@ -57,38 +79,116 @@ impl Journal {
             .read(true)
             .append(true)
             .create_new(initialize)
-            .open(dir.join("replica.wal"))?;
-        let mut journal = Self { file, _lock: lock };
+            .open(dir.join(WAL_NAME))?;
+        let mut journal = Self {
+            dir,
+            file,
+            _lock: lock,
+            id,
+            peers: BTreeMap::new(),
+            pending_join: None,
+            bytes: MAGIC.len() as u64,
+            image_bytes: MAGIC.len() as u64,
+        };
         let image = if initialize {
             journal.file.write_all(MAGIC)?;
             // Make the newly created file discoverable on restart.
-            File::open(&dir)?.sync_all()?;
+            File::open(&journal.dir)?.sync_all()?;
             None
         } else {
-            Some(journal.replay(id)?)
+            let saved = journal.replay()?;
+            journal.remember_peers(&saved.image);
+            // An interrupted compaction can only leave an unpublished file.
+            journal.remove_unpublished_checkpoint()?;
+            Some(saved)
         };
         Ok((journal, image))
     }
 
     pub fn install(&mut self, image: Image) -> io::Result<()> {
-        self.append(&Frame::Image(image))
+        self.remember_peers(&image);
+        self.image_bytes = MAGIC.len() as u64 + self.append(&Frame::Image(image))?;
+        Ok(())
     }
 
-    pub fn record(&mut self, delta: ReplicaDelta) -> io::Result<()> {
-        self.append(&Frame::Delta(delta))
+    pub fn record<S: StateMachine>(&mut self, replica: &mut Replica<S>) -> io::Result<()> {
+        self.record_with_compaction_threshold(replica, COMPACT_GROWTH_BYTES)
     }
 
-    fn append(&mut self, frame: &Frame) -> io::Result<()> {
-        let payload = codec().serialize(frame).map_err(invalid)?;
-        let length = payload.len() as u64;
-        self.file.write_all(&length.to_le_bytes())?;
-        self.file.write_all(&(!length).to_le_bytes())?;
-        self.file.write_all(&payload)?;
-        self.file.write_all(&Sha256::digest(&payload))?;
-        self.file.sync_all()
+    fn record_with_compaction_threshold<S: StateMachine>(
+        &mut self,
+        replica: &mut Replica<S>,
+        min_growth: u64,
+    ) -> io::Result<()> {
+        let delta = replica.take_delta();
+        let acceptor = replica.take_acceptor_delta();
+        if delta.is_none() && acceptor.is_empty() {
+            return Ok(());
+        }
+        // Require at least a checkpoint's worth of new bytes. This keeps
+        // rewriting the full image amortized as the replica state grows.
+        if self.bytes - self.image_bytes >= min_growth.max(self.image_bytes) {
+            let (snapshot, acceptor) = replica.durable_snapshot();
+            return self.compact(snapshot, acceptor);
+        }
+        if !acceptor.is_empty() {
+            self.append(&Frame::RecoveryDelta { delta, acceptor })?;
+        } else if let Some(delta) = delta {
+            self.append(&Frame::Delta(delta))?;
+        }
+        Ok(())
     }
 
-    fn replay(&mut self, id: NodeId) -> io::Result<Image> {
+    fn remember_peers(&mut self, image: &Image) {
+        self.peers.clone_from(&image.peers);
+        self.pending_join.clone_from(&image.pending_join);
+    }
+
+    fn append(&mut self, frame: &Frame) -> io::Result<u64> {
+        let size = write_frame(&mut self.file, frame)?;
+        self.file.sync_all()?;
+        self.bytes += size;
+        Ok(size)
+    }
+
+    fn compact(&mut self, snapshot: Snapshot, acceptor: AcceptorState) -> io::Result<()> {
+        let frame = Frame::Checkpoint(Recovered {
+            image: Image {
+                id: self.id,
+                snapshot,
+                peers: self.peers.clone(),
+                pending_join: self.pending_join.clone(),
+            },
+            acceptor,
+        });
+        let staged = self.dir.join(CHECKPOINT_NAME);
+        let mut replacement = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(&staged)?;
+        replacement.write_all(MAGIC)?;
+        let size = MAGIC.len() as u64 + write_frame(&mut replacement, &frame)?;
+        replacement.sync_all()?;
+        // The writer lock is on a separate file. Publish the new journal only
+        // after its complete frame is durable, then sync the rename.
+        std::fs::rename(staged, self.dir.join(WAL_NAME))?;
+        File::open(&self.dir)?.sync_all()?;
+        self.file = replacement;
+        self.bytes = size;
+        self.image_bytes = size;
+        Ok(())
+    }
+
+    fn remove_unpublished_checkpoint(&self) -> io::Result<()> {
+        match std::fs::remove_file(self.dir.join(CHECKPOINT_NAME)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn replay(&mut self) -> io::Result<Recovered> {
         let bytes = self.file.metadata()?.len();
         let mut reader = BufReader::new(&self.file);
         let mut magic = [0; MAGIC.len()];
@@ -97,7 +197,7 @@ impl Journal {
             return Err(invalid("unknown replica journal format"));
         }
         let mut offset = MAGIC.len() as u64;
-        let mut replay = None;
+        let mut replay: Option<Replay> = None;
         while bytes - offset >= HEADER_BYTES {
             let mut header = [0; HEADER_BYTES as usize];
             reader.read_exact(&mut header)?;
@@ -128,40 +228,72 @@ impl Journal {
                 .map_err(invalid)?
             {
                 Frame::Image(image) => {
-                    if image.id != id {
-                        return Err(invalid("replica journal belongs to a different node ID"));
-                    }
-                    replay = Some(Replay::new(image));
+                    let acceptor = replay
+                        .take()
+                        .map(|replica| replica.acceptor)
+                        .unwrap_or_default();
+                    replay = Some(Replay::new(image, acceptor, self.id)?);
+                    self.image_bytes = MAGIC.len() as u64 + HEADER_BYTES + length + CHECKSUM_BYTES;
                 }
                 Frame::Delta(delta) => replay
                     .as_mut()
                     .ok_or_else(|| invalid("delta before image"))?
                     .apply(delta),
+                Frame::RecoveryDelta { delta, acceptor } => {
+                    let replica = replay
+                        .as_mut()
+                        .ok_or_else(|| invalid("promise before image"))?;
+                    if let Some(delta) = delta {
+                        replica.apply(delta);
+                    }
+                    replica.apply_acceptor_delta(acceptor)?;
+                }
+                Frame::Checkpoint(saved) => {
+                    if offset != MAGIC.len() as u64 {
+                        return Err(invalid("checkpoint must be the first journal frame"));
+                    }
+                    replay = Some(Replay::new(saved.image, saved.acceptor, self.id)?);
+                    self.image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
+                }
             }
             offset += HEADER_BYTES + length + CHECKSUM_BYTES;
         }
-        let image = replay
+        let saved = replay
             .ok_or_else(|| invalid("replica journal has no complete initial image"))?
             .finish();
         if offset < bytes {
             self.file.set_len(offset)?;
             self.file.sync_all()?;
         }
-        Ok(image)
+        self.bytes = offset;
+        Ok(saved)
     }
 }
 
 struct Replay {
     image: Image,
     records: BTreeMap<InstanceId, Record>,
+    acceptor: AcceptorState,
 }
 
 impl Replay {
-    fn new(mut image: Image) -> Self {
-        let records = std::mem::take(&mut image.snapshot.records)
+    fn new(mut image: Image, mut acceptor: AcceptorState, id: NodeId) -> io::Result<Self> {
+        if image.id != id {
+            return Err(invalid("replica journal belongs to a different node ID"));
+        }
+        let records: BTreeMap<_, _> = std::mem::take(&mut image.snapshot.records)
             .into_iter()
             .collect();
-        Self { image, records }
+        acceptor.initial_votes.retain(|id, _| {
+            records
+                .get(id)
+                .is_some_and(|record| is_unresolved(record.phase))
+        });
+        Ok(Self {
+            image,
+            records,
+            acceptor,
+        })
     }
 
     fn apply(&mut self, delta: ReplicaDelta) {
@@ -171,13 +303,57 @@ impl Replay {
             .snapshot
             .executed_order
             .extend(delta.executed_tail);
-        self.records.extend(delta.records);
+        for (id, record) in delta.records {
+            if !is_unresolved(record.phase) {
+                self.acceptor.initial_votes.remove(&id);
+            }
+            self.records.insert(id, record);
+        }
     }
 
-    fn finish(mut self) -> Image {
-        self.image.snapshot.records = self.records.into_iter().collect();
-        self.image
+    fn apply_acceptor_delta(&mut self, updates: AcceptorState) -> io::Result<()> {
+        for (instance, ballot) in updates.promises {
+            let previous = self.acceptor.promises.entry(instance).or_insert(ballot);
+            if ballot < *previous {
+                return Err(invalid("recovery promise regressed"));
+            }
+            *previous = ballot;
+        }
+        for (instance, vote) in updates.initial_votes {
+            if self
+                .acceptor
+                .initial_votes
+                .get(&instance)
+                .is_some_and(|previous| previous != &vote)
+            {
+                return Err(invalid("initial preaccept vote changed"));
+            }
+            self.acceptor.initial_votes.insert(instance, vote);
+        }
+        Ok(())
     }
+
+    fn finish(mut self) -> Recovered {
+        self.image.snapshot.records = self.records.into_iter().collect();
+        Recovered {
+            image: self.image,
+            acceptor: self.acceptor,
+        }
+    }
+}
+
+fn is_unresolved(phase: Phase) -> bool {
+    matches!(phase, Phase::PreAccepted | Phase::Accepted)
+}
+
+fn write_frame(file: &mut File, frame: &Frame) -> io::Result<u64> {
+    let payload = codec().serialize(frame).map_err(invalid)?;
+    let length = payload.len() as u64;
+    file.write_all(&length.to_le_bytes())?;
+    file.write_all(&(!length).to_le_bytes())?;
+    file.write_all(&payload)?;
+    file.write_all(&Sha256::digest(&payload))?;
+    Ok(HEADER_BYTES + length + CHECKSUM_BYTES)
 }
 
 fn codec() -> impl bincode::Options {
@@ -234,7 +410,7 @@ fn lock_directory(_dir: &Path) -> io::Result<File> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use plait_consensus::{Attrs, Ballot, Message, Options, Phase, Replica};
+    use plait_consensus::{Attrs, Ballot, InitialVote, Message, Options, Phase, Replica};
     use plait_core::{ClusterConfig, Command};
     use plait_fabric::Runtime;
 
@@ -272,6 +448,34 @@ mod tests {
         }
     }
 
+    fn trace_acceptor(label: &str, witness: Option<&InitialVote>, stored: &Attrs) {
+        if std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_none() {
+            return;
+        }
+        let encoded_attrs = |attrs: &Attrs| {
+            let deps = attrs
+                .deps
+                .iter()
+                .map(|id| format!("\"{}#{}\"", id.proposer.to_hex(), id.counter))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[seq |-> {}, deps |-> {{{deps}}}]", attrs.seq)
+        };
+        let initial = witness.map_or_else(
+            || "[seq |-> 0, deps |-> {}]".to_owned(),
+            |vote| encoded_attrs(&vote.attrs),
+        );
+        let matched = if witness.is_some_and(|vote| vote.matched) {
+            "TRUE"
+        } else {
+            "FALSE"
+        };
+        println!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> {label:?}, initial |-> {initial}, matched |-> {matched}, stored |-> {}]",
+            encoded_attrs(stored)
+        );
+    }
+
     #[test]
     fn restart_preserves_an_uncommitted_acceptor_vote_and_proposer_counter() {
         let id = NodeId::derive("durable-local");
@@ -296,13 +500,13 @@ mod tests {
             config_version: 0,
         };
         replica.handle(peer, accept(7), 42_000);
-        journal.record(replica.take_delta().unwrap()).unwrap();
+        journal.record(&mut replica).unwrap();
         assert!(replica.take_delta().is_none());
         assert!(Journal::open(dir.resume(), id).is_err());
         drop(journal);
 
         let (_, image) = Journal::open(dir.resume(), id).unwrap();
-        let image = image.unwrap().snapshot;
+        let image = image.unwrap().image.snapshot;
         assert!(
             image
                 .records
@@ -318,6 +522,338 @@ mod tests {
     }
 
     #[test]
+    fn restart_preserves_a_recovery_promise_without_a_value() {
+        let id = NodeId::derive("durable-acceptor");
+        let old_proposer = NodeId::derive("durable-proposer");
+        let recoverer = NodeId::derive("durable-recoverer");
+        let config = ClusterConfig::bootstrap([id, old_proposer, recoverer]);
+        let quorum = config.quorum_for(&Command::Nop).unwrap();
+        let instance = InstanceId {
+            proposer: old_proposer,
+            counter: 1,
+        };
+        let promised = Ballot::new(5, recoverer);
+        let mut replica = Replica::new(id, config, Runtime::new(), Options::default());
+        let dir = TestDirectory::new();
+        let mut journal = dir.initialize(&replica);
+        replica.track_deltas();
+        replica.handle(
+            recoverer,
+            Message::Recover {
+                id: instance,
+                ballot: promised,
+                config_version: 0,
+            },
+            1,
+        );
+        assert!(replica.take_delta().is_none());
+        journal.record(&mut replica).unwrap();
+        drop(journal);
+
+        let (_journal, saved) = Journal::open(dir.resume(), id).unwrap();
+        let saved = saved.unwrap();
+        assert!(saved.image.snapshot.records.is_empty());
+        let mut restarted =
+            Replica::<Runtime>::from_snapshot(id, saved.image.snapshot, Options::default());
+        restarted.restore_acceptor_state(saved.acceptor);
+        restarted.handle(
+            old_proposer,
+            Message::Accept {
+                id: instance,
+                command: Command::Nop,
+                attrs: Attrs::new(1, Default::default()),
+                ballot: Ballot::new(4, old_proposer),
+                quorum,
+                config_version: 0,
+            },
+            1,
+        );
+        assert!(restarted.take_outbox().iter().any(|reply| matches!(
+            reply.message,
+            Message::AcceptReply { accepted: false, ballot, .. } if ballot == promised
+        )));
+        assert!(restarted.snapshot().records.is_empty());
+    }
+
+    #[test]
+    fn initial_vote_survives_recovery_probes_compaction_and_restart() {
+        let id = NodeId::derive("vote-witness");
+        let owner = NodeId::derive("vote-owner");
+        let config = ClusterConfig::bootstrap([id, owner]);
+        let quorum = config.quorum_for(&Command::Nop).unwrap();
+        let mut replica = Replica::new(id, config, Runtime::new(), Options::default());
+        let instance = InstanceId {
+            proposer: owner,
+            counter: 1,
+        };
+        let dependency = InstanceId {
+            proposer: id,
+            counter: 1,
+        };
+        let initial = Attrs::new(1, [dependency].into_iter().collect());
+        let dir = TestDirectory::new();
+        let mut journal = dir.initialize(&replica);
+        replica.track_deltas();
+        replica.handle(
+            owner,
+            Message::PreAccept {
+                id: instance,
+                command: Command::Nop,
+                attrs: initial.clone(),
+                ballot: Ballot::zero(owner),
+                quorum: quorum.clone(),
+                config_version: 0,
+            },
+            1,
+        );
+        journal.record(&mut replica).unwrap();
+        drop(journal);
+
+        let (mut journal, saved) = Journal::open(dir.resume(), id).unwrap();
+        let saved = saved.unwrap();
+        trace_acceptor(
+            "initial",
+            saved.acceptor.initial_votes.get(&instance),
+            &saved.image.snapshot.records[0].1.value.attrs,
+        );
+        let mut replica =
+            Replica::<Runtime>::from_snapshot(id, saved.image.snapshot, Options::default());
+        replica.restore_acceptor_state(saved.acceptor);
+        replica.track_deltas();
+        let mut probe_attrs = initial.clone();
+        probe_attrs.seq = 9;
+        probe_attrs.deps.insert(InstanceId {
+            proposer: id,
+            counter: 2,
+        });
+        replica.handle(
+            owner,
+            Message::TryPreAccept {
+                id: instance,
+                command: Command::Nop,
+                attrs: probe_attrs.clone(),
+                ballot: Ballot::new(2, owner),
+                quorum,
+                config_version: 0,
+            },
+            2,
+        );
+        journal
+            .record_with_compaction_threshold(&mut replica, 1)
+            .unwrap();
+        assert_eq!(journal.bytes, journal.image_bytes);
+        drop(journal);
+
+        let (mut journal, saved) = Journal::open(dir.resume(), id).unwrap();
+        let saved = saved.unwrap();
+        let mut membership_copy =
+            Replica::<Runtime>::from_snapshot(id, saved.image.snapshot.clone(), Options::default());
+        let prepare = Message::Recover {
+            id: instance,
+            ballot: Ballot::new(3, owner),
+            config_version: 0,
+        };
+        membership_copy.handle(owner, prepare.clone(), 3);
+        let transferred = membership_copy.take_outbox();
+        let transferred = transferred
+            .iter()
+            .find_map(|message| match &message.message {
+                Message::RecoveryVote { report, .. } => Some(report),
+                _ => None,
+            })
+            .unwrap();
+        assert!(transferred.initial.is_none());
+        trace_acceptor(
+            "transfer",
+            transferred.initial.as_ref(),
+            &transferred.state.as_ref().unwrap().value.attrs,
+        );
+
+        let mut resumed =
+            Replica::<Runtime>::from_snapshot(id, saved.image.snapshot, Options::default());
+        resumed.restore_acceptor_state(saved.acceptor);
+        resumed.track_deltas();
+        resumed.handle(owner, prepare, 3);
+        let report = resumed
+            .take_outbox()
+            .into_iter()
+            .find_map(|message| match message.message {
+                Message::RecoveryVote { report, .. } => Some(report),
+                _ => None,
+            })
+            .unwrap();
+        trace_acceptor(
+            "local_restart",
+            report.initial.as_ref(),
+            &report.state.as_ref().unwrap().value.attrs,
+        );
+        let witness = report.initial.unwrap();
+        assert_eq!(witness.attrs, initial);
+        assert!(witness.matched);
+        let state = report.state.unwrap();
+        assert_eq!(state.value.attrs, probe_attrs);
+
+        resumed.handle(
+            owner,
+            Message::Commit {
+                id: instance,
+                value: state.value,
+            },
+            4,
+        );
+        journal.record(&mut resumed).unwrap();
+        drop(journal);
+        let (_, saved) = Journal::open(dir.resume(), id).unwrap();
+        let saved = saved.unwrap();
+        assert!(saved.acceptor.initial_votes.is_empty());
+        trace_acceptor(
+            "commit",
+            saved.acceptor.initial_votes.get(&instance),
+            &saved.image.snapshot.records[0].1.value.attrs,
+        );
+    }
+
+    #[test]
+    fn compaction_replaces_history_and_keeps_snapshot_promises_and_later_deltas() {
+        let id = NodeId::derive("compact-local");
+        let peer = NodeId::derive("compact-peer");
+        let mut replica = Replica::new(
+            id,
+            ClusterConfig::bootstrap([id, peer]),
+            Runtime::new(),
+            Options::default(),
+        );
+        let dir = TestDirectory::new();
+        let (mut journal, _) = Journal::open(StorageMode::Initialize(dir.0.clone()), id).unwrap();
+        let peers = BTreeMap::from([(peer, "127.0.0.1:8100".to_owned())]);
+        journal
+            .install(Image {
+                id,
+                snapshot: replica.snapshot(),
+                peers: peers.clone(),
+                pending_join: None,
+            })
+            .unwrap();
+        replica.track_deltas();
+        for time in 1..=16 {
+            let instance = replica.propose(Command::Nop, time).unwrap();
+            journal.record(&mut replica).unwrap();
+            replica.handle(
+                peer,
+                Message::PreAcceptReply {
+                    id: instance,
+                    attrs: Attrs::new(1, Default::default()),
+                    ballot: Ballot::zero(id),
+                    state: None,
+                    config_version: 0,
+                },
+                time,
+            );
+            journal.record(&mut replica).unwrap();
+        }
+        assert_eq!(replica.executed_count(), 16);
+
+        let high = Ballot::new(11, peer);
+        let absent = InstanceId {
+            proposer: peer,
+            counter: 9,
+        };
+        replica.handle(
+            peer,
+            Message::Recover {
+                id: absent,
+                ballot: high,
+                config_version: 0,
+            },
+            20,
+        );
+        let before = journal.bytes;
+        journal
+            .record_with_compaction_threshold(&mut replica, 1)
+            .unwrap();
+        assert!(journal.bytes < before);
+        assert_eq!(journal.bytes, journal.image_bytes);
+        assert_eq!(journal.file.metadata().unwrap().len(), journal.bytes);
+        assert!(!dir.0.join(CHECKPOINT_NAME).exists());
+        assert!(Journal::open(dir.resume(), id).is_err());
+
+        let last = replica.propose(Command::Nop, 30).unwrap();
+        journal.record(&mut replica).unwrap();
+        assert!(journal.bytes > journal.image_bytes);
+        let (expected, _) = replica.durable_snapshot();
+        drop(journal);
+
+        let (journal, recovered) = Journal::open(dir.resume(), id).unwrap();
+        let recovered = recovered.unwrap();
+        assert_eq!(recovered.image.peers, peers);
+        assert_eq!(recovered.acceptor.promises.get(&absent), Some(&high));
+        assert_eq!(
+            codec().serialize(&recovered.image.snapshot).unwrap(),
+            codec().serialize(&expected).unwrap()
+        );
+        assert_eq!(journal.file.metadata().unwrap().len(), journal.bytes);
+        let mut resumed =
+            Replica::<Runtime>::from_snapshot(id, recovered.image.snapshot, Options::default());
+        resumed.restore_acceptor_state(recovered.acceptor);
+        assert!(resumed.propose(Command::Nop, 31).unwrap().counter > last.counter);
+        let quorum = resumed.config().quorum_for(&Command::Nop).unwrap();
+        resumed.handle(
+            peer,
+            Message::Accept {
+                id: absent,
+                command: Command::Nop,
+                attrs: Attrs::new(1, Default::default()),
+                ballot: Ballot::new(10, peer),
+                quorum,
+                config_version: 0,
+            },
+            32,
+        );
+        assert!(resumed.take_outbox().iter().any(|outbound| matches!(
+            outbound.message,
+            Message::AcceptReply { id, accepted: false, ballot, .. } if id == absent && ballot == high
+        )));
+    }
+
+    #[test]
+    fn restart_ignores_an_unpublished_checkpoint_and_keeps_the_old_journal() {
+        let id = NodeId::derive("restart-compact");
+        let mut replica = Replica::new(
+            id,
+            ClusterConfig::bootstrap([id]),
+            Runtime::new(),
+            Options::default(),
+        );
+        let dir = TestDirectory::new();
+        let mut journal = dir.initialize(&replica);
+        replica.track_deltas();
+        let committed = replica.propose(Command::Nop, 1).unwrap();
+        journal.record(&mut replica).unwrap();
+        let published = dir.0.join(WAL_NAME);
+        let previous = std::fs::read(&published).unwrap();
+        let unpublished = dir.0.join(CHECKPOINT_NAME);
+        std::fs::write(&unpublished, b"incomplete checkpoint").unwrap();
+
+        // A failed replacement must keep the previous durable journal.
+        replica.propose(Command::Nop, 2).unwrap();
+        assert!(
+            journal
+                .record_with_compaction_threshold(&mut replica, 1)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&published).unwrap(), previous);
+        drop(journal);
+
+        let (_journal, recovered) = Journal::open(dir.resume(), id).unwrap();
+        assert_eq!(
+            recovered.unwrap().image.snapshot.executed_order,
+            [committed]
+        );
+        assert_eq!(std::fs::read(published).unwrap(), previous);
+        assert!(!unpublished.exists());
+    }
+
+    #[test]
     fn repairs_an_incomplete_tail_but_rejects_corruption_of_a_complete_frame() {
         let id = NodeId::derive("durable-replay");
         let mut replica = Replica::new(
@@ -330,7 +866,7 @@ mod tests {
         let mut journal = dir.initialize(&replica);
         replica.track_deltas();
         let instance = replica.propose(Command::Nop, 10).unwrap();
-        journal.record(replica.take_delta().unwrap()).unwrap();
+        journal.record(&mut replica).unwrap();
         let length = journal.file.metadata().unwrap().len();
         journal.file.write_all(&32u64.to_le_bytes()).unwrap();
         journal.file.write_all(&(!32u64).to_le_bytes()).unwrap();
@@ -339,7 +875,7 @@ mod tests {
 
         assert!(Journal::open(dir.resume(), NodeId::derive("other")).is_err());
         let (mut journal, image) = Journal::open(dir.resume(), id).unwrap();
-        assert_eq!(image.unwrap().snapshot.executed_order, [instance]);
+        assert_eq!(image.unwrap().image.snapshot.executed_order, [instance]);
         assert_eq!(journal.file.metadata().unwrap().len(), length);
         journal.file.write_all(&1u64.to_le_bytes()).unwrap();
         journal.file.write_all(&(!1u64).to_le_bytes()).unwrap();
@@ -382,7 +918,7 @@ mod tests {
         let receipt = replica.machine().serving_receipt(previous.id).unwrap();
         let expected = receipt.result.clone();
         assert!(expected.is_ok());
-        journal.record(replica.take_delta().unwrap()).unwrap();
+        journal.record(&mut replica).unwrap();
         drop(journal);
 
         let mut config = NodeConfig::bootstrap(id, "127.0.0.1:0", BTreeMap::new());

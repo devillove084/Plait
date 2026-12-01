@@ -85,16 +85,18 @@ impl RunningNode {
             .map(|mode| Journal::open(mode, config.id))
             .transpose()?;
         let (replica, journal) = if let Some((mut journal, saved)) = journal {
-            let mut replica = if let Some(image) = saved {
+            let mut replica = if let Some(saved) = saved {
+                let image = saved.image;
                 config.join = image.pending_join;
                 for (id, address) in image.peers {
                     config.peers.entry(id).or_insert(address);
                 }
-                let replica = Replica::<Runtime>::from_snapshot(
+                let mut replica = Replica::<Runtime>::from_snapshot(
                     config.id,
                     image.snapshot,
                     config.options.clone(),
                 );
+                replica.restore_acceptor_state(saved.acceptor);
                 if !replica.violations().is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -680,10 +682,8 @@ impl NodeState {
     }
 
     fn persist(&mut self) -> io::Result<()> {
-        if let Some(journal) = &mut self.journal
-            && let Some(delta) = self.replica.take_delta()
-        {
-            journal.record(delta)?;
+        if let Some(journal) = &mut self.journal {
+            journal.record(&mut self.replica)?;
         }
         Ok(())
     }

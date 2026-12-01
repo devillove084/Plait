@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+check_trace() {
+    local spec=$1 invariants=$2
+    shift 2
+    local evidence="$scratch/$spec"
+    mkdir "$evidence"
+    if ! PLAIT_TLC_ACCEPTOR_TRACE=1 cargo test "$@" \
+        -- --exact --nocapture >"$evidence/test.log" 2>&1; then
+        cat "$evidence/test.log"
+        return 1
+    fi
+
+    local trace=()
+    local observation
+    while IFS= read -r observation; do
+        trace+=("$observation")
+    done < <(sed -n 's/^.*PLAIT_TLC_ACCEPTOR_TRACE //p' "$evidence/test.log")
+    if [[ "${#trace[@]}" -ne 4 ]]; then
+        printf '%s expected four observations, got %s\n' "$spec" "${#trace[@]}" >&2
+        return 1
+    fi
+
+    cp "specs/$spec.tla" "$evidence/"
+    cat >"$evidence/ObservedTrace.tla" <<TLA
+---- MODULE ObservedTrace ----
+EXTENDS $spec
+Observed == <<
+    ${trace[0]},
+    ${trace[1]},
+    ${trace[2]},
+    ${trace[3]}
+>>
+====
+TLA
+    cat >"$evidence/ObservedTrace.cfg" <<CFG
+SPECIFICATION Spec
+CONSTANT Trace <- Observed
+INVARIANTS $invariants
+CHECK_DEADLOCK FALSE
+CFG
+    (
+        cd "$evidence"
+        "${TLC:-tlc}" -deadlock -config ObservedTrace.cfg ObservedTrace.tla
+    )
+}
+
+check_trace PlaitAcceptorTrace "TraceOrder OriginalVoteStable" \
+    -p plait-node --lib storage::tests::initial_vote_survives_recovery_probes_compaction_and_restart
+check_trace PlaitRecoveredDecisionTrace "TraceOrder StableDecision" \
+    -p plait-consensus --test ordering recovery_keeps_fast_decided_attributes_when_a_conflicting_voter_survives

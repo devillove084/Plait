@@ -93,6 +93,41 @@ pub struct ValueState {
     pub phase: Phase,
 }
 
+/// The initial attributes known to this acceptor. Only a matching vote issued
+/// at the initial ballot can contribute evidence of a fast decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialVote {
+    pub attrs: Attrs,
+    pub matched: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub state: Option<ValueState>,
+    pub initial: Option<InitialVote>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ValidationConflicts {
+    pub committed: BTreeSet<InstanceId>,
+    /// True if the conflicting instance's original attributes were observed.
+    pub pending: BTreeMap<InstanceId, bool>,
+}
+
+/// Node-local votes and fences. These are persisted with replica changes but
+/// never installed from another node's membership snapshot.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AcceptorState {
+    pub promises: BTreeMap<InstanceId, Ballot>,
+    pub initial_votes: BTreeMap<InstanceId, InitialVote>,
+}
+
+impl AcceptorState {
+    pub fn is_empty(&self) -> bool {
+        self.promises.is_empty() && self.initial_votes.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Message {
     /// Phase 1 of the fast path. `quorum` is replicated with the instance so
@@ -158,6 +193,26 @@ pub enum Message {
     RecoverReply {
         id: InstanceId,
         state: Option<ValueState>,
+        config_version: u64,
+    },
+    /// A prepare vote identifies the requested round. A greater promise rejects it.
+    RecoveryVote {
+        id: InstanceId,
+        ballot: Ballot,
+        promised: Ballot,
+        report: RecoveryReport,
+        config_version: u64,
+    },
+    ValidateRecovery {
+        id: InstanceId,
+        value: Value,
+        quorum: QuorumPolicy,
+        config_version: u64,
+    },
+    RecoveryValidation {
+        id: InstanceId,
+        ballot: Ballot,
+        conflicts: ValidationConflicts,
         config_version: u64,
     },
 }

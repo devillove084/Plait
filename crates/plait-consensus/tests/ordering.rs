@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use plait_consensus::{
-    Attrs, Ballot, InstanceId, Message, Options, Phase, Record, Replica, Snapshot, StateMachine,
-    Value,
+    Attrs, Ballot, InstanceId, Message, Options, Phase, Record, RecoveryReport, Replica, Snapshot,
+    StateMachine, Value,
 };
 use plait_core::{
     ClusterConfig, Command, MembershipChange, NodeId, QuorumPolicy, ShardId, TensorId, TensorKey,
@@ -87,6 +87,9 @@ impl Sim {
                         Message::Commit { .. } => "Commit",
                         Message::Recover { .. } => "Recover",
                         Message::RecoverReply { .. } => "RecoverReply",
+                        Message::RecoveryVote { .. } => "RecoverReply",
+                        Message::ValidateRecovery { .. } => "ValidateRecovery",
+                        Message::RecoveryValidation { .. } => "RecoveryValidation",
                         Message::TryPreAccept { .. } => "TryPreAccept",
                         Message::TryPreAcceptReply { .. } => "TryPreAcceptReply",
                     });
@@ -378,6 +381,323 @@ fn membership_remove_excludes_node_from_quorum() {
 }
 
 #[test]
+fn duplicate_initial_preaccept_returns_the_original_vote() {
+    let [owner, voter, other] = [node("owner"), node("voter"), node("other")];
+    let config = ClusterConfig::bootstrap([owner, voter, other]);
+    let quorum = QuorumPolicy::majority(config.voters());
+    let mut replica = Replica::new(voter, config, Book::default(), Options::default());
+    let id = InstanceId {
+        proposer: owner,
+        counter: 1,
+    };
+    let attrs = Attrs::new(1, BTreeSet::new());
+    let preaccept = Message::PreAccept {
+        id,
+        command: publish(4),
+        attrs: attrs.clone(),
+        ballot: Ballot::zero(owner),
+        quorum,
+        config_version: 0,
+    };
+    replica.handle(owner, preaccept.clone(), 1);
+    replica.take_outbox();
+    let conflict = replica.propose(publish(9), 2).unwrap();
+    assert_ne!(conflict, id);
+    replica.take_outbox();
+
+    replica.handle(owner, preaccept, 3);
+    let outbox = replica.take_outbox();
+    assert!(outbox.iter().any(|outbound| matches!(
+        &outbound.message,
+        Message::PreAcceptReply { attrs: reply_attrs, .. } if reply_attrs == &attrs
+    )));
+}
+
+#[test]
+fn a_proposer_cannot_fast_commit_after_promising_a_higher_ballot() {
+    let [owner, voter, recoverer] = [node("owner"), node("voter"), node("recoverer")];
+    let config = ClusterConfig::bootstrap([owner, voter, recoverer]);
+    let mut replica = Replica::new(owner, config, Book::default(), Options::default());
+    let id = replica.propose(Command::Nop, 1).unwrap();
+    replica.take_outbox();
+
+    replica.handle(
+        recoverer,
+        Message::Recover {
+            id,
+            ballot: Ballot::new(1, recoverer),
+            config_version: 0,
+        },
+        2,
+    );
+    replica.take_outbox();
+    replica.handle(
+        voter,
+        Message::PreAcceptReply {
+            id,
+            attrs: Attrs::new(1, BTreeSet::new()),
+            ballot: Ballot::zero(owner),
+            state: None,
+            config_version: 0,
+        },
+        3,
+    );
+    assert!(replica.take_outbox().is_empty());
+    assert_eq!(replica.executed_count(), 0);
+}
+
+#[test]
+fn conflicting_commit_is_detected_even_when_the_command_matches() {
+    let [owner, voter, recoverer] = [node("owner"), node("voter"), node("recoverer")];
+    let config = ClusterConfig::bootstrap([owner, voter, recoverer]);
+    let mut replica = Replica::new(voter, config, Book::default(), Options::default());
+    let id = InstanceId {
+        proposer: owner,
+        counter: 1,
+    };
+    let initial = Value {
+        command: publish(4),
+        attrs: Attrs::new(1, BTreeSet::new()),
+        ballot: Ballot::zero(owner),
+    };
+    replica.handle(
+        owner,
+        Message::Commit {
+            id,
+            value: initial.clone(),
+        },
+        1,
+    );
+    let mut recovered = Value {
+        ballot: Ballot::new(1, recoverer),
+        ..initial
+    };
+    replica.handle(
+        recoverer,
+        Message::Commit {
+            id,
+            value: recovered.clone(),
+        },
+        2,
+    );
+    assert!(replica.violations().is_empty());
+    recovered.attrs.seq += 1;
+    replica.handle(
+        recoverer,
+        Message::Commit {
+            id,
+            value: recovered,
+        },
+        3,
+    );
+    assert_eq!(replica.violations().len(), 1);
+    assert!(replica.violations()[0].contains("conflicting committed ordering attributes"));
+    assert_eq!(replica.executed_count(), 1);
+}
+
+#[test]
+fn accept_retransmission_cannot_replace_a_value_in_the_same_ballot() {
+    let [owner, voter, other] = [node("owner"), node("voter"), node("other")];
+    let config = ClusterConfig::bootstrap([owner, voter, other]);
+    let quorum = QuorumPolicy::majority(config.voters());
+    let mut replica = Replica::new(voter, config, Book::default(), Options::default());
+    let id = InstanceId {
+        proposer: owner,
+        counter: 1,
+    };
+    let ballot = Ballot::new(2, owner);
+    let accept = |seq| Message::Accept {
+        id,
+        command: Command::Nop,
+        attrs: Attrs::new(seq, BTreeSet::new()),
+        ballot,
+        quorum: quorum.clone(),
+        config_version: 0,
+    };
+    for (time, seq, expected) in [(1, 7, true), (2, 7, true), (3, 8, false)] {
+        replica.handle(owner, accept(seq), time);
+        let outbox = replica.take_outbox();
+        assert_eq!(outbox.len(), 1);
+        assert!(matches!(
+            outbox[0].message,
+            Message::AcceptReply { accepted, .. } if accepted == expected
+        ));
+    }
+    let (_, record) = &replica.snapshot().records[0];
+    assert_eq!(record.value.attrs.seq, 7);
+    assert_eq!(record.value.ballot, ballot);
+}
+
+#[test]
+fn recovery_promise_rejects_a_delayed_accept_without_a_record() {
+    let [proposer, recoverer, acceptor] = [node("owner"), node("recoverer"), node("acceptor")];
+    let config = ClusterConfig::bootstrap([proposer, recoverer, acceptor]);
+    let quorum = QuorumPolicy::majority(config.voters());
+    let mut replica = Replica::new(acceptor, config, Book::default(), Options::default());
+    let id = InstanceId {
+        proposer,
+        counter: 1,
+    };
+    let promised = Ballot::new(3, recoverer);
+    replica.handle(
+        recoverer,
+        Message::Recover {
+            id,
+            ballot: promised,
+            config_version: 0,
+        },
+        1,
+    );
+    replica.take_outbox();
+    replica.handle(
+        proposer,
+        Message::Accept {
+            id,
+            command: Command::Nop,
+            attrs: Attrs::new(1, BTreeSet::new()),
+            ballot: Ballot::new(2, proposer),
+            quorum,
+            config_version: 0,
+        },
+        2,
+    );
+    let outbox = replica.take_outbox();
+    assert!(
+        outbox.iter().any(|reply| matches!(
+            reply.message,
+            Message::AcceptReply { accepted: false, ballot, .. } if ballot == promised
+        )),
+        "unexpected response: {outbox:?}"
+    );
+    assert!(replica.snapshot().records.is_empty());
+}
+
+#[test]
+fn recovery_ignores_votes_from_an_earlier_round() {
+    let [owner, peer, other] = [node("owner"), node("peer"), node("other")];
+    let config = ClusterConfig::bootstrap([owner, peer, other]);
+    let options = Options {
+        fast_timeout_ms: 1,
+        retry_ms: 2,
+        retries_before_recovery: 0,
+        ..Options::default()
+    };
+    let mut replica = Replica::new(owner, config, Book::default(), options);
+    let id = replica.propose(Command::Nop, 1).unwrap();
+    replica.take_outbox();
+    let recovery_round = |replica: &mut Replica<Book>, now| {
+        replica.tick(now);
+        replica
+            .take_outbox()
+            .into_iter()
+            .find_map(|outbound| {
+                if let Message::Recover { ballot, .. } = outbound.message {
+                    Some(ballot)
+                } else {
+                    None
+                }
+            })
+            .expect("recovery round started")
+    };
+    let old = recovery_round(&mut replica, 3);
+    let new = recovery_round(&mut replica, 6);
+    assert!(new > old);
+    let vote = |ballot| Message::RecoveryVote {
+        id,
+        ballot,
+        promised: ballot,
+        report: RecoveryReport::default(),
+        config_version: 0,
+    };
+    replica.handle(peer, vote(old), 7);
+    replica.handle(
+        other,
+        Message::RecoverReply {
+            id,
+            state: None,
+            config_version: 0,
+        },
+        7,
+    );
+    assert!(replica.take_outbox().is_empty());
+
+    replica.handle(peer, vote(new), 7);
+    assert!(replica.take_outbox().iter().any(|outbound| matches!(
+        outbound.message, Message::TryPreAccept { ballot, .. } if ballot == new
+    )));
+}
+
+#[test]
+fn recovery_cannot_commit_with_an_accept_ack_from_an_earlier_ballot() {
+    let [owner, peer, other] = [node("owner"), node("peer"), node("other")];
+    let config = ClusterConfig::bootstrap([owner, peer, other]);
+    let options = Options {
+        retry_ms: 2,
+        retries_before_recovery: 0,
+        ..Options::default()
+    };
+    let mut replica = Replica::new(owner, config, Book::default(), options);
+    let id = replica.propose(Command::Nop, 1).unwrap();
+    replica.take_outbox();
+    replica.handle(
+        peer,
+        Message::PreAcceptReply {
+            id,
+            attrs: Attrs::new(2, BTreeSet::new()),
+            ballot: Ballot::zero(owner),
+            state: None,
+            config_version: 0,
+        },
+        2,
+    );
+    let old = replica
+        .take_outbox()
+        .into_iter()
+        .find_map(|outbound| match outbound.message {
+            Message::Accept { ballot, .. } => Some(ballot),
+            _ => None,
+        })
+        .expect("slow path started");
+
+    replica.tick(5);
+    let new = replica
+        .take_outbox()
+        .into_iter()
+        .find_map(|outbound| match outbound.message {
+            Message::Recover { ballot, .. } => Some(ballot),
+            _ => None,
+        })
+        .expect("recovery started");
+    assert!(new > old);
+    replica.handle(
+        peer,
+        Message::RecoveryVote {
+            id,
+            ballot: new,
+            promised: new,
+            report: RecoveryReport::default(),
+            config_version: 0,
+        },
+        6,
+    );
+    assert!(replica.take_outbox().iter().any(|outbound| matches!(
+        outbound.message, Message::Accept { ballot, .. } if ballot == new
+    )));
+    let ack = |ballot| Message::AcceptReply {
+        id,
+        accepted: true,
+        ballot,
+        state: None,
+        config_version: 0,
+    };
+    replica.handle(peer, ack(old), 7);
+    assert!(replica.take_outbox().is_empty());
+    assert_eq!(replica.executed_count(), 0);
+    replica.handle(peer, ack(new), 8);
+    assert_eq!(replica.executed_count(), 1);
+}
+
+#[test]
 fn recovery_preserves_an_accepted_value() {
     let ids = [node("a"), node("b"), node("c")];
     let config = ClusterConfig::bootstrap(ids.iter().copied());
@@ -418,6 +738,227 @@ fn recovery_preserves_an_accepted_value() {
     sim.assert_consistent(1);
     assert_eq!(sim.book(ids[0]).value, 42);
     assert!(sim.accepts > 0);
+}
+
+#[test]
+fn recovery_keeps_fast_decided_attributes_when_a_conflicting_voter_survives() {
+    let [original, matching, conflicting] = [
+        node("fast-origin"),
+        node("fast-match"),
+        node("fast-conflict"),
+    ];
+    let mut sim = Sim::new(&[original, matching, conflicting]);
+
+    // This proposal is known only to C, so it only changes C's PreAccept vote.
+    let conflict = sim.propose(conflicting, publish(9));
+    let id = sim.propose(original, publish(4));
+    sim.deliver_where(|from, to, message| match message {
+        Message::PreAccept { id: instance, .. } => *from == original && *instance == id,
+        Message::PreAcceptReply { id: instance, .. } => {
+            *from == matching && *to == original && *instance == id
+        }
+        _ => false,
+    });
+    let record_at = |sim: &Sim, at| {
+        sim.nodes[&at]
+            .snapshot()
+            .records
+            .into_iter()
+            .find(|(instance, _)| *instance == id)
+            .expect("instance recorded")
+            .1
+    };
+    let decided = record_at(&sim, original);
+    assert_eq!(decided.phase, Phase::Executed);
+    trace_recovery_decision("original", id, &decided);
+    assert_eq!(record_at(&sim, matching).phase, Phase::PreAccepted);
+    assert_eq!(record_at(&sim, matching).value.attrs, decided.value.attrs);
+    assert!(
+        record_at(&sim, conflicting)
+            .value
+            .attrs
+            .deps
+            .contains(&conflict)
+    );
+    assert_eq!(sim.accepts, 0);
+
+    // Lose the original coordinator and its undelivered commit broadcast.
+    let delayed = sim
+        .queue
+        .drain(..)
+        .find(|(from, to, message)| {
+            *from == conflicting
+                && *to == matching
+                && matches!(message, Message::PreAccept { id, .. } if *id == conflict)
+        })
+        .expect("conflicting preaccept held for later delivery");
+    sim.nodes.remove(&original);
+    sim.now += 200;
+    sim.nodes.get_mut(&matching).unwrap().tick(sim.now);
+    sim.drain_outbox();
+    sim.pump();
+
+    assert_eq!(record_at(&sim, matching).phase, Phase::PreAccepted);
+    assert!(sim.actions.contains(&"ValidateRecovery"));
+    trace_recovery_decision("waiting", id, &record_at(&sim, matching));
+
+    // The real conflicting proposal still progresses. It must learn the
+    // earlier command from the validator, so it reports the reverse edge.
+    sim.deliver(delayed.0, delayed.1, delayed.2);
+    sim.drain_outbox();
+    sim.pump();
+    for _ in 0..4 {
+        sim.now += 35;
+        sim.nodes.get_mut(&matching).unwrap().tick(sim.now);
+        sim.drain_outbox();
+        sim.pump();
+    }
+
+    let recovered = record_at(&sim, matching);
+    assert!(matches!(
+        recovered.phase,
+        Phase::Committed | Phase::Executed
+    ));
+    assert_eq!(recovered.value.attrs, decided.value.attrs);
+    assert_eq!(sim.book(matching).order, [id, conflict]);
+    let conflicting_decision = sim.nodes[&matching]
+        .snapshot()
+        .records
+        .into_iter()
+        .find(|(instance, _)| *instance == conflict)
+        .unwrap()
+        .1;
+    trace_recovery_decision("conflict", conflict, &conflicting_decision);
+    trace_recovery_decision("recovered", id, &recovered);
+    sim.assert_consistent(2);
+}
+
+fn trace_recovery_decision(event: &str, instance: InstanceId, record: &Record) {
+    if std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_none() {
+        return;
+    }
+    let attrs = &record.value.attrs;
+    let deps = attrs
+        .deps
+        .iter()
+        .map(|dep| format!("\"{dep:?}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let phase = format!("{:?}", record.phase);
+    println!(
+        "PLAIT_TLC_ACCEPTOR_TRACE [event |-> {event:?}, instance |-> \"{instance:?}\", phase |-> {phase:?}, seq |-> {}, deps |-> {{{deps}}}]",
+        attrs.seq
+    );
+}
+
+#[test]
+fn stress_recovery_across_reordered_messages_and_restart() {
+    for n in [3, 5, 7] {
+        for seed in 0..32u64 {
+            let nodes: Vec<_> = (0..n).map(|i| node(&format!("chaos-{i}"))).collect();
+            let mut sim = Sim::new(&nodes);
+            for j in 0..n + 2 {
+                sim.propose(nodes[j % n], publish((j + 10) as i64));
+            }
+            let mut random = seed.wrapping_add(1);
+            for step in 0..250 {
+                if step == 40 {
+                    let victim = nodes[(seed as usize) % n];
+                    let (snapshot, promises) = sim.nodes[&victim].durable_snapshot();
+                    let mut recovered =
+                        Replica::<Book>::from_snapshot(victim, snapshot, sim.options.clone());
+                    recovered.restore_acceptor_state(promises);
+                    sim.nodes.insert(victim, recovered);
+                }
+                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if step % 19 == 0 {
+                    sim.now += 21;
+                    let target = nodes[(random >> 32) as usize % n];
+                    sim.nodes.get_mut(&target).unwrap().tick(sim.now);
+                    sim.drain_outbox();
+                }
+                if !sim.queue.is_empty() {
+                    let selected = (random >> 32) as usize % sim.queue.len();
+                    let (from, to, message) = sim.queue.remove(selected).unwrap();
+                    if (random >> 32) % 7 != 0 {
+                        sim.deliver(from, to, message);
+                        sim.drain_outbox();
+                    }
+                }
+            }
+            sim.pump();
+            for step in 0..150 {
+                sim.now += 23;
+                sim.nodes.get_mut(&nodes[step % n]).unwrap().tick(sim.now);
+                sim.drain_outbox();
+                sim.pump();
+            }
+            let mut decided = BTreeMap::new();
+            for replica in sim.nodes.values() {
+                for (id, record) in replica.snapshot().records {
+                    if matches!(record.phase, Phase::Committed | Phase::Executed) {
+                        if let Some(prior) = decided.insert(id, record.value.attrs.clone()) {
+                            assert_eq!(prior, record.value.attrs, "n={n} seed={seed}, id={id:?}");
+                        }
+                    }
+                }
+                assert!(
+                    replica.violations().is_empty(),
+                    "n={n} seed={seed}: {:?}",
+                    replica.violations()
+                );
+                assert_eq!(replica.executed_count(), n + 2, "n={n} seed={seed}");
+                assert_eq!(
+                    replica.machine().order,
+                    sim.book(nodes[0]).order,
+                    "n={n} seed={seed}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_progresses_when_two_conflicting_original_proposers_disappear() {
+    let ids = [
+        node("lost-a"),
+        node("lost-b"),
+        node("survives-c"),
+        node("survives-d"),
+        node("survives-e"),
+    ];
+    let [a, b, c, d, e] = ids;
+    let mut sim = Sim::new(&ids);
+    let first = sim.propose(a, publish(71));
+    let second = sim.propose(b, publish(72));
+    sim.deliver_where(|from, to, message| {
+        matches!(message, Message::PreAccept { .. })
+            && ((*from == a && *to == c) || (*from == b && *to == d))
+    });
+    assert_eq!(sim.book(a).order.len(), 0);
+    assert_eq!(sim.book(b).order.len(), 0);
+    sim.queue.clear();
+    sim.nodes.remove(&a);
+    sim.nodes.remove(&b);
+    for step in 0..60 {
+        sim.now += 41;
+        let voter = [c, d, e][step % 3];
+        sim.nodes.get_mut(&voter).unwrap().tick(sim.now);
+        sim.drain_outbox();
+        sim.pump();
+    }
+    assert!(sim.actions.contains(&"ValidateRecovery"));
+    sim.assert_consistent(2);
+    assert!(
+        sim.nodes[&c]
+            .snapshot()
+            .records
+            .iter()
+            .any(
+                |(id, r)| (*id == first && r.value.attrs.deps.contains(&second))
+                    || (*id == second && r.value.attrs.deps.contains(&first))
+            )
+    );
 }
 
 #[test]

@@ -4,10 +4,13 @@ use rayon::prelude::*;
 
 use plait_core::{Access, ClusterConfig, Command, Key, Mode, NodeId, QuorumPolicy};
 
+mod recovery;
+
 use crate::execution::ExecutionGraph;
 use crate::types::{
-    Attrs, Ballot, InstanceId, Message, Options, Outbound, Phase, ProposeError, Record,
-    ReplicaDelta, Snapshot, Value, ValueState,
+    AcceptorState, Attrs, Ballot, InitialVote, InstanceId, Message, Options, Outbound, Phase,
+    ProposeError, Record, RecoveryReport, ReplicaDelta, Snapshot, ValidationConflicts, Value,
+    ValueState,
 };
 
 /// The replicated state machine. The consensus layer is generic over it so the
@@ -63,13 +66,24 @@ enum ActivePhase {
         replies: BTreeMap<NodeId, Attrs>,
     },
     Recover {
-        ballot: Ballot,
-        replies: BTreeMap<NodeId, Option<ValueState>>,
+        retry_floor: Ballot,
+        replies: BTreeMap<NodeId, RecoveryReport>,
+    },
+    Validate {
+        value: Value,
+        voters: BTreeSet<NodeId>,
+        replies: BTreeMap<NodeId, ValidationConflicts>,
+        outside_voters_required: bool,
+    },
+    RecoveryBackoff {
+        floor: Ballot,
     },
 }
 
 struct DeltaCursor {
     records: BTreeSet<InstanceId>,
+    promises: BTreeSet<InstanceId>,
+    initial_votes: BTreeSet<InstanceId>,
     executed: usize,
 }
 
@@ -87,6 +101,7 @@ pub struct Replica<S: StateMachine> {
     machine: S,
     options: Options,
     records: BTreeMap<InstanceId, Record>,
+    acceptor: AcceptorState,
     record_index: BTreeMap<Key, BTreeSet<InstanceId>>,
     applied_accesses: BTreeMap<Key, AppliedAccesses>,
     indexed: BTreeSet<InstanceId>,
@@ -110,6 +125,7 @@ impl<S: StateMachine> Replica<S> {
             machine,
             options,
             records: BTreeMap::new(),
+            acceptor: AcceptorState::default(),
             record_index: BTreeMap::new(),
             applied_accesses: BTreeMap::new(),
             indexed: BTreeSet::new(),
@@ -189,6 +205,7 @@ impl<S: StateMachine> Replica<S> {
             updated_ms: now_ms,
         };
         self.insert_record(id, record);
+        self.record_initial_vote(id, attrs.clone(), true);
 
         let mut replies = BTreeMap::new();
         if quorum.is_voter(self.id) {
@@ -299,7 +316,34 @@ impl<S: StateMachine> Replica<S> {
                 id,
                 state,
                 config_version,
-            } => self.on_recover_reply(from, id, state, config_version, now_ms),
+            } => {
+                // Dependency fetches may relay a decision, but never vote in a recovery.
+                if config_version == self.config.version()
+                    && self.config.is_voter(from)
+                    && self.needs_decision(id)
+                {
+                    self.learn_decision(id, state.as_ref(), now_ms);
+                }
+            }
+            Message::RecoveryVote {
+                id,
+                ballot,
+                promised,
+                report,
+                config_version,
+            } => self.on_recovery_vote(from, id, ballot, promised, report, config_version, now_ms),
+            Message::ValidateRecovery {
+                id,
+                value,
+                quorum,
+                config_version,
+            } => self.on_validate_recovery(from, id, value, quorum, config_version, now_ms),
+            Message::RecoveryValidation {
+                id,
+                ballot,
+                conflicts,
+                config_version,
+            } => self.on_recovery_validation(from, id, ballot, conflicts, config_version, now_ms),
         }
     }
 
@@ -337,6 +381,12 @@ impl<S: StateMachine> Replica<S> {
                 }
                 ActivePhase::Recover { .. } => {
                     self.retry_recover(id, now_ms);
+                }
+                ActivePhase::Validate { .. } => {
+                    self.retry_validation(id, now_ms);
+                }
+                ActivePhase::RecoveryBackoff { .. } => {
+                    self.start_recovery(id, now_ms);
                 }
             }
         }
@@ -405,10 +455,17 @@ impl<S: StateMachine> Replica<S> {
         }
     }
 
+    /// A local checkpoint includes evidence belonging to this acceptor.
+    pub fn durable_snapshot(&self) -> (Snapshot, AcceptorState) {
+        (self.snapshot(), self.acceptor.clone())
+    }
+
     /// Track mutations after the caller has durably installed this replica image.
     pub fn track_deltas(&mut self) {
         self.delta = Some(DeltaCursor {
             records: BTreeSet::new(),
+            promises: BTreeSet::new(),
+            initial_votes: BTreeSet::new(),
             executed: self.executed_order.len(),
         });
     }
@@ -432,6 +489,62 @@ impl<S: StateMachine> Replica<S> {
             records,
             executed_tail,
         })
+    }
+
+    /// Write this with the replica delta before sending any protocol messages.
+    pub fn take_acceptor_delta(&mut self) -> AcceptorState {
+        let Some(cursor) = self.delta.as_mut() else {
+            return AcceptorState::default();
+        };
+        AcceptorState {
+            promises: std::mem::take(&mut cursor.promises)
+                .into_iter()
+                .map(|id| (id, self.acceptor.promises[&id]))
+                .collect(),
+            initial_votes: std::mem::take(&mut cursor.initial_votes)
+                .into_iter()
+                .filter_map(|id| {
+                    self.acceptor
+                        .initial_votes
+                        .get(&id)
+                        .map(|vote| (id, vote.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    /// Restore evidence from this node's journal before receiving messages.
+    pub fn restore_acceptor_state(&mut self, acceptor: AcceptorState) {
+        self.acceptor = acceptor;
+    }
+
+    fn record_initial_vote(&mut self, id: InstanceId, attrs: Attrs, matched: bool) {
+        self.acceptor
+            .initial_votes
+            .insert(id, InitialVote { attrs, matched });
+        if let Some(cursor) = self.delta.as_mut() {
+            cursor.initial_votes.insert(id);
+        }
+    }
+
+    fn record_recovery_promise(&mut self, id: InstanceId, ballot: Ballot) {
+        if self.superseding_promise(id, ballot).is_some()
+            || self.acceptor.promises.get(&id) == Some(&ballot)
+        {
+            return;
+        }
+        self.acceptor.promises.insert(id, ballot);
+        if let Some(cursor) = self.delta.as_mut() {
+            cursor.promises.insert(id);
+        }
+    }
+
+    fn superseding_promise(&self, id: InstanceId, ballot: Ballot) -> Option<Ballot> {
+        self.acceptor
+            .promises
+            .get(&id)
+            .copied()
+            .filter(|promised| *promised > ballot)
     }
 
     fn recovery_jitter(&self, id: InstanceId) -> u64 {
@@ -651,6 +764,13 @@ impl<S: StateMachine> Replica<S> {
         })
     }
 
+    fn recovery_report(&self, id: InstanceId) -> RecoveryReport {
+        RecoveryReport {
+            state: self.reply_state(id),
+            initial: self.acceptor.initial_votes.get(&id).cloned(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn on_preaccept(
         &mut self,
@@ -663,6 +783,9 @@ impl<S: StateMachine> Replica<S> {
         config_version: u64,
         now_ms: u64,
     ) {
+        if from != id.proposer || ballot != Ballot::zero(from) {
+            return;
+        }
         if config_version != self.config.version() || !quorum.is_voter(self.id) {
             self.send(
                 from,
@@ -677,6 +800,19 @@ impl<S: StateMachine> Replica<S> {
             return;
         }
 
+        if let Some(promised) = self.superseding_promise(id, ballot) {
+            self.send(
+                from,
+                Message::PreAcceptReply {
+                    id,
+                    attrs,
+                    ballot: promised,
+                    state: self.reply_state(id),
+                    config_version,
+                },
+            );
+            return;
+        }
         let existing = self.records.get(&id).cloned();
         let (merged, state) = match existing {
             Some(record) if matches!(record.phase, Phase::Committed | Phase::Executed) => (
@@ -712,20 +848,15 @@ impl<S: StateMachine> Replica<S> {
                         }),
                     )
                 } else {
-                    let mut base = record.value.attrs.clone();
-                    base.merge(&attrs);
-                    let merged = self.merge_attrs(base, &command, id);
-                    if let Some(record) = self.record_mut(id) {
-                        record.value.attrs = merged.clone();
-                        record.value.ballot = record.value.ballot.max(ballot);
-                        record.phase = Phase::PreAccepted;
-                        record.updated_ms = now_ms;
-                    }
-                    (merged, None)
+                    // A lost reply may already have contributed to a fast decision.
+                    // Retries must return the original vote after observing other commands.
+                    (record.value.attrs, None)
                 }
             }
             None => {
-                let merged = self.merge_attrs(attrs, &command, id);
+                let merged = self.merge_attrs(attrs.clone(), &command, id);
+                let matched = attrs == merged;
+                self.record_initial_vote(id, attrs, matched);
                 let record = Record {
                     value: Value {
                         command,
@@ -781,20 +912,23 @@ impl<S: StateMachine> Replica<S> {
                     self.commit_value(id, state.value, now_ms);
                     return;
                 }
-                Phase::Accepted => {
+                Phase::Accepted if matches!(active.phase, ActivePhase::PreAccept { .. }) => {
                     // Somebody accepted a value while we were preaccepting.
                     // Let the recovery path pick the highest ballot instead of
                     // guessing.
-                    self.start_recovery(id, now_ms);
+                    self.defer_recovery(id, ballot.max(state.value.ballot), now_ms);
                     return;
                 }
-                Phase::PreAccepted => {}
+                Phase::PreAccepted | Phase::Accepted => {}
             }
         }
         if ballot > active.ballot {
             // A recovery raised the ballot. A fast commit at our lower ballot
             // could race a higher-ballot decision, so abandon the fast path.
-            self.start_recovery(id, now_ms);
+            self.defer_recovery(id, ballot, now_ms);
+            return;
+        }
+        if ballot != active.ballot {
             return;
         }
         let ActivePhase::PreAccept { replies } = &mut self
@@ -813,6 +947,9 @@ impl<S: StateMachine> Replica<S> {
         let Some(active) = self.active.get(&id).cloned() else {
             return;
         };
+        if self.superseding_promise(id, active.ballot).is_some() {
+            return;
+        }
         let ActivePhase::PreAccept { replies } = &active.phase else {
             return;
         };
@@ -840,8 +977,7 @@ impl<S: StateMachine> Replica<S> {
                 merged.merge(attrs);
             }
             let merged = self.merge_attrs(merged, &active.command, id);
-            let ballot = active.ballot.next(self.id);
-            self.begin_accept(id, active.command.clone(), merged, ballot, now_ms);
+            self.begin_accept(id, active.command.clone(), merged, active.ballot, now_ms);
         }
     }
 
@@ -870,6 +1006,19 @@ impl<S: StateMachine> Replica<S> {
             );
             return;
         }
+        if let Some(promised) = self.superseding_promise(id, ballot) {
+            self.send(
+                from,
+                Message::AcceptReply {
+                    id,
+                    accepted: false,
+                    ballot: promised,
+                    state: self.reply_state(id),
+                    config_version,
+                },
+            );
+            return;
+        }
         let existing = self.records.get(&id).cloned();
         let reply = match existing {
             Some(record) if matches!(record.phase, Phase::Committed | Phase::Executed) => {
@@ -894,6 +1043,23 @@ impl<S: StateMachine> Replica<S> {
                 }),
                 config_version: self.config.version(),
             },
+            Some(record) if record.phase == Phase::Accepted && record.value.ballot == ballot => {
+                let accepted = record.value.command == command && record.value.attrs == attrs;
+                if !accepted {
+                    self.violations
+                        .push(format!("{id:?}: conflicting values in one accept ballot"));
+                }
+                Message::AcceptReply {
+                    id,
+                    accepted,
+                    ballot,
+                    state: (!accepted).then_some(ValueState {
+                        value: record.value,
+                        phase: Phase::Accepted,
+                    }),
+                    config_version,
+                }
+            }
             Some(mut record) => {
                 if record.value.command != command {
                     self.violations
@@ -953,14 +1119,17 @@ impl<S: StateMachine> Replica<S> {
         let Some(active) = self.active.get(&id).cloned() else {
             return;
         };
+        if let Some(higher) = self.superseding_promise(id, ballot) {
+            self.defer_recovery(id, higher, now_ms);
+            return;
+        }
         let quorum = active.quorum.clone();
         let config_version = active.config_version;
-        if let Some(record) = self.records.get(&id) {
-            if record.phase == Phase::Accepted && record.value.ballot > ballot {
-                // A higher-ballot acceptor already owns this instance.
-                self.start_recovery(id, now_ms);
-                return;
-            }
+        if let Some(record) = self.records.get(&id)
+            && record.value.ballot > ballot
+        {
+            self.defer_recovery(id, record.value.ballot, now_ms);
+            return;
         }
         let value = Value {
             command,
@@ -1019,7 +1188,7 @@ impl<S: StateMachine> Replica<S> {
         from: NodeId,
         id: InstanceId,
         accepted: bool,
-        _ballot: Ballot,
+        ballot: Ballot,
         state: Option<ValueState>,
         config_version: u64,
         now_ms: u64,
@@ -1033,25 +1202,23 @@ impl<S: StateMachine> Replica<S> {
         if !active.quorum.is_voter(from) {
             return;
         }
-        if let Some(state) = state {
-            match state.phase {
-                Phase::Committed | Phase::Executed => {
-                    self.commit_value(id, state.value, now_ms);
-                    return;
-                }
-                Phase::Accepted if !accepted => {
-                    self.start_recovery(id, now_ms);
-                    return;
-                }
-                _ => {}
-            }
+        if self.learn_decision(id, state.as_ref(), now_ms)
+            || !matches!(active.phase, ActivePhase::Accept { .. })
+        {
+            return;
         }
-        if accepted {
-            if let Some(active) = self.active.get_mut(&id) {
-                if let ActivePhase::Accept { acks, .. } = &mut active.phase {
-                    acks.insert(from);
-                }
-            }
+        if ballot > active.ballot {
+            self.defer_recovery(id, ballot, now_ms);
+            return;
+        }
+        if accepted
+            && ballot == active.ballot
+            && let Some(Active {
+                phase: ActivePhase::Accept { acks, .. },
+                ..
+            }) = self.active.get_mut(&id)
+        {
+            acks.insert(from);
             self.check_accept_quorum(id, now_ms);
         }
     }
@@ -1077,6 +1244,19 @@ impl<S: StateMachine> Replica<S> {
                     ballot,
                     state: None,
                     config_version: self.config.version(),
+                },
+            );
+            return;
+        }
+        if let Some(promised) = self.superseding_promise(id, ballot) {
+            self.send(
+                from,
+                Message::TryPreAcceptReply {
+                    id,
+                    attrs,
+                    ballot: promised,
+                    state: self.reply_state(id),
+                    config_version,
                 },
             );
             return;
@@ -1161,6 +1341,11 @@ impl<S: StateMachine> Replica<S> {
         let Some(active) = self.active.get(&id).cloned() else {
             return;
         };
+        if let Some(higher) = self.superseding_promise(id, ballot) {
+            self.defer_recovery(id, higher, now_ms);
+            return;
+        }
+        let attrs = self.merge_attrs(attrs, &command, id);
         let quorum = active.quorum.clone();
         let config_version = active.config_version;
         let value = Value {
@@ -1222,45 +1407,39 @@ impl<S: StateMachine> Replica<S> {
         if !active.quorum.is_voter(from) {
             return;
         }
-        if let Some(state) = state {
-            match state.phase {
-                Phase::Committed | Phase::Executed => {
-                    self.commit_value(id, state.value, now_ms);
-                    return;
-                }
-                Phase::Accepted => {
-                    // An accepted value appeared while recovery was probing.
-                    // It must be carried forward with a higher ballot.
-                    let ballot = active.ballot.max(state.value.ballot).next(self.id);
-                    self.begin_accept(id, state.value.command, state.value.attrs, ballot, now_ms);
-                    return;
-                }
-                Phase::PreAccepted => {}
-            }
+        if self.learn_decision(id, state.as_ref(), now_ms)
+            || !matches!(active.phase, ActivePhase::TryPreAccept { .. })
+        {
+            return;
         }
         if ballot > active.ballot {
-            self.start_recovery(id, now_ms);
+            self.defer_recovery(id, ballot, now_ms);
             return;
         }
-        let Some(active) = self.active.get(&id).cloned() else {
+        if ballot != active.ballot {
             return;
-        };
-        let ActivePhase::TryPreAccept { value, .. } = &active.phase else {
-            return;
-        };
-        if let Some(active) = self.active.get_mut(&id) {
-            if let ActivePhase::TryPreAccept { replies, .. } = &mut active.phase {
-                replies.insert(from, attrs);
-            }
         }
-        self.evaluate_try_preaccept(id, now_ms);
-        let _ = value;
+        if state.is_some_and(|state| state.phase == Phase::Accepted) {
+            self.defer_recovery(id, ballot, now_ms);
+            return;
+        }
+        if let Some(Active {
+            phase: ActivePhase::TryPreAccept { replies, .. },
+            ..
+        }) = self.active.get_mut(&id)
+        {
+            replies.insert(from, attrs);
+            self.evaluate_try_preaccept(id, now_ms);
+        }
     }
 
     fn evaluate_try_preaccept(&mut self, id: InstanceId, now_ms: u64) {
         let Some(active) = self.active.get(&id).cloned() else {
             return;
         };
+        if self.superseding_promise(id, active.ballot).is_some() {
+            return;
+        }
         let ActivePhase::TryPreAccept { value, replies } = &active.phase else {
             return;
         };
@@ -1268,29 +1447,15 @@ impl<S: StateMachine> Replica<S> {
             .keys()
             .filter(|node| active.quorum.is_voter(**node))
             .count();
-        if count < active.quorum.fast_acks {
+        if count < active.quorum.ack_required {
             return;
         }
-        let all_equal = replies.values().all(|attrs| attrs == &value.attrs);
-        if all_equal {
-            let committed = Value {
-                command: active.command.clone(),
-                attrs: value.attrs.clone(),
-                ballot: active.ballot,
-            };
-            self.commit_value(id, committed, now_ms);
-        } else {
-            let mut merged = Attrs {
-                seq: value.attrs.seq,
-                deps: BTreeSet::new(),
-            };
-            for attrs in replies.values() {
-                merged.merge(attrs);
-            }
-            let merged = self.merge_attrs(merged, &active.command, id);
-            let ballot = active.ballot.next(self.id);
-            self.begin_accept(id, active.command.clone(), merged, ballot, now_ms);
+        let mut merged = value.attrs.clone();
+        for attrs in replies.values() {
+            merged.merge(attrs);
         }
+        let merged = self.merge_attrs(merged, &value.command, id);
+        self.begin_accept(id, value.command.clone(), merged, active.ballot, now_ms);
     }
 
     fn commit_value(&mut self, id: InstanceId, value: Value, now_ms: u64) {
@@ -1300,6 +1465,9 @@ impl<S: StateMachine> Replica<S> {
             if record.value.command != value.command {
                 self.violations
                     .push(format!("{id:?}: conflicting committed commands"));
+            } else if record.value.attrs != value.attrs {
+                self.violations
+                    .push(format!("{id:?}: conflicting committed ordering attributes"));
             }
             self.execute_ready(now_ms);
             return;
@@ -1319,6 +1487,7 @@ impl<S: StateMachine> Replica<S> {
             self.insert_record(id, record);
         }
         self.active.remove(&id);
+        self.acceptor.initial_votes.remove(&id);
         self.execution.commit(
             id,
             value.command.clone(),
@@ -1327,176 +1496,6 @@ impl<S: StateMachine> Replica<S> {
         );
         self.broadcast_commit(id, &value);
         self.execute_ready(now_ms);
-    }
-
-    fn on_recover(&mut self, from: NodeId, id: InstanceId, _ballot: Ballot, config_version: u64) {
-        self.send(
-            from,
-            Message::RecoverReply {
-                id,
-                state: self.reply_state(id),
-                config_version: self.config.version(),
-            },
-        );
-        let _ = config_version;
-    }
-
-    fn start_recovery(&mut self, id: InstanceId, now_ms: u64) {
-        let Some(record) = self.records.get(&id).cloned() else {
-            return;
-        };
-        if matches!(record.phase, Phase::Committed | Phase::Executed) {
-            return;
-        }
-        if let Some(active) = self.active.get(&id) {
-            if matches!(active.phase, ActivePhase::Recover { .. }) {
-                return;
-            }
-        }
-        let (quorum, config_version, prior_ballot) = match self.active.get(&id) {
-            Some(active) => (active.quorum.clone(), active.config_version, active.ballot),
-            None => (
-                record.quorum.clone(),
-                record.config_version,
-                record.value.ballot,
-            ),
-        };
-        let ballot = prior_ballot.max(record.value.ballot).next(self.id);
-        let mut replies = BTreeMap::new();
-        if quorum.is_voter(self.id) {
-            replies.insert(
-                self.id,
-                Some(ValueState {
-                    value: record.value.clone(),
-                    phase: record.phase,
-                }),
-            );
-        }
-        self.active.insert(
-            id,
-            Active {
-                command: record.value.command.clone(),
-                quorum: quorum.clone(),
-                config_version,
-                initial_attrs: record.value.attrs.clone(),
-                ballot,
-                phase: ActivePhase::Recover { ballot, replies },
-                deadline_ms: now_ms + self.options.retry_ms,
-                attempts: 0,
-            },
-        );
-        for voter in &quorum.voters {
-            if *voter == self.id {
-                continue;
-            }
-            self.send(
-                *voter,
-                Message::Recover {
-                    id,
-                    ballot,
-                    config_version,
-                },
-            );
-        }
-        self.evaluate_recovery(id, now_ms);
-    }
-
-    fn on_recover_reply(
-        &mut self,
-        from: NodeId,
-        id: InstanceId,
-        state: Option<ValueState>,
-        config_version: u64,
-        now_ms: u64,
-    ) {
-        if config_version != self.config.version() {
-            return;
-        }
-        let Some(active) = self.active.get(&id).cloned() else {
-            // A dependency fetch can learn a decision without proposing a value.
-            if self.config.is_voter(from)
-                && self.execution.is_unresolved(id)
-                && let Some(state) = state
-                && matches!(state.phase, Phase::Committed | Phase::Executed)
-            {
-                self.commit_value(id, state.value, now_ms);
-            }
-            return;
-        };
-        if !active.quorum.is_voter(from) {
-            return;
-        }
-        if let Some(state) = &state {
-            if matches!(state.phase, Phase::Committed | Phase::Executed) {
-                self.commit_value(id, state.value.clone(), now_ms);
-                return;
-            }
-        }
-        if let Some(active) = self.active.get_mut(&id) {
-            if let ActivePhase::Recover { replies, .. } = &mut active.phase {
-                replies.insert(from, state);
-            }
-        }
-        self.evaluate_recovery(id, now_ms);
-    }
-
-    fn evaluate_recovery(&mut self, id: InstanceId, now_ms: u64) {
-        let Some(active) = self.active.get(&id).cloned() else {
-            return;
-        };
-        let ActivePhase::Recover { ballot, replies } = &active.phase else {
-            return;
-        };
-        let count = replies
-            .keys()
-            .filter(|node| active.quorum.is_voter(**node))
-            .count();
-        if count < active.quorum.ack_required {
-            return;
-        }
-
-        let mut accepted: Option<Value> = None;
-        let mut preaccepted: Option<Value> = None;
-        for state in replies.values().flatten() {
-            match state.phase {
-                Phase::Committed | Phase::Executed => {
-                    self.commit_value(id, state.value.clone(), now_ms);
-                    return;
-                }
-                Phase::Accepted => {
-                    let replace = accepted.as_ref().is_none_or(|current| {
-                        state.value.ballot > current.ballot
-                            || (state.value.ballot == current.ballot
-                                && state.value.attrs.seq > current.attrs.seq)
-                    });
-                    if replace {
-                        accepted = Some(state.value.clone());
-                    }
-                }
-                Phase::PreAccepted => {
-                    let replace = preaccepted.as_ref().is_none_or(|current| {
-                        state.value.attrs.seq > current.attrs.seq
-                            || (state.value.attrs.seq == current.attrs.seq
-                                && state.value.ballot > current.ballot)
-                    });
-                    if replace {
-                        preaccepted = Some(state.value.clone());
-                    }
-                }
-            }
-        }
-
-        if let Some(value) = accepted {
-            let next_ballot = value.ballot.max(*ballot).next(self.id);
-            self.begin_accept(id, value.command, value.attrs, next_ballot, now_ms);
-        } else if let Some(value) = preaccepted {
-            let next_ballot = value.ballot.max(*ballot).next(self.id);
-            self.begin_try_preaccept(id, value.command, value.attrs, next_ballot, now_ms);
-        } else {
-            // A majority has no record for this instance; there is nothing
-            // safe to recover.
-            self.active.remove(&id);
-        }
     }
 
     fn retry_preaccept(&mut self, id: InstanceId, now_ms: u64) {
@@ -1556,53 +1555,6 @@ impl<S: StateMachine> Replica<S> {
         if let Some(active) = self.active.get_mut(&id) {
             active.attempts += 1;
             active.deadline_ms = now_ms + self.options.retry_ms;
-        }
-    }
-
-    fn retry_recover(&mut self, id: InstanceId, now_ms: u64) {
-        let Some(active) = self.active.get(&id).cloned() else {
-            return;
-        };
-        let ActivePhase::Recover { .. } = active.phase else {
-            return;
-        };
-        let ballot = active.ballot.next(self.id);
-        if let Some(active) = self.active.get_mut(&id) {
-            active.ballot = ballot;
-            active.phase = ActivePhase::Recover {
-                ballot,
-                replies: BTreeMap::new(),
-            };
-            if let Some(record) = self.records.get(&id) {
-                if active.quorum.is_voter(self.id) {
-                    if let ActivePhase::Recover { replies, .. } = &mut active.phase {
-                        replies.insert(
-                            self.id,
-                            Some(ValueState {
-                                value: record.value.clone(),
-                                phase: record.phase,
-                            }),
-                        );
-                    }
-                }
-            }
-        }
-        for voter in &active.quorum.voters {
-            if *voter == self.id {
-                continue;
-            }
-            self.send(
-                *voter,
-                Message::Recover {
-                    id,
-                    ballot,
-                    config_version: active.config_version,
-                },
-            );
-        }
-        if let Some(active) = self.active.get_mut(&id) {
-            active.deadline_ms = now_ms + self.options.retry_ms;
-            active.attempts += 1;
         }
     }
 
