@@ -328,7 +328,15 @@ impl Lane {
         // The reduced barrier proves every disjoint shard ready. Submit all
         // copies before waiting for the caller stream, including on failure
         // after earlier copies were queued.
-        let copied = shards.iter().enumerate().try_for_each(|(peer, shard)| {
+        // Start each CUDA lane at a different remote source to distribute
+        // copy-engine traffic across all peers rather than one source at a time.
+        let first = match self.mode() {
+            Mode::CudaReadOnly => (self.slot + 1) % shards.len(),
+            Mode::PpuReadWrite => 0,
+        };
+        let copied = (0..shards.len()).try_for_each(|step| {
+            let peer = (first + step) % shards.len();
+            let shard = &shards[peer];
             let aligned_end = shard.end - shard.len() % SHARD_ALIGNMENT;
             [shard.start..aligned_end, aligned_end..shard.end]
                 .into_iter()
