@@ -2775,6 +2775,17 @@ collective order, including calls through the blocking ABI.
    the group and wake pending requests. Wait for device calls already in
    progress before releasing their buffers and streams.
 
+For FP16, BF16, and FP32 SUM on a local CUDA VMM group, use
+`plaitPeerDeviceCollectiveSubmit` to queue staging on the producer stream.
+Warm up this entry point to initialize its work streams and CUDA memory
+pool before measuring submission latency. Keep the input allocation
+readable through the staging copy. The worker watches for completion or
+group failure before running the same ordered collective on its own
+stream. Call `plaitPeerRequestWait` on the
+consumer stream to copy the completed result to its destination. Both
+streams operate outside CUDA graph capture. A capture rejection on the
+consumer leaves the request available for retry.
+
 Each communicator allows eight requests across input staging and the pending
 network queue. The dispatcher returns a queue slot when it takes the job.
 Each communicator also has a 1 GiB asynchronous host staging budget. Set
@@ -2782,7 +2793,9 @@ Each communicator also has a 1 GiB asynchronous host staging budget. Set
 connecting a worker. Workers on the same group can set different limits.
 The budget covers staged inputs and expected outputs, including results
 waiting for retrieval. Internal reduction scratch and the blocking path
-use their existing allocations.
+use their existing allocations. Device requests use the same budget so
+peers can select the host route for a mixed exchange. Their reservation
+is released when the CUDA cleanup stream frees the staging allocation.
 
 A worker joining through the control plane reads a ceiling for its exact
 epoch, device, incarnation, and fence. The ceiling is the group's reserved

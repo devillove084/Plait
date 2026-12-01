@@ -135,6 +135,7 @@ pub(crate) struct Buffers {
     pub(crate) output: u64,
     pub(crate) bytes: usize,
     pub(crate) stream: u64,
+    pub(crate) wait_for_output: bool,
 }
 
 struct Offer {
@@ -298,7 +299,7 @@ impl Lane {
         buffers: Buffers,
     ) -> Result<(), BackendError> {
         self.reduce(bank, dtype, count, 0, buffers)?;
-        self.backend.finish_output(buffers.stream)
+        self.finish_output(buffers)
     }
 
     pub(super) fn reduce_shard(
@@ -364,11 +365,19 @@ impl Lane {
                 })
         });
         match copied {
-            Ok(()) => self.backend.finish_output(buffers.stream),
+            Ok(()) => self.finish_output(buffers),
             Err(error) => {
                 let _ = self.backend.wait(buffers.stream);
                 Err(error)
             }
+        }
+    }
+
+    fn finish_output(&self, buffers: Buffers) -> Result<(), BackendError> {
+        if buffers.wait_for_output {
+            self.backend.wait(buffers.stream)
+        } else {
+            self.backend.finish_output(buffers.stream)
         }
     }
 

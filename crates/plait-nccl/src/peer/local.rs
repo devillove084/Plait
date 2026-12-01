@@ -407,7 +407,7 @@ impl Arena {
     }
 }
 
-fn check_peer_connections(links: &[Option<Link>]) -> io::Result<()> {
+pub(super) fn check_peer_connections(links: &[Option<Link>]) -> io::Result<()> {
     let mut fds = [libc::pollfd {
         fd: -1,
         events: libc::POLLRDHUP,

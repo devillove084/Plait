@@ -1014,7 +1014,26 @@ impl PeerGroup {
         runtime: &dyn crate::DeviceRuntime,
         phases: &mut crate::profile::Phases,
     ) -> io::Result<()> {
-        let sequence = self.reserve(Ok)?;
+        self.execute_device_reserved(
+            self.reserve(Ok)?,
+            collective,
+            dtype,
+            buffers,
+            runtime,
+            phases,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn execute_device_reserved(
+        &self,
+        sequence: u64,
+        collective: Collective,
+        dtype: plait_collective::ipc::PeerSumType,
+        buffers: DeviceBuffers,
+        runtime: &dyn crate::DeviceRuntime,
+        phases: &mut crate::profile::Phases,
+    ) -> io::Result<()> {
         let lane = self.device_lane.as_ref().expect("negotiated device lane");
         let arena = self
             .local
@@ -1100,6 +1119,9 @@ impl PeerGroup {
                         .upload
                         .measure(|| runtime.copy_host_to_device(buffers.output, &output))
                         .map_err(io::Error::other)?;
+                    if buffers.wait_for_output {
+                        runtime.synchronize_stream(0).map_err(io::Error::other)?;
+                    }
                 }
                 Ok(())
             },

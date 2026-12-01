@@ -76,7 +76,7 @@ enum {
     PLAIT_PEER_REDUCE = 5
 };
 
-enum { PLAIT_PEER_BUSY = 5 };
+enum { PLAIT_PEER_UNSUPPORTED = 4, PLAIT_PEER_BUSY = 5 };
 
 typedef struct {
     int32_t kind;
@@ -96,10 +96,20 @@ int32_t plaitPeerCollectiveSubmit(const struct ncclComm *comm,
                                  const PlaitPeerCollective *operation, const void *send,
                                  void *producer_stream, PlaitPeerRequest **request);
 
+/* Queue input staging on a CUDA producer stream outside graph capture. This
+   entry point supports nonempty FP16, BF16 and FP32 SUM on a local CUDA VMM
+   group with stream-ordered allocation support. Keep the input readable on
+   the producer stream through its staging copy. Use the ordinary request
+   test, wait and destroy functions. BUSY leaves the sequence unassigned. */
+int32_t plaitPeerDeviceCollectiveSubmit(const struct ncclComm *comm,
+                                       const PlaitPeerCollective *operation, const void *send,
+                                       void *producer_stream, PlaitPeerRequest **request);
+
 /* Test host completion. Wait reports errors and delivers the result, then
    consumes the request and sets it to NULL. Argument errors leave it live.
    Use the originating communicator, ready destination and its consumer
-   stream. Reduce on non-root slots expects zero output bytes. */
+   stream. Reduce on non-root slots expects zero output bytes. CUDA device
+   requests return UNSUPPORTED and stay live if the consumer is capturing. */
 int32_t plaitPeerRequestTest(PlaitPeerRequest *request, int32_t *ready);
 int32_t plaitPeerRequestWait(const struct ncclComm *comm, PlaitPeerRequest **request,
                             void *recv, size_t recv_bytes, void *consumer_stream);

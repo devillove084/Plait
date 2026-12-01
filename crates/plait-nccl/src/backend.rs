@@ -76,6 +76,11 @@ impl CudaRuntime {
 }
 
 impl CudaRuntime {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_context(context: Arc<CudaContext>) -> Self {
+        Self { context }
+    }
+
     fn bind(&self) -> Result<(), BackendError> {
         // C callers can select a different device between operations.
         self.context

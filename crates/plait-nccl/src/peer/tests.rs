@@ -1515,6 +1515,49 @@ fn wait_i32(comm: &RanklessComm, request: &mut *mut PlaitPeerRequest, output: &m
 }
 
 #[test]
+fn unavailable_device_request_leaves_the_collective_sequence_available() {
+    let version = GroupVersion {
+        group: GroupId(NodeId::derive("unavailable device request")),
+        epoch: 1,
+    };
+    let devices = [1, 2].map(|index| DeviceId::new(NodeId::from_bytes([index; 16]), 0));
+    let peers = rankless_comms(version, &devices, None);
+    let descriptor = PlaitPeerCollective {
+        kind: 1,
+        datatype: DataType::Float32 as i32,
+        reduction: ReduceOp::Sum as i32,
+        root: 0,
+        count: 1,
+    };
+    let source = 1.0f32;
+    for comm in &peers {
+        let mut request = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                crate::native::plaitPeerDeviceCollectiveSubmit(
+                    comm.as_ptr(),
+                    &descriptor,
+                    std::ptr::from_ref(&source).cast(),
+                    std::ptr::null_mut(),
+                    &mut request,
+                )
+            },
+            crate::native::PLAIT_PEER_UNSUPPORTED,
+        );
+        assert!(request.is_null());
+    }
+    let mut accepted: Vec<_> = peers
+        .iter()
+        .map(|comm| submit_i32(1, 1, &[1], comm))
+        .collect();
+    for (comm, request) in peers.iter().zip(&mut accepted) {
+        let mut result = [0];
+        assert_eq!(wait_i32(comm, request, &mut result), NCCL_SUCCESS);
+        assert_eq!(result, [2]);
+    }
+}
+
+#[test]
 fn asynchronous_staging_budget_covers_buffered_and_abandoned_results() {
     let version = GroupVersion {
         group: GroupId(NodeId::derive("asynchronous peer staging budget")),
@@ -1727,7 +1770,7 @@ fn cancellation_drains_pending_requests_without_writing_output() {
     let op = Collective::AllReduce(DataType::Int32, ReduceOp::Sum);
     let submit = || {
         let admission = group.requests.admit(8).ok_or(io::ErrorKind::WouldBlock)?;
-        requests::Dispatcher::submit(group, op, vec![0; 4], admission)
+        requests::Dispatcher::submit(group, op, requests::Input::Host(vec![0; 4]), admission)
     };
     let remaining = (0..requests::QUEUE_DEPTH - 1)
         .map(|_| submit().unwrap())

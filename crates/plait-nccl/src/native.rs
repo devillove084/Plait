@@ -10,7 +10,7 @@ use std::time::Duration;
 use plait_core::group::{GroupFault, GroupId, GroupVersion, WorkerGrant};
 use plait_core::{DeviceId, NodeId};
 
-use crate::peer::requests::{Completion, Dispatcher};
+use crate::peer::requests::{Completion, Dispatcher, Input, Payload};
 use crate::profile::Phases;
 use crate::{
     BackendKind, Collective, Comm, DataType, NCCL_INVALID_ARGUMENT, NCCL_INVALID_USAGE,
@@ -87,6 +87,21 @@ pub struct PlaitPeerRequest {
     owner: Weak<PeerGroup>,
     completion: Completion,
     output_bytes: usize,
+    #[cfg(target_os = "linux")]
+    device: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn validate_request_stream(
+    comm: &Comm,
+    context: &cudarc::driver::CudaContext,
+    stream: u64,
+) -> Result<(), NcclResult> {
+    match crate::peer::requests::cuda::stream_supported(context, stream) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(PLAIT_PEER_UNSUPPORTED),
+        Err(error) => Err(comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR)),
+    }
 }
 
 impl PlaitPeerRequest {
@@ -95,6 +110,25 @@ impl PlaitPeerRequest {
         operation: &PlaitPeerCollective,
         send: u64,
         stream: u64,
+    ) -> Result<Self, NcclResult> {
+        Self::submit_inner(comm, operation, send, stream, false)
+    }
+
+    pub(crate) fn submit_device(
+        comm: &Comm,
+        operation: &PlaitPeerCollective,
+        send: u64,
+        stream: u64,
+    ) -> Result<Self, NcclResult> {
+        Self::submit_inner(comm, operation, send, stream, true)
+    }
+
+    fn submit_inner(
+        comm: &Comm,
+        operation: &PlaitPeerCollective,
+        send: u64,
+        stream: u64,
+        device: bool,
     ) -> Result<Self, NcclResult> {
         let Transport::Peers(group) = &comm.transport else {
             return Err(PLAIT_PEER_UNSUPPORTED);
@@ -109,17 +143,47 @@ impl PlaitPeerRequest {
         let staging_bytes = input_bytes
             .checked_add(output_bytes)
             .ok_or(PLAIT_PEER_INVALID_ARGUMENT)?;
-        let admission = group.requests.admit(staging_bytes).ok_or(PLAIT_PEER_BUSY)?;
-        let input = stage_peer_input(
-            comm,
-            group,
-            op,
-            send as *const c_void,
-            input_bytes,
-            stream as *mut c_void,
-            &mut Phases::new(false),
-        )
-        .map_err(peer_status)?;
+        #[allow(unused_mut)]
+        let mut admission = group.requests.admit(staging_bytes).ok_or(PLAIT_PEER_BUSY)?;
+        let input = if device {
+            #[cfg(target_os = "linux")]
+            {
+                let dtype = group
+                    .device_sum(op, input_bytes)
+                    .ok_or(PLAIT_PEER_UNSUPPORTED)?;
+                let context = comm.runtime.cuda_context().ok_or(PLAIT_PEER_UNSUPPORTED)?;
+                validate_request_stream(comm, &context, stream)?;
+                let streams = group
+                    .requests
+                    .cuda_streams(context)
+                    .map_err(|error| comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR))?
+                    .ok_or(PLAIT_PEER_UNSUPPORTED)?;
+                let staged = crate::peer::requests::cuda::Staged::new(
+                    streams,
+                    send,
+                    input_bytes,
+                    stream,
+                    admission.take_staging(),
+                )
+                .map_err(|error| comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR))?;
+                Input::Cuda(staged, dtype)
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(PLAIT_PEER_UNSUPPORTED);
+        } else {
+            Input::Host(
+                stage_peer_input(
+                    comm,
+                    group,
+                    op,
+                    send as *const c_void,
+                    input_bytes,
+                    stream as *mut c_void,
+                    &mut Phases::new(false),
+                )
+                .map_err(peer_status)?,
+            )
+        };
         let completion = Dispatcher::submit(group, op, input, admission).map_err(|error| {
             if error.kind() == io::ErrorKind::WouldBlock {
                 PLAIT_PEER_BUSY
@@ -131,6 +195,8 @@ impl PlaitPeerRequest {
             owner: Arc::downgrade(group),
             completion,
             output_bytes,
+            #[cfg(target_os = "linux")]
+            device,
         })
     }
 
@@ -143,6 +209,7 @@ impl PlaitPeerRequest {
         comm: &'a Comm,
         recv: u64,
         recv_bytes: usize,
+        stream: u64,
     ) -> Result<&'a PeerGroup, NcclResult> {
         let Transport::Peers(group) = &comm.transport else {
             return Err(PLAIT_PEER_UNSUPPORTED);
@@ -153,6 +220,13 @@ impl PlaitPeerRequest {
         {
             return Err(PLAIT_PEER_INVALID_ARGUMENT);
         }
+        #[cfg(target_os = "linux")]
+        if self.device {
+            let context = comm.runtime.cuda_context().ok_or(PLAIT_PEER_UNSUPPORTED)?;
+            validate_request_stream(comm, &context, stream)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = stream;
         Ok(group)
     }
 
@@ -167,21 +241,27 @@ impl PlaitPeerRequest {
             .completion
             .wait()
             .map_err(|error| set_error(error.to_string()))?;
-        if output.bytes.len() != self.output_bytes {
+        if output.payload.len() != self.output_bytes {
             group.fail(GroupFault::Transport);
             return Err(set_error(
                 "peer collective returned an unexpected output size",
             ));
         }
         group.live().map_err(|error| set_error(error.to_string()))?;
-        if output.bytes.is_empty() {
-            return Ok(());
+        match &output.payload {
+            Payload::Host(bytes) if bytes.is_empty() => Ok(()),
+            Payload::Host(bytes) => {
+                synchronize_stream(comm, stream as *mut c_void).map_err(peer_status)?;
+                group.live().map_err(|error| set_error(error.to_string()))?;
+                comm.runtime
+                    .copy_host_to_device(recv, bytes)
+                    .map_err(|error| comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR))
+            }
+            #[cfg(target_os = "linux")]
+            Payload::Cuda(staged) => staged
+                .deliver(recv, stream)
+                .map_err(|error| comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR)),
         }
-        synchronize_stream(comm, stream as *mut c_void).map_err(peer_status)?;
-        group.live().map_err(|error| set_error(error.to_string()))?;
-        comm.runtime
-            .copy_host_to_device(recv, &output.bytes)
-            .map_err(|error| comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR))
     }
 }
 
@@ -496,6 +576,32 @@ pub unsafe extern "C" fn plaitPeerCollectiveSubmit(
 }
 
 /// # Safety
+/// The input allocation remains readable until earlier work and this call's
+/// copy have completed on the producer stream. The caller owns the output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plaitPeerDeviceCollectiveSubmit(
+    comm: *const Comm,
+    operation: *const PlaitPeerCollective,
+    send: *const c_void,
+    stream: *mut c_void,
+    request: *mut *mut PlaitPeerRequest,
+) -> NcclResult {
+    let (Some(comm), Some(operation)) = (unsafe { (comm.as_ref(), operation.as_ref()) }) else {
+        return PLAIT_PEER_INVALID_ARGUMENT;
+    };
+    if request.is_null() {
+        return PLAIT_PEER_INVALID_ARGUMENT;
+    }
+    match PlaitPeerRequest::submit_device(comm, operation, send as u64, stream as u64) {
+        Ok(value) => {
+            unsafe { request.write(Box::into_raw(Box::new(value))) };
+            NCCL_SUCCESS
+        }
+        Err(error) => error,
+    }
+}
+
+/// # Safety
 /// The request is live and exclusively accessed. The output is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plaitPeerRequestTest(
@@ -530,7 +636,7 @@ pub unsafe extern "C" fn plaitPeerRequestWait(
     let Some(pending) = (unsafe { request.as_ref() }) else {
         return PLAIT_PEER_INVALID_ARGUMENT;
     };
-    let group = match pending.destination(comm, recv as u64, recv_bytes) {
+    let group = match pending.destination(comm, recv as u64, recv_bytes, stream as u64) {
         Ok(group) => group,
         Err(error) => return error,
     };

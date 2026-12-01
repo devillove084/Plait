@@ -116,6 +116,13 @@ class CommHandle:
         request = None if submit is None else submit(send, count, dtype, op, stream)
         return None if request is None else PeerRequest(request, self._handle)
 
+    def try_device_all_reduce(
+        self, send: int, count: int, dtype: int, op: int, stream: int = 0
+    ) -> PeerRequest | None:
+        """Queue CUDA input staging. Keep the input live on the producer stream."""
+        request = self._handle.submit_all_reduce(send, count, dtype, op, stream, device=True)
+        return None if request is None else PeerRequest(request, self._handle)
+
     @property
     def supports_all_reduce_requests(self) -> bool:
         return hasattr(self._handle, "submit_all_reduce") and self.peer_failed is not None

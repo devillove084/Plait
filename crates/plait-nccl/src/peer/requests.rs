@@ -9,16 +9,41 @@ use std::time::Instant;
 use super::{Collective, PeerGroup};
 use crate::profile::{self, Phases};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod cuda;
+
 pub(super) const QUEUE_DEPTH: usize = 8;
 const DEFAULT_STAGING_BYTES: usize = 1024 * 1024 * 1024;
 
 struct Job {
     sequence: u64,
     operation: Collective,
-    input: Vec<u8>,
+    input: Input,
     result: SyncSender<io::Result<StagedOutput>>,
     admission: Admission,
     timing: Option<(&'static File, Instant)>,
+}
+
+pub(crate) enum Input {
+    Host(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Cuda(cuda::Staged, plait_collective::ipc::PeerSumType),
+}
+
+pub(crate) enum Payload {
+    Host(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Cuda(cuda::Staged),
+}
+
+impl Payload {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Host(bytes) => bytes.len(),
+            #[cfg(target_os = "linux")]
+            Self::Cuda(staged) => staged.len(),
+        }
+    }
 }
 
 impl Job {
@@ -29,32 +54,42 @@ impl Job {
         let outcome = match group.upgrade() {
             Some(group) => {
                 let mut phases = Phases::new(timing.is_some());
-                let outcome = phases.collective.measure(|| {
-                    group.execute_reserved(
-                        self.sequence,
-                        self.operation,
-                        &self.input,
-                        &mut phases.wire,
-                        &mut phases.fold,
-                    )
-                });
+                let (bytes, outcome) = match self.input {
+                    Input::Host(input) => {
+                        let bytes = input.len();
+                        let result = phases.collective.measure(|| {
+                            group.execute_reserved(
+                                self.sequence,
+                                self.operation,
+                                &input,
+                                &mut phases.wire,
+                                &mut phases.fold,
+                            )
+                        });
+                        (bytes, result.map(Payload::Host))
+                    }
+                    #[cfg(target_os = "linux")]
+                    Input::Cuda(input, dtype) => {
+                        let bytes = input.len();
+                        if let Err(error) =
+                            input.run(&group, self.sequence, self.operation, dtype, &mut phases)
+                        {
+                            // Publish failure before handing the still-live buffer to cleanup.
+                            let _ = self.result.send(Err(error));
+                            return;
+                        }
+                        (bytes, Ok(Payload::Cuda(input)))
+                    }
+                };
                 if let (Ok(_), Some((log, queued))) = (&outcome, timing) {
-                    phases.record_async(
-                        log,
-                        &group,
-                        self.sequence,
-                        self.operation,
-                        self.input.len(),
-                        queued,
-                    );
+                    phases.record_async(log, &group, self.sequence, self.operation, bytes, queued);
                 }
                 outcome
             }
             None => Err(disconnected()),
         };
-        drop(self.input);
-        let result = outcome.map(|bytes| StagedOutput {
-            bytes,
+        let result = outcome.map(|payload| StagedOutput {
+            payload,
             _staging: staging,
         });
         let _ = self.result.send(result);
@@ -66,6 +101,8 @@ pub(crate) struct Dispatcher {
     pending: Arc<AtomicUsize>,
     staged_bytes: Arc<AtomicUsize>,
     staging_limit: usize,
+    #[cfg(target_os = "linux")]
+    cuda: Mutex<Option<Arc<cuda::Streams>>>,
 }
 
 impl Dispatcher {
@@ -84,6 +121,8 @@ impl Dispatcher {
             pending: Arc::new(AtomicUsize::new(0)),
             staged_bytes: Arc::new(AtomicUsize::new(0)),
             staging_limit,
+            #[cfg(target_os = "linux")]
+            cuda: Mutex::new(None),
         }
     }
 
@@ -94,13 +133,18 @@ impl Dispatcher {
             pending: Arc::new(AtomicUsize::new(0)),
             staged_bytes: self.staged_bytes.clone(),
             staging_limit: self.staging_limit,
+            #[cfg(target_os = "linux")]
+            cuda: Mutex::new(None),
         }
     }
 
     pub(crate) fn admit(&self, bytes: usize) -> Option<Admission> {
         let slot = Reservation::try_new(&self.pending, 1, QUEUE_DEPTH)?;
         let staging = self.reserve_buffer(bytes)?;
-        Some(Admission { slot, staging })
+        Some(Admission {
+            slot,
+            staging: Some(staging),
+        })
     }
 
     pub(super) fn reserve_buffer(&self, bytes: usize) -> Option<Reservation> {
@@ -110,7 +154,7 @@ impl Dispatcher {
     pub(crate) fn submit(
         group: &Arc<PeerGroup>,
         operation: Collective,
-        input: Vec<u8>,
+        input: Input,
         admission: Admission,
     ) -> io::Result<Completion> {
         group.live()?;
@@ -152,14 +196,35 @@ impl Dispatcher {
             result: None,
         })
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cuda_streams(
+        &self,
+        context: Arc<cudarc::driver::CudaContext>,
+    ) -> Result<Option<Arc<cuda::Streams>>, crate::BackendError> {
+        let mut streams = self.cuda.lock().unwrap();
+        if let Some(streams) = &*streams {
+            return Ok(Some(streams.clone()));
+        }
+        let created = cuda::Streams::new(context)?.map(Arc::new);
+        *streams = created.clone();
+        Ok(created)
+    }
 }
 
 pub(crate) struct Admission {
     slot: Reservation,
-    staging: Reservation,
+    staging: Option<Reservation>,
 }
 
-pub(super) struct Reservation {
+impl Admission {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_staging(&mut self) -> Reservation {
+        self.staging.take().expect("admitted collective staging")
+    }
+}
+
+pub(crate) struct Reservation {
     used: Arc<AtomicUsize>,
     count: usize,
 }
@@ -196,9 +261,9 @@ pub(crate) struct Completion {
 }
 
 pub(crate) struct StagedOutput {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) payload: Payload,
     // Held by the channel, then by whoever copies or drops these bytes.
-    _staging: Reservation,
+    _staging: Option<Reservation>,
 }
 
 impl Completion {

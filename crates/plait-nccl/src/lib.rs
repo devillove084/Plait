@@ -715,6 +715,7 @@ fn execute_peer_collective(
             output: recv as u64,
             bytes,
             stream: stream as u64,
+            wait_for_output: false,
         };
         if let Err(error) =
             group.execute_device_timed(op, dtype, buffers, comm.runtime.as_ref(), &mut phases)
@@ -2649,9 +2650,15 @@ impl CommHandle {
         descriptor: native::PlaitPeerCollective,
         send: u64,
         stream: u64,
+        device: bool,
     ) -> PyResult<Option<PyPeerRequest>> {
         let outcome = py.allow_threads(|| {
-            native::PlaitPeerRequest::submit(unsafe { &*self.pointer() }, &descriptor, send, stream)
+            let comm = unsafe { &*self.pointer() };
+            if device {
+                native::PlaitPeerRequest::submit_device(comm, &descriptor, send, stream)
+            } else {
+                native::PlaitPeerRequest::submit(comm, &descriptor, send, stream)
+            }
         });
         match outcome {
             Ok(request) => Ok(Some(PyPeerRequest(Mutex::new(Some(request))))),
@@ -2729,9 +2736,12 @@ impl CommHandle {
             },
             send,
             stream,
+            false,
         )
     }
 
+    #[pyo3(signature = (send, count, datatype, reduction, stream, device=false))]
+    #[allow(clippy::too_many_arguments)] // The Python token is in addition to the request arguments.
     fn submit_all_reduce(
         &self,
         py: Python<'_>,
@@ -2740,6 +2750,7 @@ impl CommHandle {
         datatype: i32,
         reduction: i32,
         stream: u64,
+        device: bool,
     ) -> PyResult<Option<PyPeerRequest>> {
         self.submit_peer_request(
             py,
@@ -2752,6 +2763,7 @@ impl CommHandle {
             },
             send,
             stream,
+            device,
         )
     }
 
@@ -3011,7 +3023,7 @@ impl PyPeerRequest {
                 let group = slot
                     .as_ref()
                     .ok_or(NCCL_INVALID_USAGE)?
-                    .destination(comm, target, bytes)?;
+                    .destination(comm, target, bytes, stream)?;
                 (slot.take().expect("validated peer request"), group)
             };
             request.deliver(comm, group, target, stream)
