@@ -393,10 +393,12 @@ dependencies = [
 name = "plait-consensus"
 version = "0.2.0"
 dependencies = [
+ "bincode",
  "petgraph",
  "plait-core",
  "rayon",
  "serde",
+ "sha2",
 ]
 
 [[package]]

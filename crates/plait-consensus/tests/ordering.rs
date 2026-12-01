@@ -571,6 +571,7 @@ fn a_sealed_majority_reports_a_delayed_decision_and_refuses_new_votes() {
 #[test]
 fn chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes() {
     let trace = std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_some();
+    let successor_trace = std::env::var_os("PLAIT_TLC_SUCCESSOR_TRACE").is_some();
     let [target, first, second] = [node("cut-target"), node("cut-first"), node("cut-second")];
     let mut sim = Sim::new(&[target, first, second]);
     sim.propose(
@@ -578,6 +579,14 @@ fn chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes() {
         Command::Membership(MembershipChange::StageRemove { node: target }),
     );
     sim.pump();
+
+    let mut restartable =
+        Replica::<Book>::from_snapshot(first, sim.nodes[&first].snapshot(), sim.options.clone());
+    restartable.track_deltas();
+    assert_eq!(
+        restartable.seal_volatile_epoch(0),
+        Err(HandoffError::RestartableVoter)
+    );
 
     let pending = sim.propose(target, publish(15));
     sim.deliver_where(|from, to, message| {
@@ -678,6 +687,14 @@ fn chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes() {
             sim.nodes[&voter].handoff_remaining(),
             Ok(BTreeSet::from([pending]))
         );
+        let rejected = sim.nodes.get_mut(&voter).unwrap().mark_handoff_ready();
+        assert_eq!(rejected, Err(HandoffError::CutIncomplete));
+        if successor_trace {
+            eprintln!(
+                "PLAIT_TLC_SUCCESSOR_TRACE [event |-> \"waiting_for_cut\", voter |-> \"{voter}\", pending |-> \"{pending:?}\", receipts |-> {}]",
+                usize::from(rejected.is_ok()),
+            );
+        }
     }
 
     // Reject a delayed pre-seal prepare for a real cut member and a tagged
@@ -747,6 +764,111 @@ fn chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes() {
             "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"cut_executed\", id |-> \"{pending:?}\", voters |-> {{{}}}, version |-> {}]",
             trace_nodes(&finished),
             sim.nodes[&first].config().version(),
+        );
+    }
+    let ready = sim
+        .nodes
+        .get_mut(&first)
+        .unwrap()
+        .mark_handoff_ready()
+        .unwrap();
+    let duplicate = chosen.certify_successor([ready.clone(), ready.clone()]);
+    assert_eq!(duplicate, Err(HandoffError::MissingSuccessorMajority));
+
+    // A lagging voter can get the recovered decision from a frozen voter.
+    let executed = sim.nodes[&first].executed_count();
+    let before = sim.nodes[&first].durable_snapshot().1.promises.clone();
+    sim.deliver(
+        second,
+        first,
+        Message::HandoffRecovery(Box::new(Message::Recover {
+            id: pending,
+            ballot: Ballot::new(100, second),
+            config_version: 0,
+        })),
+    );
+    let replies = sim.nodes.get_mut(&first).unwrap().take_outbox().into_iter().filter(|out| {
+        out.to == second && matches!(out.message, Message::RecoverReply { id, state: Some(_), .. } if id == pending)
+    }).count();
+    assert_eq!(replies, 1);
+    assert_eq!(sim.nodes[&first].durable_snapshot().1.promises, before);
+    sim.deliver(
+        target,
+        first,
+        Message::Commit {
+            id: outside,
+            value: Value {
+                command: publish(16),
+                attrs: Attrs::default(),
+                ballot: Ballot::zero(target),
+            },
+        },
+    );
+    assert_eq!(sim.book(first).value, 15);
+    assert_eq!(
+        sim.nodes.get_mut(&first).unwrap().mark_handoff_ready(),
+        Ok(ready.clone())
+    );
+    if successor_trace {
+        eprintln!(
+            "PLAIT_TLC_SUCCESSOR_TRACE [event |-> \"frozen\", voter |-> \"{first}\", lookup |-> \"{pending:?}\", late |-> \"{outside:?}\", readReplies |-> {replies}, executedBefore |-> {executed}, executedAfter |-> {}, promisesUnchanged |-> {}, duplicateCertificates |-> {}]",
+            sim.nodes[&first].executed_count(),
+            if sim.nodes[&first].durable_snapshot().1.promises == before {
+                "TRUE"
+            } else {
+                "FALSE"
+            },
+            usize::from(duplicate.is_ok()),
+        );
+    }
+
+    let mut divergent =
+        Replica::<Book>::from_snapshot(second, sim.nodes[&second].snapshot(), sim.options.clone());
+    divergent.seal_volatile_epoch(0).unwrap();
+    divergent.install_handoff(chosen.clone()).unwrap();
+    divergent.handle(
+        target,
+        Message::Commit {
+            id: outside,
+            value: Value {
+                command: publish(16),
+                attrs: Attrs::default(),
+                ballot: Ballot::zero(target),
+            },
+        },
+        sim.now,
+    );
+    let mixed = chosen.certify_successor([ready.clone(), divergent.mark_handoff_ready().unwrap()]);
+    assert_eq!(mixed, Err(HandoffError::MismatchedReadiness));
+
+    let ready_second = sim
+        .nodes
+        .get_mut(&second)
+        .unwrap()
+        .mark_handoff_ready()
+        .unwrap();
+    let certificate = chosen
+        .certify_successor([ready.clone(), ready_second.clone()])
+        .unwrap();
+    assert_eq!(
+        chosen.certify_successor([ready_second, ready]),
+        Ok(certificate.clone())
+    );
+    let successor = BTreeSet::from([first, second]);
+    assert_eq!(certificate.signers(), &successor);
+    assert_eq!(certificate.successor().voters(), &successor);
+    assert_eq!(certificate.successor().version(), 1);
+    if successor_trace {
+        eprintln!(
+            "PLAIT_TLC_SUCCESSOR_TRACE [event |-> \"certified\", old |-> {{{}}}, selectedBy |-> {{{}}}, cut |-> {{{}}}, removed |-> \"{target}\", ready |-> {{{}}}, successor |-> {{{}}}, mixedCertificates |-> {}, oldVersion |-> {}, nextVersion |-> {}]",
+            trace_nodes(&BTreeSet::from([target, first, second])),
+            trace_nodes(chosen.signers()),
+            trace_instances(chosen.plan().cut().instances()),
+            trace_nodes(certificate.signers()),
+            trace_nodes(certificate.successor().voters()),
+            usize::from(mixed.is_ok()),
+            sim.nodes[&first].config().version(),
+            certificate.successor().version(),
         );
     }
 }

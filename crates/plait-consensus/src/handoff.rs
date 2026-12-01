@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use plait_core::{ClusterConfig, NodeId, QuorumPolicy};
+use plait_core::{ClusterConfig, MembershipChange, NodeId, QuorumPolicy};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{Ballot, InstanceId};
 
@@ -17,7 +18,7 @@ pub struct SealReport {
 
 /// A candidate cut assembled from a majority of sealed old voters. Successor
 /// selection and recovery must agree on a cut before any new voter activates.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HandoffCut {
     config_version: u64,
     voters: BTreeSet<NodeId>,
@@ -70,7 +71,7 @@ impl HandoffCut {
 }
 
 /// The successor and exact set of old instances to recover.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HandoffPlan {
     remove: NodeId,
     cut: HandoffCut,
@@ -108,6 +109,33 @@ impl HandoffPlan {
         }
         Ok(())
     }
+
+    pub(crate) fn successor(&self, config: &ClusterConfig) -> Result<ClusterConfig, HandoffError> {
+        self.validate(config)?;
+        let next = self
+            .version()
+            .checked_add(1)
+            .ok_or(HandoffError::ConfigurationChanged)?;
+        let mut successor = config.clone();
+        successor
+            .apply(&MembershipChange::CommitRemove { node: self.remove })
+            .map_err(|_| HandoffError::ConfigurationChanged)?;
+        if successor.version() != next {
+            return Err(HandoffError::ConfigurationChanged);
+        }
+        Ok(successor)
+    }
+
+    pub(crate) fn digest(&self) -> Result<[u8; 32], HandoffError> {
+        let mut digest = Sha256::new_with_prefix(b"plait-handoff-plan-v1");
+        hash_value(&mut digest, self)?;
+        Ok(digest.finalize().into())
+    }
+}
+
+pub(crate) fn hash_value(digest: &mut Sha256, value: &impl Serialize) -> Result<(), HandoffError> {
+    digest.update(bincode::serialize(value).map_err(|_| HandoffError::InvalidHistory)?);
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +194,79 @@ impl ChosenHandoff {
     pub fn signers(&self) -> &BTreeSet<NodeId> {
         &self.signers
     }
+
+    /// Confirm one identical, frozen history on a majority of successor voters.
+    pub fn certify_successor(
+        &self,
+        receipts: impl IntoIterator<Item = HandoffReady>,
+    ) -> Result<SuccessorCertificate, HandoffError> {
+        let mut receipts = receipts.into_iter();
+        let first = receipts
+            .next()
+            .ok_or(HandoffError::MissingSuccessorMajority)?;
+        let expected_plan = self.plan.digest()?;
+        let mut expected_voters = self.plan.cut.voters.clone();
+        expected_voters.remove(&self.plan.remove);
+        let version = self.plan.version().checked_add(1);
+        if first.plan != expected_plan
+            || Some(first.successor.version()) != version
+            || first.successor.voters() != &expected_voters
+        {
+            return Err(HandoffError::MismatchedReadiness);
+        }
+        if !expected_voters.contains(&first.voter) {
+            return Err(HandoffError::NotSuccessorVoter(first.voter));
+        }
+        let mut signers = BTreeSet::from([first.voter]);
+        for receipt in receipts {
+            if receipt.plan != expected_plan
+                || receipt.successor != first.successor
+                || receipt.history != first.history
+            {
+                return Err(HandoffError::MismatchedReadiness);
+            }
+            if !expected_voters.contains(&receipt.voter) {
+                return Err(HandoffError::NotSuccessorVoter(receipt.voter));
+            }
+            signers.insert(receipt.voter);
+        }
+        if !QuorumPolicy::majority(&expected_voters).acked(&signers) {
+            return Err(HandoffError::MissingSuccessorMajority);
+        }
+        Ok(SuccessorCertificate {
+            plan: expected_plan,
+            history: first.history,
+            successor: first.successor,
+            signers,
+        })
+    }
+}
+
+/// An authenticated survivor's receipt for a recovered, frozen history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffReady {
+    pub(crate) voter: NodeId,
+    pub(crate) plan: [u8; 32],
+    pub(crate) successor: ClusterConfig,
+    pub(crate) history: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuccessorCertificate {
+    plan: [u8; 32],
+    history: [u8; 32],
+    successor: ClusterConfig,
+    signers: BTreeSet<NodeId>,
+}
+
+impl SuccessorCertificate {
+    pub fn successor(&self) -> &ClusterConfig {
+        &self.successor
+    }
+
+    pub fn signers(&self) -> &BTreeSet<NodeId> {
+        &self.signers
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +287,7 @@ pub struct HandoffVote {
 pub(crate) struct SealedEpoch {
     pub report: SealReport,
     pub chosen: Option<ChosenHandoff>,
+    pub ready: Option<HandoffReady>,
     promised: Option<Ballot>,
     accepted: Option<PreparedHandoff>,
     issued: Option<PreparedHandoff>,
@@ -196,6 +298,7 @@ impl SealedEpoch {
         Self {
             report,
             chosen: None,
+            ready: None,
             promised: None,
             accepted: None,
             issued: None,
@@ -314,6 +417,12 @@ pub enum HandoffError {
     HigherPromise(Ballot),
     MismatchedVote,
     ConflictingPlan,
+    CutIncomplete,
+    InvalidHistory,
+    NotSuccessorVoter(NodeId),
+    MismatchedReadiness,
+    MissingSuccessorMajority,
+    RestartableVoter,
 }
 
 impl std::fmt::Display for HandoffError {
@@ -332,6 +441,14 @@ impl std::fmt::Display for HandoffError {
             }
             Self::MismatchedVote => f.write_str("handoff vote does not match the requested ballot"),
             Self::ConflictingPlan => f.write_str("conflicting handoff plans in one ballot"),
+            Self::CutIncomplete => f.write_str("the old cut still has unapplied decisions"),
+            Self::InvalidHistory => f.write_str("the replica has no consistent replay history"),
+            Self::NotSuccessorVoter(node) => write!(f, "{node} does not vote in the successor"),
+            Self::MismatchedReadiness => {
+                f.write_str("readiness receipts disagree on the handoff or history")
+            }
+            Self::MissingSuccessorMajority => f.write_str("handoff requires a successor majority"),
+            Self::RestartableVoter => f.write_str("a restartable voter needs a durable epoch seal"),
         }
     }
 }

@@ -8,7 +8,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+bincode.workspace = true
 petgraph.workspace = true
 rayon.workspace = true
 plait-core.workspace = true
 serde.workspace = true
+sha2.workspace = true

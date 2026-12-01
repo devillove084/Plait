@@ -9,8 +9,9 @@ check_trace() {
     local spec=$1 invariants=$2
     shift 2
     local evidence="$scratch/$spec"
+    local marker=${PLAIT_TLC_TRACE_MARKER:-PLAIT_TLC_ACCEPTOR_TRACE}
     mkdir "$evidence"
-    if ! PLAIT_TLC_ACCEPTOR_TRACE=1 cargo test "$@" \
+    if ! env "$marker=1" cargo test "$@" \
         -- --exact --nocapture >"$evidence/test.log" 2>&1; then
         cat "$evidence/test.log"
         return 1
@@ -20,7 +21,7 @@ check_trace() {
     local observation
     while IFS= read -r observation; do
         trace+=("$observation")
-    done < <(sed -n 's/^.*PLAIT_TLC_ACCEPTOR_TRACE //p' "$evidence/test.log")
+    done < <(sed -n "s/^.*$marker //p" "$evidence/test.log")
     if [[ "${#trace[@]}" -ne 4 ]]; then
         printf '%s expected four observations, got %s\n' "$spec" "${#trace[@]}" >&2
         return 1
@@ -60,3 +61,6 @@ check_trace PlaitHandoffRecoveryTrace "TraceOrder CertifiedCut OnlyCertifiedReco
     -p plait-consensus --test ordering chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes
 check_trace PlaitHandoffLookupTrace "TraceOrder ReadOnlyDiscovery DependencyDecision" \
     -p plait-consensus --test ordering handoff_recovers_a_dependency_missing_at_the_new_proposer
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_SUCCESSOR_TRACE check_trace PlaitHandoffSuccessorTrace \
+    "ExpectedEvents RecoveryBeforeReceipt FrozenReadOnly SuccessorQuorum" \
+    -p plait-consensus --test ordering chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes

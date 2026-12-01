@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use plait_core::{Access, ClusterConfig, Command, Key, Mode, NodeId, QuorumPolicy};
 
 mod recovery;
+mod successor;
 
 use crate::execution::ExecutionGraph;
 use crate::handoff::{
@@ -183,6 +184,9 @@ impl<S: StateMachine> Replica<S> {
         }
         if !self.config.is_voter(self.id) {
             return Err(HandoffError::NotVoter(self.id));
+        }
+        if self.delta.is_some() {
+            return Err(HandoffError::RestartableVoter);
         }
         if self.config.staged_remove().is_empty() {
             return Err(HandoffError::NoRemovalIntent);
@@ -388,6 +392,22 @@ impl<S: StateMachine> Replica<S> {
             },
             message => message,
         };
+        if self.handoff_frozen() {
+            // Lagging voters may read the decisions they still need. No
+            // message can change the history already acknowledged here.
+            match message {
+                Message::Recover {
+                    id, config_version, ..
+                } if self.config.is_voter(from) => {
+                    self.on_recover(from, id, Ballot::zero(from), config_version);
+                }
+                Message::HandoffLookup { id, config_version } => {
+                    self.on_handoff_lookup(from, id, config_version);
+                }
+                _ => {}
+            }
+            return;
+        }
         match message {
             Message::PreAccept {
                 id,
@@ -520,6 +540,9 @@ impl<S: StateMachine> Replica<S> {
 
     pub fn tick(&mut self, now_ms: u64) {
         self.clock_ms = now_ms;
+        if self.handoff_frozen() {
+            return;
+        }
         if self.epoch_sealed() && self.installed_handoff().is_none() {
             self.fetch_missing_dependencies(now_ms);
             return;
