@@ -49,15 +49,17 @@ impl Backend for Cuda {
             .map_err(io::Error::other)
     }
 
-    fn stage(&self, target: u64, buffers: Buffers) -> Result<(), BackendError> {
+    fn copy(&self, target: u64, input: u64, bytes: usize, stream: u64) -> Result<(), BackendError> {
         self.context
             .bind_to_thread()
             .map_err(|error| device_error("bind CUDA context", error.0))?;
-        let stream = buffers.stream as sys::CUstream;
-        let copied =
-            unsafe { sys::cuMemcpyDtoDAsync_v2(target, buffers.input, buffers.bytes, stream) };
-        check("stage CUDA peer input", copied)?;
-        synchronize(stream)
+        check("copy CUDA peer data", unsafe {
+            sys::cuMemcpyDtoDAsync_v2(target, input, bytes, stream as sys::CUstream)
+        })
+    }
+
+    fn wait(&self, stream: u64) -> Result<(), BackendError> {
+        synchronize(stream as sys::CUstream)
     }
 
     fn reduce(

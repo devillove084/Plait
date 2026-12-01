@@ -375,14 +375,14 @@ impl Backend for Ppu {
         Ok(Box::new(region.map()?))
     }
 
-    fn stage(&self, target: u64, buffers: Buffers) -> Result<(), BackendError> {
+    fn copy(&self, target: u64, input: u64, bytes: usize, stream: u64) -> Result<(), BackendError> {
         self.context.bind()?;
-        let result = unsafe {
-            (self.context.api.copy)(target, buffers.input, buffers.bytes, buffers.stream as Raw)
-        };
-        self.context
-            .execution("stage peer input", result, buffers.stream)?;
-        self.context.wait(buffers.stream)
+        let result = unsafe { (self.context.api.copy)(target, input, bytes, stream as Raw) };
+        self.context.execution("copy peer data", result, stream)
+    }
+
+    fn wait(&self, stream: u64) -> Result<(), BackendError> {
+        self.context.wait(stream)
     }
 
     fn reduce(

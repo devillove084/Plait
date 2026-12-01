@@ -1,6 +1,7 @@
 //! Version-scoped POSIX VMM transport for same-host AllReduce.
 
 use std::io;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
@@ -14,8 +15,32 @@ use plait_core::NodeId;
 use super::{Link, local};
 use crate::BackendError;
 
-const BANK_BYTES: usize = 256 * 1024;
-const REGION_BYTES: usize = 2 * BANK_BYTES;
+pub(super) const REPLICATED_BYTES: usize = 256 * 1024;
+const MAX_BANK_BYTES: usize = 64 * 1024 * 1024;
+const ALIGNMENT: usize = 64 * 1024;
+
+pub(super) fn bank_bytes(enabled: bool) -> io::Result<usize> {
+    let configured = if enabled {
+        std::env::var_os("PLAIT_NCCL_LOCAL_IPC_BYTES")
+    } else {
+        None
+    };
+    let Some(configured) = configured else {
+        return Ok(REPLICATED_BYTES);
+    };
+    configured
+        .to_str()
+        .and_then(|bytes| bytes.parse::<usize>().ok())
+        .filter(|bytes| {
+            (REPLICATED_BYTES..=MAX_BANK_BYTES).contains(bytes) && bytes % ALIGNMENT == 0
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PLAIT_NCCL_LOCAL_IPC_BYTES must be 256 KiB to 64 MiB, in multiples of 65536 bytes",
+            )
+        })
+}
 const MAX_PEERS: usize = 8;
 const TOKEN_BYTES: usize = 16;
 const MODE_OFFSET: usize = 2 * TOKEN_BYTES;
@@ -63,7 +88,8 @@ trait Backend: Send + Sync {
     fn mode(&self) -> Mode;
     fn allocate(&self, bytes: usize) -> io::Result<(Box<dyn Mapping>, OwnedFd)>;
     fn import(&self, fd: OwnedFd, bytes: usize) -> io::Result<Box<dyn Mapping>>;
-    fn stage(&self, target: u64, buffers: Buffers) -> Result<(), BackendError>;
+    fn copy(&self, target: u64, input: u64, bytes: usize, stream: u64) -> Result<(), BackendError>;
+    fn wait(&self, stream: u64) -> Result<(), BackendError>;
     fn reduce(
         &self,
         dtype: PeerSumType,
@@ -77,6 +103,7 @@ pub(super) struct Lane {
     backend: Box<dyn Backend>,
     regions: Vec<Box<dyn Mapping>>,
     slot: usize,
+    bank_bytes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -97,13 +124,13 @@ struct Offer {
 }
 
 impl Offer {
-    fn new(device: Device, timeout: Duration) -> io::Result<Self> {
+    fn new(device: Device, timeout: Duration, region_bytes: usize) -> io::Result<Self> {
         let address = *NodeId::random().as_bytes();
         let token = *NodeId::random().as_bytes();
         let socket = UnixDatagram::bind_addr(&socket_address(&address)?)?;
         socket.set_read_timeout(Some(timeout))?;
         let backend = device.open()?;
-        let (region, handle) = backend.allocate(REGION_BYTES)?;
+        let (region, handle) = backend.allocate(region_bytes)?;
         Ok(Self {
             address,
             token,
@@ -129,6 +156,7 @@ impl Lane {
         links: &[Option<Link>],
         timeout: Duration,
         device: Option<Device>,
+        bank_bytes: usize,
     ) -> io::Result<Option<Self>> {
         if !(2..=MAX_PEERS).contains(&links.len()) {
             return Ok(None);
@@ -136,7 +164,7 @@ impl Lane {
         // The authenticated group selects one handle format and access mode
         // before any descriptors are transferred outside its TCP links.
         let local_timeout = timeout.min(Duration::from_millis(500));
-        let own = device.and_then(|device| Offer::new(device, local_timeout).ok());
+        let own = device.and_then(|device| Offer::new(device, local_timeout, 2 * bank_bytes).ok());
         let offers = local::exchange(
             links,
             &own.as_ref().map_or([0; OFFER_BYTES], Offer::encoded),
@@ -154,7 +182,7 @@ impl Lane {
         {
             return Ok(None);
         }
-        let lane = Self::open(slot, own, &offers, local_timeout).ok();
+        let lane = Self::open(slot, own, &offers, local_timeout, bank_bytes).ok();
         let confirmations = local::exchange(
             links,
             &[u8::from(lane.is_some())],
@@ -176,6 +204,7 @@ impl Lane {
         own: Offer,
         offers: &[[u8; OFFER_BYTES]],
         timeout: Duration,
+        bank_bytes: usize,
     ) -> io::Result<Self> {
         let sender = UnixDatagram::unbound()?;
         sender.set_nonblocking(true)?;
@@ -203,7 +232,7 @@ impl Lane {
                 .position(|offer| offer[TOKEN_BYTES..MODE_OFFSET] == token)
                 .filter(|&peer| regions[peer].is_none())
                 .ok_or_else(|| io::Error::other("unexpected device peer handle"))?;
-            regions[peer] = Some(own.backend.import(handle, REGION_BYTES)?);
+            regions[peer] = Some(own.backend.import(handle, 2 * bank_bytes)?);
         }
         Ok(Self {
             backend: own.backend,
@@ -212,11 +241,12 @@ impl Lane {
                 .map(|region| region.expect("complete device offer"))
                 .collect(),
             slot,
+            bank_bytes,
         })
     }
 
     pub(super) fn supports(&self, bytes: usize) -> bool {
-        (1..=BANK_BYTES).contains(&bytes)
+        (1..=self.bank_bytes).contains(&bytes)
     }
 
     pub(super) fn mode(&self) -> Mode {
@@ -224,8 +254,17 @@ impl Lane {
     }
 
     pub(super) fn publish(&self, bank: usize, buffers: Buffers) -> Result<(), BackendError> {
-        let target = self.regions[self.slot].address() + (bank * BANK_BYTES) as u64;
-        self.backend.stage(target, buffers)
+        self.backend.copy(
+            self.address(self.slot, bank, 0),
+            buffers.input,
+            buffers.bytes,
+            buffers.stream,
+        )?;
+        self.backend.wait(buffers.stream)
+    }
+
+    fn address(&self, peer: usize, bank: usize, byte_offset: usize) -> u64 {
+        self.regions[peer].address() + (bank * self.bank_bytes + byte_offset) as u64
     }
 
     pub(super) fn fold(
@@ -235,14 +274,58 @@ impl Lane {
         count: i32,
         buffers: Buffers,
     ) -> Result<(), BackendError> {
+        self.reduce(bank, dtype, count, 0, buffers)
+    }
+
+    pub(super) fn reduce_shard(
+        &self,
+        bank: usize,
+        dtype: PeerSumType,
+        count: i32,
+        shard: &Range<usize>,
+        mut buffers: Buffers,
+    ) -> Result<(), BackendError> {
+        // Each lane writes just its assigned shard, and that output aliases
+        // its own input at the same element. The other lanes read other shards.
+        buffers.output = self.address(self.slot, bank, shard.start);
+        self.reduce(bank, dtype, count, shard.start, buffers)
+    }
+
+    fn reduce(
+        &self,
+        bank: usize,
+        dtype: PeerSumType,
+        count: i32,
+        offset: usize,
+        buffers: Buffers,
+    ) -> Result<(), BackendError> {
         let mut inputs = [0u64; MAX_PEERS];
-        for (input, region) in inputs.iter_mut().zip(&self.regions) {
-            *input = region.address() + (bank * BANK_BYTES) as u64;
+        for (peer, input) in inputs[..self.regions.len()].iter_mut().enumerate() {
+            *input = self.address(peer, bank, offset);
         }
-        // The backend completes the caller stream before returning. The next
-        // sequence cannot overwrite a bank still in use by an older reduction.
         self.backend
             .reduce(dtype, count, &inputs[..self.regions.len()], buffers)
+    }
+
+    pub(super) fn gather(
+        &self,
+        bank: usize,
+        shards: &[Range<usize>],
+        buffers: Buffers,
+    ) -> Result<(), BackendError> {
+        // The reduced barrier proves every disjoint shard ready. Submit all
+        // copies before waiting for the caller stream, including on failure
+        // after earlier copies were queued.
+        let copied = shards.iter().enumerate().try_for_each(|(peer, shard)| {
+            self.backend.copy(
+                buffers.output + shard.start as u64,
+                self.address(peer, bank, shard.start),
+                shard.len(),
+                buffers.stream,
+            )
+        });
+        let completed = self.backend.wait(buffers.stream);
+        copied.and(completed)
     }
 }
 

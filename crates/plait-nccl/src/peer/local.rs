@@ -23,6 +23,7 @@ const FAILURE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 #[repr(C, align(64))]
 struct Mailbox {
     published: [AtomicU64; BANKS],
+    reduced: [AtomicU64; BANKS],
     descriptor: [UnsafeCell<Proposal>; BANKS],
 }
 
@@ -161,6 +162,7 @@ impl Arena {
                 aborted: AtomicU32::new(0),
                 mailboxes: std::array::from_fn(|_| Mailbox {
                     published: std::array::from_fn(|_| AtomicU64::new(0)),
+                    reduced: std::array::from_fn(|_| AtomicU64::new(0)),
                     descriptor: std::array::from_fn(|_| {
                         UnsafeCell::new(Proposal {
                             descriptor: [0; 24],
@@ -324,7 +326,9 @@ impl Arena {
             }
             lane.published[bank].store(generation, Ordering::Release);
             self.wake();
-            self.wait_published(bank, generation, group)?;
+            self.wait_for(group, |lane| {
+                lane.published[bank].load(Ordering::Acquire) >= generation
+            })?;
             let mut route = proposal;
             for lane in &header.mailboxes[..self.peers] {
                 // SAFETY: all descriptors in this bank are published.
@@ -342,7 +346,17 @@ impl Arena {
         })
     }
 
-    fn wait_published(&self, bank: usize, generation: u64, group: &PeerGroup) -> io::Result<()> {
+    pub(super) fn rendezvous_reduced(&self, group: &PeerGroup, sequence: u64) -> io::Result<()> {
+        let bank = Self::bank(sequence);
+        let generation = sequence + 1;
+        self.header().mailboxes[self.slot].reduced[bank].store(generation, Ordering::Release);
+        self.wake();
+        self.wait_for(group, |lane| {
+            lane.reduced[bank].load(Ordering::Acquire) >= generation
+        })
+    }
+
+    fn wait_for(&self, group: &PeerGroup, published: impl Fn(&Mailbox) -> bool) -> io::Result<()> {
         let header = self.header();
         let end = Instant::now()
             .checked_add(group.timeout)
@@ -352,10 +366,7 @@ impl Arena {
             if self.failed() {
                 return Err(io::Error::other("local peer communicator has failed"));
             }
-            if header.mailboxes[..self.peers]
-                .iter()
-                .all(|lane| lane.published[bank].load(Ordering::Acquire) >= generation)
-            {
+            if header.mailboxes[..self.peers].iter().all(&published) {
                 return Ok(());
             }
             let time = end.saturating_duration_since(Instant::now());

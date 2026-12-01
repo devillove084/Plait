@@ -51,6 +51,8 @@ pub struct Listener {
     local_shm: bool,
     local_ipc: bool,
     #[cfg(target_os = "linux")]
+    local_ipc_bytes: usize,
+    #[cfg(target_os = "linux")]
     device: Option<gpu::Device>,
 }
 
@@ -60,6 +62,8 @@ struct LocalOptions {
     shm: bool,
     #[cfg(target_os = "linux")]
     ipc: bool,
+    #[cfg(target_os = "linux")]
+    ipc_bytes: usize,
     #[cfg(target_os = "linux")]
     device: Option<gpu::Device>,
 }
@@ -99,6 +103,8 @@ impl Listener {
             ));
         }
         socket.set_nonblocking(true)?;
+        let local_ipc = cfg!(target_os = "linux")
+            && std::env::var("PLAIT_NCCL_LOCAL_IPC").as_deref() == Ok("1");
         Ok(Self {
             socket,
             endpoint,
@@ -107,8 +113,9 @@ impl Listener {
             replicated_egress_bytes: None,
             local_shm: cfg!(target_os = "linux")
                 && std::env::var("PLAIT_NCCL_LOCAL_SHM").as_deref() == Ok("1"),
-            local_ipc: cfg!(target_os = "linux")
-                && std::env::var("PLAIT_NCCL_LOCAL_IPC").as_deref() == Ok("1"),
+            local_ipc,
+            #[cfg(target_os = "linux")]
+            local_ipc_bytes: gpu::bank_bytes(local_ipc)?,
             #[cfg(target_os = "linux")]
             device: None,
         })
@@ -198,6 +205,7 @@ impl Listener {
                 return LocalOptions {
                     shm: self.local_shm,
                     ipc: self.local_ipc,
+                    ipc_bytes: self.local_ipc_bytes,
                     device: self.device.clone(),
                 };
             }
@@ -208,13 +216,12 @@ impl Listener {
     fn wire_digest(&self, mut manifest: [u8; 32]) -> [u8; 32] {
         if self.local_shm || self.local_ipc {
             let mut digest = Sha256::new();
-            let version = if self.local_ipc {
-                b"plait-peer-local-v3"
-            } else {
-                b"plait-peer-local-v2"
-            };
-            digest.update(version);
+            digest.update(b"plait-peer-local-v4");
             digest.update([u8::from(self.local_shm), u8::from(self.local_ipc)]);
+            #[cfg(target_os = "linux")]
+            if self.local_ipc {
+                digest.update((self.local_ipc_bytes as u64).to_le_bytes());
+            }
             digest.update(manifest);
             manifest = digest.finalize().into();
         }
@@ -572,7 +579,7 @@ impl PeerGroup {
                 None
             };
             let device_lane = if use_local.ipc && arena.is_some() {
-                gpu::Lane::negotiate(slot, &links, timeout, use_local.device)?
+                gpu::Lane::negotiate(slot, &links, timeout, use_local.device, use_local.ipc_bytes)?
             } else {
                 None
             };
@@ -939,11 +946,37 @@ impl PeerGroup {
                 )?;
                 self.live()?;
                 if route == local::Route::Device {
-                    let count = (bytes / scalar.bytes()) as i32;
-                    phases
-                        .fold
-                        .measure(|| lane.fold(bank, dtype, count, buffers))
-                        .map_err(io::Error::other)?;
+                    let width = scalar.bytes();
+                    if bytes <= gpu::REPLICATED_BYTES {
+                        let count = (bytes / width) as i32;
+                        phases
+                            .fold
+                            .measure(|| lane.fold(bank, dtype, count, buffers))
+                            .map_err(io::Error::other)?;
+                    } else {
+                        let ranges = shard_ranges(bytes, width, self.world());
+                        let shard = &ranges[self.slot];
+                        phases
+                            .fold
+                            .measure(|| {
+                                lane.reduce_shard(
+                                    bank,
+                                    dtype,
+                                    (shard.len() / width) as i32,
+                                    shard,
+                                    buffers,
+                                )
+                            })
+                            .map_err(io::Error::other)?;
+                        phases
+                            .wire
+                            .measure(|| arena.rendezvous_reduced(self, sequence))?;
+                        self.live()?;
+                        phases
+                            .wire
+                            .measure(|| lane.gather(bank, &ranges, buffers))
+                            .map_err(io::Error::other)?;
+                    }
                     return Ok(None);
                 }
 

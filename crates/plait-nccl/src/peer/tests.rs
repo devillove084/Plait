@@ -603,6 +603,65 @@ fn local_wait_detects_a_dead_socket_without_an_abort_publication() {
     assert!(groups[1].is_failed());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn different_device_bank_sizes_are_rejected_during_group_setup() {
+    let (mut listeners, members) = listeners(2);
+    let mut right = listeners.pop().unwrap();
+    let mut left = listeners.pop().unwrap();
+    left.local_ipc = true;
+    right.local_ipc = true;
+    right.local_ipc_bytes = left.local_ipc_bytes + 64 * 1024;
+    thread::scope(|scope| {
+        let timeout = Duration::from_secs(2);
+        let other_members = members.clone();
+        let left = scope.spawn(move || left.connect(0, other_members, timeout));
+        assert!(right.connect(1, members, timeout).is_err());
+        assert!(left.join().unwrap().is_err());
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reduced_barrier_rejects_old_publication_and_detects_a_peer_exit() {
+    let groups = local_groups(2, |_| usize::MAX);
+    let operation = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);
+    thread::scope(|scope| {
+        for group in &groups {
+            scope.spawn(move || {
+                let arena = group.local.as_ref().unwrap();
+                for expected in 0..=2 {
+                    let sequence = group.reserve(Ok).unwrap();
+                    assert_eq!(sequence, expected);
+                    let result = group.execute_in_order(sequence, || {
+                        let mut wire = Timer::new(false);
+                        let (_, route) = arena.arrive(
+                            group,
+                            sequence,
+                            operation.header(sequence, 1024, 0),
+                            local::Route::Device,
+                            None,
+                            &mut wire,
+                        )?;
+                        assert!(route == local::Route::Device);
+                        match (sequence, group.slot()) {
+                            (2, 1) => group.link(0).collective.shutdown(Shutdown::Both),
+                            (0 | 2, _) => arena.rendezvous_reduced(group, sequence),
+                            _ => Ok(()),
+                        }
+                    });
+                    if sequence == 2 && group.slot() == 0 {
+                        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+                    } else {
+                        result.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    assert!(groups[0].is_failed() && groups[1].is_failed());
+}
+
 #[test]
 fn a_stalled_peer_times_out_while_another_group_runs() {
     let mut stalled = groups(2);
