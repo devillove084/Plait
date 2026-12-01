@@ -9,8 +9,8 @@ mod successor;
 
 use crate::execution::ExecutionGraph;
 use crate::handoff::{
-    ChosenHandoff, HandoffError, HandoffPlan, HandoffPromise, HandoffVote, PreparedHandoff,
-    SealReport, SealedEpoch,
+    ChosenHandoff, HandoffError, HandoffPlan, HandoffPromise, HandoffState, HandoffUpdate,
+    HandoffVote, PreparedHandoff, SealReport,
 };
 use crate::types::{
     AcceptorState, Attrs, Ballot, InitialVote, InstanceId, Message, Options, Outbound, Phase,
@@ -92,6 +92,8 @@ struct DeltaCursor {
     promises: BTreeSet<InstanceId>,
     initial_votes: BTreeSet<InstanceId>,
     executed: usize,
+    handoff_changed: bool,
+    checkpoint_required: bool,
 }
 
 #[derive(Default)]
@@ -109,7 +111,7 @@ pub struct Replica<S: StateMachine> {
     options: Options,
     records: BTreeMap<InstanceId, Record>,
     acceptor: AcceptorState,
-    volatile_seal: Option<SealedEpoch>,
+    handoff: Option<HandoffState>,
     record_index: BTreeMap<Key, BTreeSet<InstanceId>>,
     applied_accesses: BTreeMap<Key, AppliedAccesses>,
     indexed: BTreeSet<InstanceId>,
@@ -134,7 +136,7 @@ impl<S: StateMachine> Replica<S> {
             options,
             records: BTreeMap::new(),
             acceptor: AcceptorState::default(),
-            volatile_seal: None,
+            handoff: None,
             record_index: BTreeMap::new(),
             applied_accesses: BTreeMap::new(),
             indexed: BTreeSet::new(),
@@ -182,19 +184,32 @@ impl<S: StateMachine> Replica<S> {
     /// Stop voting in the old configuration and return its stable seal report.
     /// Volatile voters retire this voting identity when the process restarts.
     pub fn seal_volatile_epoch(&mut self, version: u64) -> Result<SealReport, HandoffError> {
+        if self.delta.is_some() {
+            return Err(HandoffError::RestartableVoter);
+        }
+        self.seal_epoch(version)
+    }
+
+    /// Seal a journaled replica. Flush all pending journal work before publishing
+    /// the result of this or any subsequent handoff operation.
+    pub fn seal_durable_epoch(&mut self, version: u64) -> Result<SealReport, HandoffError> {
+        if self.delta.is_none() {
+            return Err(HandoffError::JournalRequired);
+        }
+        self.seal_epoch(version)
+    }
+
+    fn seal_epoch(&mut self, version: u64) -> Result<SealReport, HandoffError> {
         if version != self.config.version() {
             return Err(HandoffError::ConfigurationChanged);
         }
         if !self.config.is_voter(self.id) {
             return Err(HandoffError::NotVoter(self.id));
         }
-        if self.delta.is_some() {
-            return Err(HandoffError::RestartableVoter);
-        }
         if self.config.staged_remove().is_empty() {
             return Err(HandoffError::NoRemovalIntent);
         }
-        if let Some(seal) = &self.volatile_seal
+        if let Some(seal) = &self.handoff
             && seal.report.config_version == version
         {
             return Ok(seal.report.clone());
@@ -220,7 +235,8 @@ impl<S: StateMachine> Replica<S> {
             instances,
         };
         self.active.clear();
-        self.volatile_seal = Some(SealedEpoch::new(report.clone()));
+        self.handoff = Some(HandoffState::new(report.clone()));
+        self.mark_handoff_changed();
         Ok(report)
     }
 
@@ -229,7 +245,9 @@ impl<S: StateMachine> Replica<S> {
         version: u64,
         ballot: Ballot,
     ) -> Result<HandoffPromise, HandoffError> {
-        self.handoff_seal(version)?.prepare(ballot)
+        let promise = self.handoff_seal(version)?.prepare(ballot)?;
+        self.mark_handoff_changed();
+        Ok(promise)
     }
 
     pub fn select_handoff(
@@ -239,8 +257,11 @@ impl<S: StateMachine> Replica<S> {
         promises: impl IntoIterator<Item = HandoffPromise>,
     ) -> Result<PreparedHandoff, HandoffError> {
         candidate.validate(&self.config)?;
-        self.handoff_seal(candidate.version())?
-            .select(ballot, candidate, promises)
+        let proposal = self
+            .handoff_seal(candidate.version())?
+            .select(ballot, candidate, promises)?;
+        self.mark_handoff_changed();
+        Ok(proposal)
     }
 
     pub fn accept_handoff(
@@ -248,8 +269,11 @@ impl<S: StateMachine> Replica<S> {
         proposal: &PreparedHandoff,
     ) -> Result<HandoffVote, HandoffError> {
         proposal.plan().validate(&self.config)?;
-        self.handoff_seal(proposal.plan().version())?
-            .accept(proposal)
+        let vote = self
+            .handoff_seal(proposal.plan().version())?
+            .accept(proposal)?;
+        self.mark_handoff_changed();
+        Ok(vote)
     }
 
     /// Allow recovery of the chosen cut on this sealed voter.
@@ -264,6 +288,7 @@ impl<S: StateMachine> Replica<S> {
             };
         }
         seal.chosen = Some(chosen);
+        self.mark_handoff_changed();
         Ok(())
     }
 
@@ -282,24 +307,24 @@ impl<S: StateMachine> Replica<S> {
             .collect())
     }
 
-    fn handoff_seal(&mut self, version: u64) -> Result<&mut SealedEpoch, HandoffError> {
+    fn handoff_seal(&mut self, version: u64) -> Result<&mut HandoffState, HandoffError> {
         if version != self.config.version() {
             return Err(HandoffError::ConfigurationChanged);
         }
-        self.volatile_seal
+        self.handoff
             .as_mut()
             .filter(|seal| seal.report.config_version == version)
             .ok_or(HandoffError::EpochNotSealed)
     }
 
     fn epoch_sealed(&self) -> bool {
-        self.volatile_seal
+        self.handoff
             .as_ref()
             .is_some_and(|seal| seal.report.config_version == self.config.version())
     }
 
     fn installed_handoff(&self) -> Option<&HandoffPlan> {
-        let plan = self.volatile_seal.as_ref()?.chosen.as_ref()?.plan();
+        let plan = self.handoff.as_ref()?.chosen.as_ref()?.plan();
         (plan.version() == self.config.version()).then_some(plan)
     }
 
@@ -691,7 +716,32 @@ impl<S: StateMachine> Replica<S> {
             promises: BTreeSet::new(),
             initial_votes: BTreeSet::new(),
             executed: self.executed_order.len(),
+            handoff_changed: false,
+            checkpoint_required: false,
         });
+    }
+
+    fn mark_handoff_changed(&mut self) {
+        if let Some(cursor) = &mut self.delta {
+            cursor.handoff_changed = true;
+        }
+    }
+
+    pub fn handoff_state(&self) -> Option<HandoffState> {
+        self.handoff.clone()
+    }
+
+    /// Drain this before ordinary deltas. Activation replaces the replica image
+    /// atomically because it also deletes abandoned records and old promises.
+    pub fn take_handoff_update(&mut self) -> Option<HandoffUpdate> {
+        let cursor = self.delta.as_mut()?;
+        if cursor.checkpoint_required {
+            return Some(HandoffUpdate::Checkpoint);
+        }
+        if std::mem::take(&mut cursor.handoff_changed) {
+            return self.handoff.clone().map(HandoffUpdate::State);
+        }
+        None
     }
 
     /// Consume the pending changes. If writing them fails, the caller must stop

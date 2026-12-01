@@ -3,29 +3,29 @@ use std::collections::BTreeMap;
 use plait_core::{Key, Mode, NodeId};
 use sha2::{Digest, Sha256};
 
-use crate::handoff::{HandoffError, HandoffReady, SuccessorCertificate, hash_value};
+use crate::handoff::{
+    HandoffError, HandoffPlan, HandoffReady, HandoffState, SuccessorCertificate, hash_value,
+};
 use crate::{AcceptorState, InstanceId, Message, Phase, Value};
 
 use super::{Replica, StateMachine};
 
 impl<S: StateMachine> Replica<S> {
-    /// Install a certified successor on a volatile voter with the same frozen history.
+    /// Install a certified successor on a voter with the same frozen history.
+    /// A journaled voter must publish the replacement checkpoint before serving.
     pub fn activate_handoff(
         &mut self,
         certificate: &SuccessorCertificate,
     ) -> Result<bool, HandoffError> {
-        if self.delta.is_some() {
-            return Err(HandoffError::RestartableVoter);
-        }
         if !certificate.successor().is_voter(self.id) {
             return Err(HandoffError::NotSuccessorVoter(self.id));
         }
         let ready = self
-            .volatile_seal
+            .handoff
             .as_ref()
             .and_then(|seal| seal.ready.as_ref())
             .ok_or(HandoffError::LocalReadinessRequired)?;
-        if !certificate.matches(ready) {
+        if !certificate.matches(ready) || !certificate.has_quorum() {
             return Err(HandoffError::MismatchedReadiness);
         }
         let version = self.config.version();
@@ -38,13 +38,9 @@ impl<S: StateMachine> Replica<S> {
             return Err(HandoffError::ConfigurationChanged);
         }
 
-        let queued = std::mem::take(
-            &mut self
-                .volatile_seal
-                .as_mut()
-                .expect("a frozen replica has a seal")
-                .successor_commits,
-        );
+        let seal = self.handoff.as_mut().expect("a frozen replica has a seal");
+        seal.activated = Some(certificate.clone());
+        let queued = std::mem::take(&mut seal.successor_commits);
         // The certified history covers every old decision. Uncommitted records
         // outside the cut must not become dependencies of successor proposals.
         self.records.retain(|id, _| self.executed.contains(id));
@@ -57,6 +53,12 @@ impl<S: StateMachine> Replica<S> {
         self.outbox.clear();
         self.config = certificate.successor().clone();
         self.machine.reconcile_membership(&self.config);
+        if let Some(cursor) = &mut self.delta {
+            cursor.records.retain(|id| self.records.contains_key(id));
+            cursor.initial_votes.clear();
+            cursor.promises.clear();
+            cursor.checkpoint_required = true;
+        }
         let version = self.config.version();
         for (id, value) in queued {
             self.commit_value(id, value, version, self.clock_ms);
@@ -80,11 +82,12 @@ impl<S: StateMachine> Replica<S> {
         {
             return;
         }
-        let seal = self
-            .volatile_seal
-            .as_mut()
-            .expect("installed handoff has a seal");
-        seal.successor_commits.entry(id).or_insert(value);
+        let seal = self.handoff.as_mut().expect("installed handoff has a seal");
+        if let std::collections::btree_map::Entry::Vacant(entry) = seal.successor_commits.entry(id)
+        {
+            entry.insert(value);
+            self.mark_handoff_changed();
+        }
     }
 
     pub(super) fn serve_previous_handoff_read(&mut self, from: NodeId, message: &Message) {
@@ -98,11 +101,11 @@ impl<S: StateMachine> Replica<S> {
         let Some((id, version)) = message.handoff_recovery_scope(from) else {
             return;
         };
-        let Some(seal) = &self.volatile_seal else {
+        let Some(seal) = &self.handoff else {
             return;
         };
         if self.config.version() > version
-            && seal.ready.is_some()
+            && seal.activated.is_some()
             && seal.chosen.as_ref().is_some_and(|chosen| {
                 chosen.plan().version() == version && chosen.plan().cut().instances().contains(&id)
             })
@@ -115,19 +118,46 @@ impl<S: StateMachine> Replica<S> {
     /// Freeze the recovered old history and issue a receipt for the successor.
     /// A sealed voter can still answer read-only lookups after this point.
     pub fn mark_handoff_ready(&mut self) -> Result<HandoffReady, HandoffError> {
-        if self.delta.is_some() {
-            return Err(HandoffError::RestartableVoter);
-        }
         let plan = self
             .installed_handoff()
             .ok_or(HandoffError::PlanNotInstalled)?;
-        if let Some(ready) = self
-            .volatile_seal
-            .as_ref()
-            .and_then(|seal| seal.ready.as_ref())
-        {
+        if let Some(ready) = self.handoff.as_ref().and_then(|seal| seal.ready.as_ref()) {
             return Ok(ready.clone());
         }
+        let ready = self.readiness_for(plan)?;
+        self.active.clear();
+        self.handoff
+            .as_mut()
+            .expect("installed handoff has a seal")
+            .ready = Some(ready.clone());
+        self.mark_handoff_changed();
+        Ok(ready)
+    }
+
+    /// Restore this voter's own handoff evidence before starting journal tracking or receiving messages.
+    pub fn restore_handoff_state(&mut self, state: HandoffState) -> Result<(), HandoffError> {
+        if self.delta.is_some() || self.handoff.is_some() || !self.active.is_empty() {
+            return Err(HandoffError::InvalidHistory);
+        }
+        state.validate_restored(self.id, &self.config)?;
+        if let Some(ready) = &state.ready {
+            let plan = state
+                .chosen
+                .as_ref()
+                .ok_or(HandoffError::InvalidHistory)?
+                .plan();
+            if state.activated.is_none() && &self.readiness_for(plan)? != ready {
+                return Err(HandoffError::InvalidHistory);
+            }
+            if !plan.cut().instances().is_subset(&self.executed) {
+                return Err(HandoffError::InvalidHistory);
+            }
+        }
+        self.handoff = Some(state);
+        Ok(())
+    }
+
+    fn readiness_for(&self, plan: &HandoffPlan) -> Result<HandoffReady, HandoffError> {
         let successor = plan.successor(&self.config)?;
         if !successor.is_voter(self.id) {
             return Err(HandoffError::NotSuccessorVoter(self.id));
@@ -135,24 +165,18 @@ impl<S: StateMachine> Replica<S> {
         if !plan.cut().instances().is_subset(&self.executed) || !self.execution.is_empty() {
             return Err(HandoffError::CutIncomplete);
         }
-        let ready = HandoffReady {
+        Ok(HandoffReady {
             voter: self.id,
             plan: plan.digest()?,
             successor,
             history: self.handoff_history()?,
-        };
-        self.active.clear();
-        self.volatile_seal
-            .as_mut()
-            .expect("installed handoff has a seal")
-            .ready = Some(ready.clone());
-        Ok(ready)
+        })
     }
 
     pub(super) fn handoff_frozen(&self) -> bool {
         self.epoch_sealed()
             && self
-                .volatile_seal
+                .handoff
                 .as_ref()
                 .is_some_and(|seal| seal.ready.is_some())
     }

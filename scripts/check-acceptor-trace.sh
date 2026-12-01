@@ -67,3 +67,6 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_SUCCESSOR_TRACE check_trace PlaitHandoffSuccess
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_ACTIVATION_TRACE check_trace PlaitHandoffActivationTrace \
     "ExpectedEvents FencedActivation" \
     -p plait-consensus --test ordering chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_DURABLE_HANDOFF_TRACE check_trace PlaitDurableHandoffTrace \
+    "ExpectedEvents PersistedFences" \
+    -p plait-node --lib storage::tests::sealed_handoff_keeps_the_ballot_and_freezes_after_restart

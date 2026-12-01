@@ -18,7 +18,7 @@ pub struct SealReport {
 
 /// A candidate cut assembled from a majority of sealed old voters. Successor
 /// selection and recovery must agree on a cut before any new voter activates.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffCut {
     config_version: u64,
     voters: BTreeSet<NodeId>,
@@ -71,7 +71,7 @@ impl HandoffCut {
 }
 
 /// The successor and exact set of old instances to recover.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffPlan {
     remove: NodeId,
     cut: HandoffCut,
@@ -138,7 +138,7 @@ pub(crate) fn hash_value(digest: &mut Sha256, value: &impl Serialize) -> Result<
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedHandoff {
     ballot: Ballot,
     plan: HandoffPlan,
@@ -180,7 +180,7 @@ impl PreparedHandoff {
 }
 
 /// A handoff plan selected by a majority of the old configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChosenHandoff {
     plan: HandoffPlan,
     signers: BTreeSet<NodeId>,
@@ -243,7 +243,7 @@ impl ChosenHandoff {
 }
 
 /// An authenticated survivor's receipt for a recovered, frozen history.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffReady {
     pub(crate) voter: NodeId,
     pub(crate) plan: [u8; 32],
@@ -251,7 +251,7 @@ pub struct HandoffReady {
     pub(crate) history: [u8; 32],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SuccessorCertificate {
     plan: [u8; 32],
     history: [u8; 32],
@@ -273,6 +273,11 @@ impl SuccessorCertificate {
             && self.history == ready.history
             && self.successor == ready.successor
     }
+
+    pub(crate) fn has_quorum(&self) -> bool {
+        let voters = self.successor.voters();
+        self.signers.is_subset(voters) && QuorumPolicy::majority(voters).acked(&self.signers)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,27 +295,111 @@ pub struct HandoffVote {
     proposal: PreparedHandoff,
 }
 
-pub(crate) struct SealedEpoch {
-    pub report: SealReport,
-    pub chosen: Option<ChosenHandoff>,
-    pub ready: Option<HandoffReady>,
-    pub successor_commits: BTreeMap<InstanceId, Value>,
+/// Local handoff evidence for the replica journal. Restore only from this voter's own journal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HandoffState {
+    pub(crate) report: SealReport,
+    pub(crate) chosen: Option<ChosenHandoff>,
+    pub(crate) ready: Option<HandoffReady>,
+    pub(crate) successor_commits: BTreeMap<InstanceId, Value>,
+    pub(crate) activated: Option<SuccessorCertificate>,
     promised: Option<Ballot>,
     accepted: Option<PreparedHandoff>,
     issued: Option<PreparedHandoff>,
 }
 
-impl SealedEpoch {
-    pub fn new(report: SealReport) -> Self {
+impl HandoffState {
+    pub(crate) fn new(report: SealReport) -> Self {
         Self {
             report,
             chosen: None,
             ready: None,
             successor_commits: BTreeMap::new(),
+            activated: None,
             promised: None,
             accepted: None,
             issued: None,
         }
+    }
+
+    pub(crate) fn validate_restored(
+        &self,
+        voter: NodeId,
+        config: &ClusterConfig,
+    ) -> Result<(), HandoffError> {
+        let old = self.report.config_version;
+        let voters = &self.report.voters;
+        let quorum = QuorumPolicy::majority(voters);
+        let matches_epoch = |plan: &HandoffPlan| {
+            plan.version() == old
+                && &plan.cut.voters == voters
+                && voters.contains(&plan.remove)
+                && plan.cut.signers.is_subset(voters)
+                && quorum.acked(&plan.cut.signers)
+        };
+        let valid_ballot = |ballot: Ballot| ballot.round != 0 && voters.contains(&ballot.node);
+        if self.report.voter != voter
+            || !voters.contains(&voter)
+            || old > config.version()
+            || (old == config.version() && voters != config.voters())
+            || self.promised.is_some_and(|ballot| !valid_ballot(ballot))
+        {
+            return Err(HandoffError::InvalidHistory);
+        }
+        for prepared in [&self.accepted, &self.issued].into_iter().flatten() {
+            if !matches_epoch(&prepared.plan)
+                || !valid_ballot(prepared.ballot)
+                || self.promised.is_none_or(|ballot| ballot < prepared.ballot)
+            {
+                return Err(HandoffError::InvalidHistory);
+            }
+        }
+        if self
+            .issued
+            .as_ref()
+            .is_some_and(|proposal| proposal.ballot.node != voter)
+        {
+            return Err(HandoffError::InvalidHistory);
+        }
+        if let Some(chosen) = &self.chosen
+            && (!matches_epoch(chosen.plan())
+                || !chosen.signers.is_subset(voters)
+                || !quorum.acked(&chosen.signers))
+        {
+            return Err(HandoffError::InvalidHistory);
+        }
+        if let Some(ready) = &self.ready {
+            let plan = self
+                .chosen
+                .as_ref()
+                .ok_or(HandoffError::InvalidHistory)?
+                .plan();
+            let mut successor = voters.clone();
+            successor.remove(&plan.remove);
+            if ready.voter != voter
+                || ready.plan != plan.digest()?
+                || Some(ready.successor.version()) != old.checked_add(1)
+                || ready.successor.voters() != &successor
+                || !successor.contains(&voter)
+                || (self.activated.is_none() && old != config.version())
+            {
+                return Err(HandoffError::InvalidHistory);
+            }
+        }
+        if let Some(activated) = &self.activated
+            && (self
+                .ready
+                .as_ref()
+                .is_none_or(|ready| !activated.matches(ready))
+                || !activated.has_quorum()
+                || config.version() < activated.successor.version()
+                || (config.version() == activated.successor.version()
+                    && config.voters() != activated.successor.voters())
+                || !self.successor_commits.is_empty())
+        {
+            return Err(HandoffError::InvalidHistory);
+        }
+        Ok(())
     }
 
     fn check_ballot(&self, ballot: Ballot) -> Result<(), HandoffError> {
@@ -325,7 +414,7 @@ impl SealedEpoch {
         Ok(())
     }
 
-    pub fn prepare(&mut self, ballot: Ballot) -> Result<HandoffPromise, HandoffError> {
+    pub(crate) fn prepare(&mut self, ballot: Ballot) -> Result<HandoffPromise, HandoffError> {
         self.check_ballot(ballot)?;
         self.promised = Some(ballot);
         Ok(HandoffPromise {
@@ -337,7 +426,7 @@ impl SealedEpoch {
         })
     }
 
-    pub fn select(
+    pub(crate) fn select(
         &mut self,
         ballot: Ballot,
         candidate: HandoffPlan,
@@ -395,7 +484,10 @@ impl SealedEpoch {
         Ok(proposal)
     }
 
-    pub fn accept(&mut self, proposal: &PreparedHandoff) -> Result<HandoffVote, HandoffError> {
+    pub(crate) fn accept(
+        &mut self,
+        proposal: &PreparedHandoff,
+    ) -> Result<HandoffVote, HandoffError> {
         self.check_ballot(proposal.ballot)?;
         if let Some(previous) = &self.accepted
             && previous.ballot == proposal.ballot
@@ -410,6 +502,12 @@ impl SealedEpoch {
             proposal: proposal.clone(),
         })
     }
+}
+
+/// Journal work to complete before publishing handoff evidence or consensus messages.
+pub enum HandoffUpdate {
+    State(HandoffState),
+    Checkpoint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -432,6 +530,7 @@ pub enum HandoffError {
     MismatchedReadiness,
     MissingSuccessorMajority,
     RestartableVoter,
+    JournalRequired,
 }
 
 impl std::fmt::Display for HandoffError {
@@ -461,6 +560,9 @@ impl std::fmt::Display for HandoffError {
             }
             Self::MissingSuccessorMajority => f.write_str("handoff requires a successor majority"),
             Self::RestartableVoter => f.write_str("a restartable voter needs a durable epoch seal"),
+            Self::JournalRequired => {
+                f.write_str("durable handoff needs an installed replica journal")
+            }
         }
     }
 }

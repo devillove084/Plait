@@ -12,7 +12,7 @@ pub mod types;
 pub use execution::{EdgeKinds, ExecutionGraph};
 pub use handoff::{
     ChosenHandoff, HandoffCut, HandoffError, HandoffPlan, HandoffPromise, HandoffReady,
-    HandoffVote, PreparedHandoff, SealReport, SuccessorCertificate,
+    HandoffState, HandoffUpdate, HandoffVote, PreparedHandoff, SealReport, SuccessorCertificate,
 };
 pub use replica::{Replica, StateMachine};
 pub use types::{

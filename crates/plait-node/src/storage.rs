@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use bincode::Options as _;
 use plait_consensus::{
-    AcceptorState, InstanceId, Phase, Record, Replica, ReplicaDelta, Snapshot, StateMachine,
+    AcceptorState, HandoffState, HandoffUpdate, InstanceId, Phase, Record, Replica, ReplicaDelta,
+    Snapshot, StateMachine,
 };
 use plait_core::NodeId;
 use serde::{Deserialize, Serialize};
@@ -45,13 +46,28 @@ enum Frame {
         delta: Option<ReplicaDelta>,
         acceptor: AcceptorState,
     },
-    Checkpoint(Recovered),
+    Checkpoint(Checkpoint),
+    HandoffDelta {
+        delta: Option<ReplicaDelta>,
+        acceptor: AcceptorState,
+        handoff: Box<HandoffState>,
+    },
+    HandoffCheckpoint {
+        checkpoint: Checkpoint,
+        handoff: Box<HandoffState>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    image: Image,
+    acceptor: AcceptorState,
+}
+
 pub(crate) struct Recovered {
     pub image: Image,
     pub acceptor: AcceptorState,
+    pub handoff: Option<HandoffState>,
 }
 
 pub(crate) struct Journal {
@@ -120,18 +136,27 @@ impl Journal {
         replica: &mut Replica<S>,
         min_growth: u64,
     ) -> io::Result<()> {
+        let handoff = replica.take_handoff_update();
+        if matches!(handoff, Some(HandoffUpdate::Checkpoint)) {
+            return self.compact(replica);
+        }
         let delta = replica.take_delta();
         let acceptor = replica.take_acceptor_delta();
-        if delta.is_none() && acceptor.is_empty() {
+        if delta.is_none() && acceptor.is_empty() && handoff.is_none() {
             return Ok(());
         }
         // Require at least a checkpoint's worth of new bytes. This keeps
         // rewriting the full image amortized as the replica state grows.
         if self.bytes - self.image_bytes >= min_growth.max(self.image_bytes) {
-            let (snapshot, acceptor) = replica.durable_snapshot();
-            return self.compact(snapshot, acceptor);
+            return self.compact(replica);
         }
-        if !acceptor.is_empty() {
+        if let Some(HandoffUpdate::State(handoff)) = handoff {
+            self.append(&Frame::HandoffDelta {
+                delta,
+                acceptor,
+                handoff: Box::new(handoff),
+            })?;
+        } else if !acceptor.is_empty() {
             self.append(&Frame::RecoveryDelta { delta, acceptor })?;
         } else if let Some(delta) = delta {
             self.append(&Frame::Delta(delta))?;
@@ -151,8 +176,9 @@ impl Journal {
         Ok(size)
     }
 
-    fn compact(&mut self, snapshot: Snapshot, acceptor: AcceptorState) -> io::Result<()> {
-        let frame = Frame::Checkpoint(Recovered {
+    fn compact<S: StateMachine>(&mut self, replica: &mut Replica<S>) -> io::Result<()> {
+        let (snapshot, acceptor) = replica.durable_snapshot();
+        let checkpoint = Checkpoint {
             image: Image {
                 id: self.id,
                 snapshot,
@@ -160,7 +186,14 @@ impl Journal {
                 pending_join: self.pending_join.clone(),
             },
             acceptor,
-        });
+        };
+        let frame = match replica.handoff_state() {
+            Some(handoff) => Frame::HandoffCheckpoint {
+                checkpoint,
+                handoff: Box::new(handoff),
+            },
+            None => Frame::Checkpoint(checkpoint),
+        };
         let staged = self.dir.join(CHECKPOINT_NAME);
         let mut replacement = OpenOptions::new()
             .read(true)
@@ -177,6 +210,7 @@ impl Journal {
         self.file = replacement;
         self.bytes = size;
         self.image_bytes = size;
+        replica.track_deltas();
         Ok(())
     }
 
@@ -228,11 +262,11 @@ impl Journal {
                 .map_err(invalid)?
             {
                 Frame::Image(image) => {
-                    let acceptor = replay
+                    let (acceptor, handoff) = replay
                         .take()
-                        .map(|replica| replica.acceptor)
+                        .map(|replica| (replica.acceptor, replica.handoff))
                         .unwrap_or_default();
-                    replay = Some(Replay::new(image, acceptor, self.id)?);
+                    replay = Some(Replay::new(image, acceptor, handoff, self.id)?);
                     self.image_bytes = MAGIC.len() as u64 + HEADER_BYTES + length + CHECKSUM_BYTES;
                 }
                 Frame::Delta(delta) => replay
@@ -252,7 +286,36 @@ impl Journal {
                     if offset != MAGIC.len() as u64 {
                         return Err(invalid("checkpoint must be the first journal frame"));
                     }
-                    replay = Some(Replay::new(saved.image, saved.acceptor, self.id)?);
+                    replay = Some(Replay::new(saved.image, saved.acceptor, None, self.id)?);
+                    self.image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
+                }
+                Frame::HandoffDelta {
+                    delta,
+                    acceptor,
+                    handoff,
+                } => {
+                    let replica = replay
+                        .as_mut()
+                        .ok_or_else(|| invalid("handoff before image"))?;
+                    if let Some(delta) = delta {
+                        replica.apply(delta);
+                    }
+                    replica.apply_acceptor_delta(acceptor)?;
+                    replica.handoff = Some(*handoff);
+                }
+                Frame::HandoffCheckpoint {
+                    checkpoint,
+                    handoff,
+                } => {
+                    if offset != MAGIC.len() as u64 {
+                        return Err(invalid("checkpoint must be the first journal frame"));
+                    }
+                    replay = Some(Replay::new(
+                        checkpoint.image,
+                        checkpoint.acceptor,
+                        Some(*handoff),
+                        self.id,
+                    )?);
                     self.image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
                 }
             }
@@ -274,10 +337,16 @@ struct Replay {
     image: Image,
     records: BTreeMap<InstanceId, Record>,
     acceptor: AcceptorState,
+    handoff: Option<HandoffState>,
 }
 
 impl Replay {
-    fn new(mut image: Image, mut acceptor: AcceptorState, id: NodeId) -> io::Result<Self> {
+    fn new(
+        mut image: Image,
+        mut acceptor: AcceptorState,
+        handoff: Option<HandoffState>,
+        id: NodeId,
+    ) -> io::Result<Self> {
         if image.id != id {
             return Err(invalid("replica journal belongs to a different node ID"));
         }
@@ -293,6 +362,7 @@ impl Replay {
             image,
             records,
             acceptor,
+            handoff,
         })
     }
 
@@ -338,6 +408,7 @@ impl Replay {
         Recovered {
             image: self.image,
             acceptor: self.acceptor,
+            handoff: self.handoff,
         }
     }
 }
@@ -410,8 +481,11 @@ fn lock_directory(_dir: &Path) -> io::Result<File> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use plait_consensus::{Attrs, Ballot, InitialVote, Message, Options, Phase, Replica};
-    use plait_core::{ClusterConfig, Command};
+    use plait_consensus::{
+        Attrs, Ballot, HandoffCut, HandoffError, HandoffPlan, InitialVote, Message, Options, Phase,
+        ProposeError, Replica, Value,
+    };
+    use plait_core::{ClusterConfig, Command, MembershipChange, QuorumPolicy};
     use plait_fabric::Runtime;
 
     use super::*;
@@ -440,12 +514,278 @@ mod tests {
                 .unwrap();
             journal
         }
+
+        fn reopen(&self, id: NodeId) -> (Journal, Replica<Runtime>) {
+            let (journal, saved) = Journal::open(self.resume(), id).unwrap();
+            let saved = saved.unwrap();
+            let mut replica = Replica::from_snapshot(id, saved.image.snapshot, Options::default());
+            replica.restore_acceptor_state(saved.acceptor);
+            if let Some(handoff) = saved.handoff {
+                replica.restore_handoff_state(handoff).unwrap();
+            }
+            replica.track_deltas();
+            (journal, replica)
+        }
     }
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn sealed_handoff_keeps_the_ballot_and_freezes_after_restart() {
+        let trace = std::env::var_os("PLAIT_TLC_DURABLE_HANDOFF_TRACE").is_some();
+        let [left, right, removed] = ["left", "right", "removed"].map(NodeId::derive);
+        let mut config = ClusterConfig::bootstrap([left, right, removed]);
+        config
+            .apply(&MembershipChange::StageRemove { node: removed })
+            .unwrap();
+        config
+            .apply(&MembershipChange::StageRemove { node: right })
+            .unwrap();
+        let replica = |id| Replica::new(id, config.clone(), Runtime::new(), Options::default());
+        let (mut a, mut b) = (replica(left), replica(right));
+        let dir = TestDirectory::new();
+        let mut journal = dir.initialize(&a);
+        a.track_deltas();
+        let seal = a.seal_durable_epoch(0).unwrap();
+        journal.record(&mut a).unwrap();
+        if trace {
+            eprintln!(
+                "PLAIT_TLC_DURABLE_HANDOFF_TRACE [event |-> \"seal_written\", version |-> {}, voters |-> {}]",
+                seal.config_version,
+                seal.voters.len()
+            );
+        }
+        drop(journal);
+
+        let (mut journal, mut a) = dir.reopen(left);
+        assert_eq!(a.seal_durable_epoch(0), Ok(seal.clone()));
+        let old = InstanceId {
+            proposer: right,
+            counter: 1,
+        };
+        a.handle(
+            right,
+            Message::PreAccept {
+                id: old,
+                command: Command::Nop,
+                attrs: Attrs::default(),
+                ballot: Ballot::zero(right),
+                quorum: QuorumPolicy::majority(config.voters()),
+                config_version: 0,
+            },
+            1,
+        );
+        assert!(a.take_outbox().is_empty());
+        let blocked = a.propose(Command::Nop, 1);
+        assert_eq!(blocked, Err(ProposeError::EpochSealed(0)));
+        if trace {
+            eprintln!(
+                "PLAIT_TLC_DURABLE_HANDOFF_TRACE [event |-> \"seal_replayed\", oldRecords |-> {}, proposed |-> {}]",
+                a.snapshot().records.len(),
+                usize::from(blocked.is_ok())
+            );
+        }
+
+        let cut =
+            HandoffCut::from_reports(&config, [seal, b.seal_volatile_epoch(0).unwrap()]).unwrap();
+        let alternate = HandoffPlan::new(&config, right, cut.clone()).unwrap();
+        let plan = HandoffPlan::new(&config, removed, cut).unwrap();
+        let ballot = Ballot::new(9, left);
+        let promises = [
+            a.prepare_handoff(0, ballot).unwrap(),
+            b.prepare_handoff(0, ballot).unwrap(),
+        ];
+        let selected = a.select_handoff(ballot, plan, promises).unwrap();
+        a.accept_handoff(&selected).unwrap();
+        journal.record(&mut a).unwrap();
+        drop(journal);
+
+        let (mut journal, mut a) = dir.reopen(left);
+        let low = Ballot::new(8, left);
+        let delayed = a.prepare_handoff(0, low);
+        assert_eq!(delayed, Err(HandoffError::HigherPromise(ballot)));
+        let same = a.select_handoff(ballot, alternate.clone(), []).unwrap();
+        assert_eq!(same, selected);
+        let next = Ballot::new(10, right);
+        let promises = [
+            a.prepare_handoff(0, next).unwrap(),
+            b.prepare_handoff(0, next).unwrap(),
+        ];
+        let selected_again = b.select_handoff(next, alternate, promises).unwrap();
+        assert_eq!(selected_again.plan(), selected.plan());
+        if trace {
+            eprintln!(
+                "PLAIT_TLC_DURABLE_HANDOFF_TRACE [event |-> \"ballot_replayed\", floor |-> {}, delayed |-> {}, acceptedPlanPreserved |-> {}]",
+                ballot.round,
+                low.round,
+                if selected_again.plan() == selected.plan() {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                }
+            );
+        }
+        let chosen = selected_again
+            .certify([
+                a.accept_handoff(&selected_again).unwrap(),
+                b.accept_handoff(&selected_again).unwrap(),
+            ])
+            .unwrap();
+        a.install_handoff(chosen.clone()).unwrap();
+        b.install_handoff(chosen.clone()).unwrap();
+        let ready = a.mark_handoff_ready().unwrap();
+        let certificate = chosen
+            .certify_successor([ready.clone(), b.mark_handoff_ready().unwrap()])
+            .unwrap();
+        journal.compact(&mut a).unwrap();
+        drop(journal);
+
+        let (mut journal, mut a) = dir.reopen(left);
+        assert_eq!(a.mark_handoff_ready(), Ok(ready.clone()));
+        let decision = InstanceId {
+            proposer: right,
+            counter: 2,
+        };
+        a.handle(
+            right,
+            Message::CommitInVersion {
+                id: decision,
+                value: Value {
+                    command: Command::Nop,
+                    attrs: Attrs::default(),
+                    ballot: Ballot::zero(right),
+                },
+                config_version: 1,
+            },
+            2,
+        );
+        journal.record(&mut a).unwrap();
+        assert_eq!(a.executed_count(), 0);
+
+        // An activation lost before the journal replacement must come back sealed.
+        assert!(a.activate_handoff(&certificate).unwrap());
+        drop(journal);
+        let (mut journal, mut a) = dir.reopen(left);
+        assert_eq!(a.config().version(), 0);
+        assert_eq!(a.mark_handoff_ready(), Ok(ready));
+        let early_applied = a.executed_count();
+        assert_eq!(early_applied, 0);
+        assert!(a.activate_handoff(&certificate).unwrap());
+        journal.record(&mut a).unwrap();
+        drop(journal);
+        let (_, mut a) = dir.reopen(left);
+        assert_eq!(a.config(), certificate.successor());
+        assert_eq!(a.activate_handoff(&certificate), Ok(false));
+        assert_eq!(a.snapshot().executed_order, [decision]);
+        if trace {
+            eprintln!(
+                "PLAIT_TLC_DURABLE_HANDOFF_TRACE [event |-> \"activation_replayed\", version |-> {}, earlyApplied |-> {early_applied}, newApplied |-> {}]",
+                a.config().version(),
+                a.executed_count()
+            );
+        }
+    }
+
+    #[test]
+    fn successor_checkpoint_does_not_resurrect_abandoned_records_or_promises() {
+        let [a, b, c, lagging, removed] = ["a", "b", "c", "lagging", "removed"].map(NodeId::derive);
+        let mut config = ClusterConfig::bootstrap([a, b, c, lagging, removed]);
+        config
+            .apply(&MembershipChange::StageRemove { node: removed })
+            .unwrap();
+        let new_replica = |id| Replica::new(id, config.clone(), Runtime::new(), Options::default());
+        let mut local = new_replica(lagging);
+        let dir = TestDirectory::new();
+        let mut journal = dir.initialize(&local);
+        local.track_deltas();
+        let abandoned = local.propose(Command::Nop, 1).unwrap();
+        local.handle(
+            a,
+            Message::Recover {
+                id: abandoned,
+                ballot: Ballot::new(4, a),
+                config_version: 0,
+            },
+            2,
+        );
+        assert!(!local.durable_snapshot().1.promises.is_empty());
+        journal.record(&mut local).unwrap();
+
+        let mut old = [a, b, c].map(new_replica);
+        let reports = old.each_mut().map(|r| r.seal_volatile_epoch(0).unwrap());
+        let cut = HandoffCut::from_reports(&config, reports).unwrap();
+        let plan = HandoffPlan::new(&config, removed, cut).unwrap();
+        let ballot = Ballot::new(1, a);
+        let promises = old
+            .each_mut()
+            .map(|r| r.prepare_handoff(0, ballot).unwrap());
+        let selected = old[0].select_handoff(ballot, plan, promises).unwrap();
+        let votes = old.each_mut().map(|r| r.accept_handoff(&selected).unwrap());
+        let chosen = selected.certify(votes).unwrap();
+        let receipts = old.each_mut().map(|r| {
+            r.install_handoff(chosen.clone()).unwrap();
+            r.mark_handoff_ready().unwrap()
+        });
+        let certificate = chosen.certify_successor(receipts).unwrap();
+        local.seal_durable_epoch(0).unwrap();
+        local.install_handoff(chosen).unwrap();
+        local.mark_handoff_ready().unwrap();
+        journal.record(&mut local).unwrap();
+        assert!(local.activate_handoff(&certificate).unwrap());
+        journal.record(&mut local).unwrap();
+        drop(journal);
+
+        let (mut journal, mut local) = dir.reopen(lagging);
+        assert_eq!(local.config().version(), 1);
+        assert!(local.snapshot().records.is_empty());
+        assert!(local.durable_snapshot().1.is_empty());
+        let next = local.propose(Command::Nop, 3).unwrap();
+        assert_eq!(next.counter, abandoned.counter + 1);
+        journal.record(&mut local).unwrap();
+        drop(journal);
+        let (_, local) = dir.reopen(lagging);
+        assert_eq!(
+            local
+                .snapshot()
+                .records
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            [next]
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_control_node_refuses_client_proposals_in_the_sealed_epoch() {
+        let [local, other, removed] = ["tcp-local", "tcp-other", "tcp-removed"].map(NodeId::derive);
+        let mut config = ClusterConfig::bootstrap([local, other, removed]);
+        config
+            .apply(&MembershipChange::StageRemove { node: removed })
+            .unwrap();
+        let mut replica = Replica::new(local, config, Runtime::new(), Options::default());
+        let dir = TestDirectory::new();
+        let mut journal = dir.initialize(&replica);
+        replica.track_deltas();
+        replica.seal_durable_epoch(0).unwrap();
+        journal.record(&mut replica).unwrap();
+        drop(journal);
+
+        let mut config = crate::NodeConfig::bootstrap(local, "127.0.0.1:0", BTreeMap::new());
+        config.advertise_devices = false;
+        let running = crate::RunningNode::start_durable(config, dir.resume())
+            .await
+            .unwrap();
+        let mut client = crate::Client::new().await.unwrap();
+        client.add_peer(local, running.addr());
+        let refused = client.submit(local, Command::Nop).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            ProposeError::EpochSealed(0).to_string()
+        );
     }
 
     fn trace_acceptor(label: &str, witness: Option<&InitialVote>, stored: &Attrs) {

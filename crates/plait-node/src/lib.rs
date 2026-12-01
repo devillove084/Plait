@@ -97,6 +97,11 @@ impl RunningNode {
                     config.options.clone(),
                 );
                 replica.restore_acceptor_state(saved.acceptor);
+                if let Some(handoff) = saved.handoff {
+                    replica
+                        .restore_handoff_state(handoff)
+                        .map_err(io::Error::other)?;
+                }
                 if !replica.violations().is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
