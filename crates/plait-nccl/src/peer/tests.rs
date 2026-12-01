@@ -650,7 +650,12 @@ fn reduced_barrier_rejects_old_publication_and_detects_a_peer_exit() {
                             assert!(route == local::Route::Device);
                             match (sequence, group.slot()) {
                                 (2, 1) => group.link(0).collective.shutdown(Shutdown::Both),
-                                (0 | 2, _) => arena.rendezvous_reduced(group, sequence),
+                                (0 | 2, _) => {
+                                    arena.collect_reduced(group, sequence, 0, true, |peer| {
+                                        assert!(sequence != 2 || peer == group.slot());
+                                        Ok(())
+                                    })
+                                }
                                 _ => Ok(()),
                             }
                         },
@@ -665,6 +670,73 @@ fn reduced_barrier_rejects_old_publication_and_detects_a_peer_exit() {
         }
     });
     assert!(groups[0].is_failed() && groups[1].is_failed());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ready_gather_copies_a_remote_shard_before_another_peer_publishes() {
+    let groups = local_groups(3, |_| usize::MAX);
+    let (seen_remote, start_last) = std::sync::mpsc::channel();
+    let mut start_last = Some(start_last);
+    let started_last = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for group in &groups {
+            let seen_remote = seen_remote.clone();
+            let started_last = &started_last;
+            let start_last = if group.slot() == 2 {
+                start_last.take()
+            } else {
+                None
+            };
+            scope.spawn(move || {
+                let arena = group.local.as_ref().unwrap();
+                let operation = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);
+                for expected in 0..3 {
+                    let sequence = group.reserve(Ok).unwrap();
+                    assert_eq!(sequence, expected);
+                    group
+                        .execute_in_order(
+                            sequence,
+                            || Ok(()),
+                            || {
+                                let (_, route) = arena.arrive(
+                                    group,
+                                    sequence,
+                                    operation.header(sequence, 1024, 0),
+                                    local::Route::Device,
+                                    None,
+                                    &mut Timer::new(false),
+                                )?;
+                                assert!(route == local::Route::Device);
+                                if sequence == 2
+                                    && let Some(start_last) = &start_last
+                                {
+                                    start_last.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    started_last.store(true, Ordering::Release);
+                                }
+                                let mut seen = Vec::new();
+                                arena.collect_reduced(group, sequence, 1, true, |peer| {
+                                    seen.push(peer);
+                                    if sequence == 2 && group.slot() == 0 {
+                                        if peer == 1 {
+                                            assert!(!started_last.load(Ordering::Acquire));
+                                            seen_remote.send(()).unwrap();
+                                        }
+                                        if peer == 2 {
+                                            assert!(started_last.load(Ordering::Acquire));
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                                assert_eq!(seen, [1, 2, 0]);
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                }
+            });
+        }
+    });
 }
 
 #[test]

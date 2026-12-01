@@ -12,7 +12,7 @@ use cudarc::driver::CudaContext;
 use plait_collective::ipc::PeerSumType;
 use plait_core::NodeId;
 
-use super::{Link, local};
+use super::{Link, PeerGroup, local};
 use crate::BackendError;
 
 pub(super) const REPLICATED_BYTES: usize = 256 * 1024;
@@ -127,6 +127,7 @@ pub(super) struct Lane {
     regions: Vec<Box<dyn Mapping>>,
     slot: usize,
     bank_bytes: usize,
+    gather_when_ready: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +259,8 @@ impl Lane {
                 .ok_or_else(|| io::Error::other("unexpected device peer handle"))?;
             regions[peer] = Some(own.backend.import(handle, 2 * bank_bytes)?);
         }
+        let gather_when_ready = matches!(own.backend.mode(), Mode::CudaReadOnly)
+            && std::env::var_os("PLAIT_NCCL_CUDA_READY_GATHER").is_some_and(|value| value == "1");
         Ok(Self {
             backend: own.backend,
             regions: regions
@@ -266,6 +269,7 @@ impl Lane {
                 .collect(),
             slot,
             bank_bytes,
+            gather_when_ready,
         })
     }
 
@@ -335,39 +339,47 @@ impl Lane {
 
     pub(super) fn gather(
         &self,
-        bank: usize,
+        group: &PeerGroup,
+        arena: &local::Arena,
+        sequence: u64,
         shards: &[Range<usize>],
         buffers: Buffers,
-    ) -> Result<(), BackendError> {
-        // The reduced barrier proves every disjoint shard ready. Submit all
-        // copies before waiting for the caller stream, including on failure
-        // after earlier copies were queued.
+    ) -> io::Result<()> {
+        let bank = local::Arena::bank(sequence);
         // Start each CUDA lane at a different remote source to distribute
         // copy-engine traffic across all peers rather than one source at a time.
         let first = match self.mode() {
             Mode::CudaReadOnly => (self.slot + 1) % shards.len(),
             Mode::PpuReadWrite => 0,
         };
-        let copied = (0..shards.len()).try_for_each(|step| {
-            let peer = (first + step) % shards.len();
-            let shard = &shards[peer];
-            let aligned_end = shard.end - shard.len() % SHARD_ALIGNMENT;
-            [shard.start..aligned_end, aligned_end..shard.end]
-                .into_iter()
-                .filter(|range| !range.is_empty())
-                .try_for_each(|range| {
-                    self.backend.copy(
-                        buffers.output + range.start as u64,
-                        self.address(peer, bank, range.start),
-                        range.len(),
-                        buffers.stream,
-                    )
-                })
-        });
+        let mut attempted_copy = false;
+        let copied =
+            arena.collect_reduced(group, sequence, first, self.gather_when_ready, |peer| {
+                let shard = &shards[peer];
+                let aligned_end = shard.end - shard.len() % SHARD_ALIGNMENT;
+                [shard.start..aligned_end, aligned_end..shard.end]
+                    .into_iter()
+                    .filter(|range| !range.is_empty())
+                    .try_for_each(|range| {
+                        attempted_copy = true;
+                        self.backend
+                            .copy(
+                                buffers.output + range.start as u64,
+                                self.address(peer, bank, range.start),
+                                range.len(),
+                                buffers.stream,
+                            )
+                            .map_err(io::Error::other)
+                    })
+            });
         match copied {
-            Ok(()) => self.finish_output(buffers),
+            Ok(()) => self.finish_output(buffers).map_err(io::Error::other),
             Err(error) => {
-                let _ = self.backend.wait(buffers.stream);
+                // Queued reads must leave the stream before the caller can
+                // reuse its output or the communicator releases mappings.
+                if attempted_copy {
+                    let _ = self.backend.wait(buffers.stream);
+                }
                 Err(error)
             }
         }

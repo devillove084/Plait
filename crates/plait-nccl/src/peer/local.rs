@@ -326,8 +326,10 @@ impl Arena {
             }
             lane.published[bank].store(generation, Ordering::Release);
             self.wake();
-            self.wait_for(group, |lane| {
-                lane.published[bank].load(Ordering::Acquire) >= generation
+            self.wait_for(group, |mailboxes| {
+                Ok(mailboxes
+                    .iter()
+                    .all(|lane| lane.published[bank].load(Ordering::Acquire) >= generation))
             })?;
             let mut route = proposal;
             for lane in &header.mailboxes[..self.peers] {
@@ -346,17 +348,48 @@ impl Arena {
         })
     }
 
-    pub(super) fn rendezvous_reduced(&self, group: &PeerGroup, sequence: u64) -> io::Result<()> {
+    pub(super) fn collect_reduced(
+        &self,
+        group: &PeerGroup,
+        sequence: u64,
+        first: usize,
+        when_ready: bool,
+        mut copy: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<()> {
         let bank = Self::bank(sequence);
         let generation = sequence + 1;
         self.header().mailboxes[self.slot].reduced[bank].store(generation, Ordering::Release);
         self.wake();
-        self.wait_for(group, |lane| {
-            lane.reduced[bank].load(Ordering::Acquire) >= generation
+        let ready = |lane: &Mailbox| lane.reduced[bank].load(Ordering::Acquire) >= generation;
+        let rotation = || (0..self.peers).map(|step| (first + step) % self.peers);
+        if !when_ready {
+            self.wait_for(group, |mailboxes| Ok(mailboxes.iter().all(ready)))?;
+            group.live()?;
+            return rotation().try_for_each(copy);
+        }
+
+        // Keep the staggered source order so receivers do not all read
+        // from the first owner that finishes. A ready prefix may still
+        // overlap other owners' reductions. Bank reuse waits for all reads.
+        let mut sources = rotation().peekable();
+        self.wait_for(group, |mailboxes| {
+            while let Some(&peer) = sources.peek() {
+                if !ready(&mailboxes[peer]) {
+                    return Ok(false);
+                }
+                group.live()?;
+                copy(peer)?;
+                sources.next();
+            }
+            Ok(true)
         })
     }
 
-    fn wait_for(&self, group: &PeerGroup, published: impl Fn(&Mailbox) -> bool) -> io::Result<()> {
+    fn wait_for(
+        &self,
+        group: &PeerGroup,
+        mut advance: impl FnMut(&[Mailbox]) -> io::Result<bool>,
+    ) -> io::Result<()> {
         let header = self.header();
         let end = Instant::now()
             .checked_add(group.timeout)
@@ -366,7 +399,7 @@ impl Arena {
             if self.failed() {
                 return Err(io::Error::other("local peer communicator has failed"));
             }
-            if header.mailboxes[..self.peers].iter().all(&published) {
+            if advance(&header.mailboxes[..self.peers])? {
                 return Ok(());
             }
             let time = end.saturating_duration_since(Instant::now());

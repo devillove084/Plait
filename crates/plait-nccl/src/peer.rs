@@ -1087,12 +1087,7 @@ impl PeerGroup {
                                 .map_err(io::Error::other)?;
                             phases
                                 .wire
-                                .measure(|| arena.rendezvous_reduced(self, sequence))?;
-                            self.live()?;
-                            phases
-                                .wire
-                                .measure(|| lane.gather(bank, &ranges, buffers))
-                                .map_err(io::Error::other)?;
+                                .measure(|| lane.gather(self, arena, sequence, &ranges, buffers))?;
                         }
                         return Ok(None);
                     }
