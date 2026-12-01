@@ -56,3 +56,5 @@ check_trace PlaitRecoveredDecisionTrace "TraceOrder StableDecision" \
     -p plait-consensus --test ordering recovery_keeps_fast_decided_attributes_when_a_conflicting_voter_survives
 check_trace PlaitHandoffTrace "TraceOrder StableHandoff BallotsFenced" \
     -p plait-consensus --test ordering overlapping_majorities_choose_one_handoff_plan
+check_trace PlaitHandoffRecoveryTrace "TraceOrder CertifiedCut OnlyCertifiedRecovery" \
+    -p plait-consensus --test ordering chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes

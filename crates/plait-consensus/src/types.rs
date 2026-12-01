@@ -215,6 +215,51 @@ pub enum Message {
         conflicts: ValidationConflicts,
         config_version: u64,
     },
+    /// Voting after the seal is allowed only for the installed handoff cut.
+    HandoffRecovery(Box<Message>),
+}
+
+impl Message {
+    pub(crate) fn handoff_recovery_scope(&self, from: NodeId) -> Option<(InstanceId, u64)> {
+        match self {
+            Self::Recover {
+                id,
+                ballot,
+                config_version,
+            }
+            | Self::Accept {
+                id,
+                ballot,
+                config_version,
+                ..
+            }
+            | Self::TryPreAccept {
+                id,
+                ballot,
+                config_version,
+                ..
+            }
+            | Self::ValidateRecovery {
+                id,
+                value: Value { ballot, .. },
+                config_version,
+                ..
+            } if ballot.round > 0 && ballot.node == from => Some((*id, *config_version)),
+            Self::RecoveryVote {
+                id, config_version, ..
+            }
+            | Self::AcceptReply {
+                id, config_version, ..
+            }
+            | Self::TryPreAcceptReply {
+                id, config_version, ..
+            }
+            | Self::RecoveryValidation {
+                id, config_version, ..
+            } => Some((*id, *config_version)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

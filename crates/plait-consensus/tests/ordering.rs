@@ -92,6 +92,7 @@ impl Sim {
                         Message::RecoveryValidation { .. } => "RecoveryValidation",
                         Message::TryPreAccept { .. } => "TryPreAccept",
                         Message::TryPreAcceptReply { .. } => "TryPreAcceptReply",
+                        Message::HandoffRecovery(_) => "HandoffRecovery",
                     });
                     self.queue.push_back((from, outbound.to, outbound.message));
                 }
@@ -566,6 +567,189 @@ fn a_sealed_majority_reports_a_delayed_decision_and_refuses_new_votes() {
 }
 
 #[test]
+fn chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes() {
+    let trace = std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_some();
+    let [target, first, second] = [node("cut-target"), node("cut-first"), node("cut-second")];
+    let mut sim = Sim::new(&[target, first, second]);
+    sim.propose(
+        first,
+        Command::Membership(MembershipChange::StageRemove { node: target }),
+    );
+    sim.pump();
+
+    let pending = sim.propose(target, publish(15));
+    sim.deliver_where(|from, to, message| {
+        *from == target
+            && *to == first
+            && matches!(message, Message::PreAccept { id, .. } if *id == pending)
+    });
+    sim.queue.clear();
+    assert!(!sim.book(target).applied.contains(&pending));
+    sim.nodes.remove(&target);
+    let reports = [first, second].map(|node| {
+        sim.nodes
+            .get_mut(&node)
+            .unwrap()
+            .seal_volatile_epoch(0)
+            .unwrap()
+    });
+    assert!(reports[0].instances.contains(&pending));
+    assert!(!reports[1].instances.contains(&pending));
+    if trace {
+        let live = trace_nodes(&sim.nodes.keys().copied().collect());
+        let old = trace_nodes(&reports[0].voters);
+        let witnesses = reports
+            .iter()
+            .filter(|report| report.instances.contains(&pending))
+            .count();
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"old_proposer_crashed\", id |-> \"{pending:?}\", proposer |-> \"{target}\", old |-> {{{old}}}, live |-> {{{live}}}, witnesses |-> {witnesses}]",
+        );
+    }
+    let config = sim.nodes[&first].config();
+    let plan = HandoffPlan::new(
+        config,
+        target,
+        HandoffCut::from_reports(config, reports).unwrap(),
+    )
+    .unwrap();
+    let ballot = Ballot::new(1, first);
+    let promises = [first, second].map(|node| {
+        sim.nodes
+            .get_mut(&node)
+            .unwrap()
+            .prepare_handoff(0, ballot)
+            .unwrap()
+    });
+    let proposal = sim
+        .nodes
+        .get_mut(&first)
+        .unwrap()
+        .select_handoff(ballot, plan, promises)
+        .unwrap();
+    let votes = [first, second].map(|node| {
+        sim.nodes
+            .get_mut(&node)
+            .unwrap()
+            .accept_handoff(&proposal)
+            .unwrap()
+    });
+    assert_eq!(
+        proposal.certify([votes[0].clone()]),
+        Err(HandoffError::MissingMajority)
+    );
+    let chosen = proposal.certify(votes).unwrap();
+    assert_eq!(chosen.signers(), &BTreeSet::from([first, second]));
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"cut_certified\", voters |-> {{{}}}, cut |-> {{{}}}, remove |-> \"{}\"]",
+            trace_nodes(chosen.signers()),
+            trace_instances(chosen.plan().cut().instances()),
+            chosen.plan().removed_voter(),
+        );
+    }
+
+    let delayed_ballot = Ballot::new(99, first);
+    let prepare = Message::Recover {
+        id: pending,
+        ballot: delayed_ballot,
+        config_version: 0,
+    };
+    sim.deliver(
+        first,
+        second,
+        Message::HandoffRecovery(Box::new(prepare.clone())),
+    );
+    let premature_votes = sim.nodes.get_mut(&second).unwrap().take_outbox().len();
+    assert_eq!(premature_votes, 0);
+    assert_eq!(
+        sim.nodes[&second].handoff_remaining(),
+        Err(HandoffError::PlanNotInstalled)
+    );
+    for voter in [first, second] {
+        sim.nodes
+            .get_mut(&voter)
+            .unwrap()
+            .install_handoff(chosen.clone())
+            .unwrap();
+        assert_eq!(
+            sim.nodes[&voter].handoff_remaining(),
+            Ok(BTreeSet::from([pending]))
+        );
+    }
+
+    // Reject a delayed pre-seal prepare for a real cut member and a tagged
+    // prepare for an instance or sender outside the authorized scope.
+    let outside = InstanceId {
+        counter: pending.counter + 1,
+        ..pending
+    };
+    sim.deliver(first, second, prepare.clone());
+    sim.deliver(target, second, Message::HandoffRecovery(Box::new(prepare)));
+    sim.deliver(
+        first,
+        second,
+        Message::HandoffRecovery(Box::new(Message::Recover {
+            id: outside,
+            ballot: delayed_ballot,
+            config_version: 0,
+        })),
+    );
+    let unscoped_votes = sim.nodes.get_mut(&second).unwrap().take_outbox().len();
+    assert_eq!(unscoped_votes, 0);
+    assert!(sim.nodes[&second].durable_snapshot().1.promises.is_empty());
+    assert_eq!(
+        sim.nodes
+            .get_mut(&second)
+            .unwrap()
+            .propose(publish(16), sim.now),
+        Err(ProposeError::EpochSealed(0))
+    );
+
+    sim.tick_all(500);
+    let dropped = sim
+        .queue
+        .iter()
+        .filter(|(from, to, message)| {
+            *from == first && *to == second && matches!(message, Message::HandoffRecovery(_))
+        })
+        .count();
+    assert_eq!(dropped, 1);
+    sim.queue.clear();
+    assert!(!sim.book(first).applied.contains(&pending));
+    assert!(!sim.book(second).applied.contains(&pending));
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"first_prepare_dropped\", dropped |-> {dropped}, premature_votes |-> {premature_votes}, unscoped_votes |-> {unscoped_votes}, outside |-> \"{outside:?}\"]",
+        );
+    }
+    sim.tick_all(60);
+    sim.pump();
+    assert!(sim.actions.contains(&"HandoffRecovery"));
+    for voter in [first, second] {
+        assert_eq!(sim.nodes[&voter].handoff_remaining(), Ok(BTreeSet::new()));
+        assert!(sim.book(voter).applied.contains(&pending));
+        assert_eq!(sim.book(voter).value, 15);
+        assert_eq!(sim.nodes[&voter].config().version(), 0);
+    }
+    sim.assert_consistent(2);
+    if trace {
+        let finished = [first, second]
+            .into_iter()
+            .filter(|voter| {
+                sim.book(*voter).applied.contains(&pending)
+                    && sim.nodes[voter].handoff_remaining() == Ok(BTreeSet::new())
+            })
+            .collect();
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"cut_executed\", id |-> \"{pending:?}\", voters |-> {{{}}}, version |-> {}]",
+            trace_nodes(&finished),
+            sim.nodes[&first].config().version(),
+        );
+    }
+}
+
+#[test]
 fn overlapping_majorities_choose_one_handoff_plan() {
     let [a, b, c] = [node("choice-a"), node("choice-b"), node("choice-c")];
     let mut sim = Sim::new(&[a, b, c]);
@@ -709,27 +893,30 @@ fn trace_handoff_confirmation(
         return;
     }
     let plan = proposal.plan();
-    let node_set = |nodes: &BTreeSet<NodeId>| {
-        nodes
-            .iter()
-            .map(|node| format!("{:?}", node.to_string()))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let instances = plan
-        .cut()
-        .instances()
-        .iter()
-        .map(|id| format!("\"{id:?}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let instances = trace_instances(plan.cut().instances());
     eprintln!(
         "PLAIT_TLC_ACCEPTOR_TRACE [event |-> {event:?}, round |-> {}, remove |-> \"{}\", cut_signers |-> {{{}}}, instances |-> {{{instances}}}, voters |-> {{{}}}]",
         ballot.round,
         plan.removed_voter(),
-        node_set(plan.cut().signers()),
-        node_set(signers),
+        trace_nodes(plan.cut().signers()),
+        trace_nodes(signers),
     );
+}
+
+fn trace_nodes(nodes: &BTreeSet<NodeId>) -> String {
+    nodes
+        .iter()
+        .map(|node| format!("\"{node}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn trace_instances(instances: &BTreeSet<InstanceId>) -> String {
+    instances
+        .iter()
+        .map(|id| format!("\"{id:?}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[test]

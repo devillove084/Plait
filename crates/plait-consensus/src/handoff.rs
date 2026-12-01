@@ -138,6 +138,34 @@ impl PreparedHandoff {
         }
         Ok(signers)
     }
+
+    pub fn certify(
+        &self,
+        votes: impl IntoIterator<Item = HandoffVote>,
+    ) -> Result<ChosenHandoff, HandoffError> {
+        let signers = self.confirm(votes)?;
+        Ok(ChosenHandoff {
+            plan: self.plan.clone(),
+            signers,
+        })
+    }
+}
+
+/// A handoff plan selected by a majority of the old configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenHandoff {
+    plan: HandoffPlan,
+    signers: BTreeSet<NodeId>,
+}
+
+impl ChosenHandoff {
+    pub fn plan(&self) -> &HandoffPlan {
+        &self.plan
+    }
+
+    pub fn signers(&self) -> &BTreeSet<NodeId> {
+        &self.signers
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +185,7 @@ pub struct HandoffVote {
 
 pub(crate) struct SealedEpoch {
     pub report: SealReport,
+    pub chosen: Option<ChosenHandoff>,
     promised: Option<Ballot>,
     accepted: Option<PreparedHandoff>,
     issued: Option<PreparedHandoff>,
@@ -166,6 +195,7 @@ impl SealedEpoch {
     pub fn new(report: SealReport) -> Self {
         Self {
             report,
+            chosen: None,
             promised: None,
             accepted: None,
             issued: None,
@@ -279,6 +309,7 @@ pub enum HandoffError {
     ConflictingReports(NodeId),
     MissingMajority,
     EpochNotSealed,
+    PlanNotInstalled,
     InvalidBallot,
     HigherPromise(Ballot),
     MismatchedVote,
@@ -294,6 +325,7 @@ impl std::fmt::Display for HandoffError {
             Self::ConflictingReports(node) => write!(f, "conflicting seal reports from {node}"),
             Self::MissingMajority => f.write_str("handoff requires an old majority"),
             Self::EpochNotSealed => f.write_str("the old configuration has not sealed here"),
+            Self::PlanNotInstalled => f.write_str("the chosen handoff plan is not installed"),
             Self::InvalidBallot => f.write_str("invalid handoff ballot"),
             Self::HigherPromise(ballot) => {
                 write!(f, "voter already promised handoff ballot {ballot:?}")

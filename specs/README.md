@@ -46,10 +46,16 @@ states with delayed prepares and votes and one identity that can retire.
 [Ignoring the highest accepted plan](PlaitHandoffChoiceUnsafe.cfg)
 produces two chosen plans. The model checks agreement over candidate
 plans. The Rust ordering tests exercise the seal and both overlapping
-majorities through the replica API. The [trace check](PlaitHandoffTrace.tla)
-checks cut and vote receipts emitted by that test, including stale-ballot
-and mixed-ballot rejection. Recovery of the selected cut and activation by
-the new majority still require integration with the control node.
+majorities through the replica API. The [choice trace](PlaitHandoffTrace.tla)
+checks cut receipts, stale ballots, and mixed-ballot rejection. After a
+voter installs the chosen plan, it accepts recovery votes only for
+instances named in that cut and epoch. Seal reports include unresolved
+dependency IDs. The
+[recovery trace](PlaitHandoffRecoveryTrace.tla) follows a pending instance
+known to one surviving voter. The original proposer crashes, the first
+recovery prepare is dropped, and both survivors execute the instance on
+retry. The test exercises the replica API. New-majority activation and
+control-node orchestration remain separate integration work.
 [Paxos Made Simple](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf) ·
 [Ordering tests](../crates/plait-consensus/tests/ordering.rs)
 

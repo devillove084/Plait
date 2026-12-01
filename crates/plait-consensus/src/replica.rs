@@ -8,8 +8,8 @@ mod recovery;
 
 use crate::execution::ExecutionGraph;
 use crate::handoff::{
-    HandoffError, HandoffPlan, HandoffPromise, HandoffVote, PreparedHandoff, SealReport,
-    SealedEpoch,
+    ChosenHandoff, HandoffError, HandoffPlan, HandoffPromise, HandoffVote, PreparedHandoff,
+    SealReport, SealedEpoch,
 };
 use crate::types::{
     AcceptorState, Attrs, Ballot, InitialVote, InstanceId, Message, Options, Outbound, Phase,
@@ -193,15 +193,25 @@ impl<S: StateMachine> Replica<S> {
         {
             return Ok(seal.report.clone());
         }
+        let mut instances = BTreeSet::new();
+        for (id, record) in &self.records {
+            if record.config_version == version {
+                instances.insert(*id);
+                instances.extend(
+                    record
+                        .value
+                        .attrs
+                        .deps
+                        .iter()
+                        .filter(|dep| !self.executed.contains(dep)),
+                );
+            }
+        }
         let report = SealReport {
             voter: self.id,
             config_version: version,
             voters: self.config.voters().clone(),
-            instances: self
-                .records
-                .iter()
-                .filter_map(|(id, record)| (record.config_version == version).then_some(*id))
-                .collect(),
+            instances,
         };
         self.active.clear();
         self.volatile_seal = Some(SealedEpoch::new(report.clone()));
@@ -236,6 +246,36 @@ impl<S: StateMachine> Replica<S> {
             .accept(proposal)
     }
 
+    /// Allow recovery of the chosen cut on this sealed voter.
+    pub fn install_handoff(&mut self, chosen: ChosenHandoff) -> Result<(), HandoffError> {
+        chosen.plan().validate(&self.config)?;
+        let seal = self.handoff_seal(chosen.plan().version())?;
+        if let Some(previous) = &seal.chosen {
+            return if previous.plan() == chosen.plan() {
+                Ok(())
+            } else {
+                Err(HandoffError::ConflictingPlan)
+            };
+        }
+        seal.chosen = Some(chosen);
+        Ok(())
+    }
+
+    /// The chosen instances that still need to execute before this voter can
+    /// supply a recovered snapshot.
+    pub fn handoff_remaining(&self) -> Result<BTreeSet<InstanceId>, HandoffError> {
+        let plan = self
+            .installed_handoff()
+            .ok_or(HandoffError::PlanNotInstalled)?;
+        Ok(plan
+            .cut()
+            .instances()
+            .iter()
+            .filter(|id| !self.executed.contains(id))
+            .copied()
+            .collect())
+    }
+
     fn handoff_seal(&mut self, version: u64) -> Result<&mut SealedEpoch, HandoffError> {
         if version != self.config.version() {
             return Err(HandoffError::ConfigurationChanged);
@@ -250,6 +290,23 @@ impl<S: StateMachine> Replica<S> {
         self.volatile_seal
             .as_ref()
             .is_some_and(|seal| seal.report.config_version == self.config.version())
+    }
+
+    fn installed_handoff(&self) -> Option<&HandoffPlan> {
+        let plan = self.volatile_seal.as_ref()?.chosen.as_ref()?.plan();
+        (plan.version() == self.config.version()).then_some(plan)
+    }
+
+    fn allows_handoff_message(&self, from: NodeId, message: &Message) -> bool {
+        let Some(plan) = self.installed_handoff() else {
+            return false;
+        };
+        let Some((id, version)) = message.handoff_recovery_scope(from) else {
+            return false;
+        };
+        plan.version() == version
+            && plan.cut().instances().contains(&id)
+            && self.config.is_voter(from)
     }
 
     /// Propose a command from this node. Every voter may do this; the counter
@@ -316,16 +373,20 @@ impl<S: StateMachine> Replica<S> {
 
     pub fn handle(&mut self, from: NodeId, message: Message, now_ms: u64) {
         self.clock_ms = now_ms;
-        if self.epoch_sealed() {
-            // Decision learning and dependency lookup keep the old cut
-            // readable. A recovery ballot can still cast a vote, so only
-            // the read-only ballot is admitted here.
-            match &message {
-                Message::Commit { .. } | Message::RecoverReply { .. } => {}
-                Message::Recover { ballot, .. } if *ballot == Ballot::zero(from) => {}
-                _ => return,
+        let message = match message {
+            Message::HandoffRecovery(message) => {
+                if !self.allows_handoff_message(from, &message) {
+                    return;
+                }
+                *message
             }
-        }
+            message if self.epoch_sealed() => match message {
+                Message::Commit { .. } | Message::RecoverReply { .. } => message,
+                Message::Recover { ballot, .. } if ballot == Ballot::zero(from) => message,
+                _ => return,
+            },
+            message => message,
+        };
         match message {
             Message::PreAccept {
                 id,
@@ -441,12 +502,13 @@ impl<S: StateMachine> Replica<S> {
                 conflicts,
                 config_version,
             } => self.on_recovery_validation(from, id, ballot, conflicts, config_version, now_ms),
+            Message::HandoffRecovery(_) => unreachable!("nested envelopes are rejected"),
         }
     }
 
     pub fn tick(&mut self, now_ms: u64) {
         self.clock_ms = now_ms;
-        if self.epoch_sealed() {
+        if self.epoch_sealed() && self.installed_handoff().is_none() {
             self.fetch_missing_dependencies(now_ms);
             return;
         }
@@ -495,6 +557,7 @@ impl<S: StateMachine> Replica<S> {
         // Any replica may rescue an instance that stopped making progress.
         // Jitter avoids a synchronized recovery stampede without assigning a
         // privileged recovery leader.
+        let handoff = self.installed_handoff();
         let stale: Vec<InstanceId> = self
             .records
             .iter()
@@ -502,6 +565,7 @@ impl<S: StateMachine> Replica<S> {
                 matches!(record.phase, Phase::PreAccepted | Phase::Accepted)
                     && !self.executed.contains(*id)
                     && !self.active.contains_key(*id)
+                    && handoff.is_none_or(|plan| plan.cut().instances().contains(id))
                     && now_ms.saturating_sub(record.updated_ms)
                         >= self.options.recovery_after_ms + self.recovery_jitter(**id)
             })
@@ -661,6 +725,11 @@ impl<S: StateMachine> Replica<S> {
         if to == self.id {
             return;
         }
+        let message = if self.allows_handoff_message(self.id, &message) {
+            Message::HandoffRecovery(Box::new(message))
+        } else {
+            message
+        };
         self.outbox.push(Outbound { to, message });
     }
 
