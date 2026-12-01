@@ -885,14 +885,17 @@ impl PeerGroup {
         wire: &mut Timer,
         fold: &mut Timer,
     ) -> io::Result<Vec<u8>> {
-        self.execute_in_order(sequence, || {
-            self.run(collective, sequence, input, wire, fold)
-        })
+        self.execute_in_order(
+            sequence,
+            || Ok(()),
+            || self.run(collective, sequence, input, wire, fold),
+        )
     }
 
     fn execute_in_order<T>(
         &self,
         sequence: u64,
+        stage: impl FnOnce() -> io::Result<()>,
         execute: impl FnOnce() -> io::Result<T>,
     ) -> io::Result<T> {
         let order = self
@@ -904,9 +907,9 @@ impl PeerGroup {
         self.live()?;
         drop(order);
         let result = (|| {
-            // Entering another collective can let a peer reuse the older
-            // bank. Drain the previous device reads even if this call uses
-            // another stream or a different transport route.
+            // Staging touches the other device bank. Peers cannot reuse
+            // the bank still being read until this call advertises arrival.
+            stage()?;
             #[cfg(target_os = "linux")]
             if let Some(lane) = &self.device_lane {
                 lane.drain_output().map_err(io::Error::other)?;
@@ -1019,83 +1022,88 @@ impl PeerGroup {
             .expect("device lane needs local rendezvous");
         let bytes = buffers.bytes;
         let (_, scalar, _, _) = collective.wire();
-        self.execute_in_order(sequence, || {
-            let bank = local::Arena::bank(sequence);
-            phases
-                .sync
-                .measure(|| lane.publish(bank, buffers))
-                .map_err(io::Error::other)?;
-            let header = collective.header(sequence, bytes, 0);
-            let output = phases.collective.measure(|| {
-                let (_, route) = arena.arrive(
-                    self,
-                    sequence,
-                    header,
-                    local::Route::Device,
-                    None,
-                    &mut phases.wire,
-                )?;
-                self.live()?;
-                if route == local::Route::Device {
-                    let width = scalar.bytes();
-                    if bytes <= gpu::REPLICATED_BYTES {
-                        let count = (bytes / width) as i32;
-                        phases
-                            .fold
-                            .measure(|| lane.fold(bank, dtype, count, buffers))
-                            .map_err(io::Error::other)?;
-                    } else {
-                        let ranges = gpu::shard_ranges(bytes, self.world());
-                        let shard = &ranges[self.slot];
-                        phases
-                            .fold
-                            .measure(|| {
-                                lane.reduce_shard(
-                                    bank,
-                                    dtype,
-                                    (shard.len() / width) as i32,
-                                    shard,
-                                    buffers,
-                                )
-                            })
-                            .map_err(io::Error::other)?;
-                        phases
-                            .wire
-                            .measure(|| arena.rendezvous_reduced(self, sequence))?;
-                        self.live()?;
-                        phases
-                            .wire
-                            .measure(|| lane.gather(bank, &ranges, buffers))
-                            .map_err(io::Error::other)?;
+        let bank = local::Arena::bank(sequence);
+        self.execute_in_order(
+            sequence,
+            || {
+                phases
+                    .sync
+                    .measure(|| lane.publish(bank, buffers))
+                    .map_err(io::Error::other)
+            },
+            || {
+                let header = collective.header(sequence, bytes, 0);
+                let output = phases.collective.measure(|| {
+                    let (_, route) = arena.arrive(
+                        self,
+                        sequence,
+                        header,
+                        local::Route::Device,
+                        None,
+                        &mut phases.wire,
+                    )?;
+                    self.live()?;
+                    if route == local::Route::Device {
+                        let width = scalar.bytes();
+                        if bytes <= gpu::REPLICATED_BYTES {
+                            let count = (bytes / width) as i32;
+                            phases
+                                .fold
+                                .measure(|| lane.fold(bank, dtype, count, buffers))
+                                .map_err(io::Error::other)?;
+                        } else {
+                            let ranges = gpu::shard_ranges(bytes, self.world());
+                            let shard = &ranges[self.slot];
+                            phases
+                                .fold
+                                .measure(|| {
+                                    lane.reduce_shard(
+                                        bank,
+                                        dtype,
+                                        (shard.len() / width) as i32,
+                                        shard,
+                                        buffers,
+                                    )
+                                })
+                                .map_err(io::Error::other)?;
+                            phases
+                                .wire
+                                .measure(|| arena.rendezvous_reduced(self, sequence))?;
+                            self.live()?;
+                            phases
+                                .wire
+                                .measure(|| lane.gather(bank, &ranges, buffers))
+                                .map_err(io::Error::other)?;
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                }
 
-                // A host-staged request at the same sequence votes for TCP.
-                // Retain the original input until the route is selected.
-                let mut input = vec![0; bytes];
-                phases
-                    .download
-                    .measure(|| runtime.copy_device_to_host(buffers.input, &mut input))
-                    .map_err(io::Error::other)?;
-                self.run_transport(
-                    collective,
-                    sequence,
-                    &input,
-                    &mut phases.wire,
-                    &mut phases.fold,
-                )
-                .map(Some)
-            })?;
-            self.live()?;
-            if let Some(output) = output {
-                phases
-                    .upload
-                    .measure(|| runtime.copy_host_to_device(buffers.output, &output))
-                    .map_err(io::Error::other)?;
-            }
-            Ok(())
-        })
+                    // A host-staged request at the same sequence votes for TCP.
+                    // Retain the original input until the route is selected.
+                    let mut input = vec![0; bytes];
+                    phases
+                        .download
+                        .measure(|| runtime.copy_device_to_host(buffers.input, &mut input))
+                        .map_err(io::Error::other)?;
+                    self.run_transport(
+                        collective,
+                        sequence,
+                        &input,
+                        &mut phases.wire,
+                        &mut phases.fold,
+                    )
+                    .map(Some)
+                })?;
+                self.live()?;
+                if let Some(output) = output {
+                    phases
+                        .upload
+                        .measure(|| runtime.copy_host_to_device(buffers.output, &output))
+                        .map_err(io::Error::other)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn run_transport(

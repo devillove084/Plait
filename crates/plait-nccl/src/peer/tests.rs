@@ -633,23 +633,27 @@ fn reduced_barrier_rejects_old_publication_and_detects_a_peer_exit() {
                 for expected in 0..=2 {
                     let sequence = group.reserve(Ok).unwrap();
                     assert_eq!(sequence, expected);
-                    let result = group.execute_in_order(sequence, || {
-                        let mut wire = Timer::new(false);
-                        let (_, route) = arena.arrive(
-                            group,
-                            sequence,
-                            operation.header(sequence, 1024, 0),
-                            local::Route::Device,
-                            None,
-                            &mut wire,
-                        )?;
-                        assert!(route == local::Route::Device);
-                        match (sequence, group.slot()) {
-                            (2, 1) => group.link(0).collective.shutdown(Shutdown::Both),
-                            (0 | 2, _) => arena.rendezvous_reduced(group, sequence),
-                            _ => Ok(()),
-                        }
-                    });
+                    let result = group.execute_in_order(
+                        sequence,
+                        || Ok(()),
+                        || {
+                            let mut wire = Timer::new(false);
+                            let (_, route) = arena.arrive(
+                                group,
+                                sequence,
+                                operation.header(sequence, 1024, 0),
+                                local::Route::Device,
+                                None,
+                                &mut wire,
+                            )?;
+                            assert!(route == local::Route::Device);
+                            match (sequence, group.slot()) {
+                                (2, 1) => group.link(0).collective.shutdown(Shutdown::Both),
+                                (0 | 2, _) => arena.rendezvous_reduced(group, sequence),
+                                _ => Ok(()),
+                            }
+                        },
+                    );
                     if sequence == 2 && group.slot() == 0 {
                         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
                     } else {

@@ -2734,9 +2734,11 @@ the host exchange and output copy.
 Set `PLAIT_NCCL_CUDA_DEFER_OUTPUT=1` before creating a CUDA peer
 communicator to let its local VMM AllReduce return after recording the
 result on the caller's stream. Read the result on that stream or wait for
-it before reading on another stream. The communicator waits for its
-recorded output before entering the next collective or unmapping the
-device banks. This mode applies when the CUDA event can be created.
+it before reading on another stream. A call on a different stream can
+stage its input into the other bank while the previous call finishes
+reading. The communicator drains the earlier result before advertising
+its next arrival to peers or unmapping the banks. This mode applies when
+the CUDA event can be created.
 
 A failed TCP lane closes the affected communicator's sockets. Independent
 communicators retain their own sockets, sequence counters, and send queues.
