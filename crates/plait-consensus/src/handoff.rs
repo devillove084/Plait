@@ -4,7 +4,7 @@ use plait_core::{ClusterConfig, MembershipChange, NodeId, QuorumPolicy};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Ballot, InstanceId};
+use crate::{Ballot, InstanceId, Value};
 
 /// The records present when a voter stopped admitting votes in an epoch.
 /// The transport must bind the sender to the reported voting identity.
@@ -267,6 +267,12 @@ impl SuccessorCertificate {
     pub fn signers(&self) -> &BTreeSet<NodeId> {
         &self.signers
     }
+
+    pub(crate) fn matches(&self, ready: &HandoffReady) -> bool {
+        self.plan == ready.plan
+            && self.history == ready.history
+            && self.successor == ready.successor
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,6 +294,7 @@ pub(crate) struct SealedEpoch {
     pub report: SealReport,
     pub chosen: Option<ChosenHandoff>,
     pub ready: Option<HandoffReady>,
+    pub successor_commits: BTreeMap<InstanceId, Value>,
     promised: Option<Ballot>,
     accepted: Option<PreparedHandoff>,
     issued: Option<PreparedHandoff>,
@@ -299,6 +306,7 @@ impl SealedEpoch {
             report,
             chosen: None,
             ready: None,
+            successor_commits: BTreeMap::new(),
             promised: None,
             accepted: None,
             issued: None,
@@ -418,6 +426,7 @@ pub enum HandoffError {
     MismatchedVote,
     ConflictingPlan,
     CutIncomplete,
+    LocalReadinessRequired,
     InvalidHistory,
     NotSuccessorVoter(NodeId),
     MismatchedReadiness,
@@ -442,6 +451,9 @@ impl std::fmt::Display for HandoffError {
             Self::MismatchedVote => f.write_str("handoff vote does not match the requested ballot"),
             Self::ConflictingPlan => f.write_str("conflicting handoff plans in one ballot"),
             Self::CutIncomplete => f.write_str("the old cut still has unapplied decisions"),
+            Self::LocalReadinessRequired => {
+                f.write_str("the local replica has not frozen the certified history")
+            }
             Self::InvalidHistory => f.write_str("the replica has no consistent replay history"),
             Self::NotSuccessorVoter(node) => write!(f, "{node} does not vote in the successor"),
             Self::MismatchedReadiness => {

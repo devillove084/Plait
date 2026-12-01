@@ -84,7 +84,7 @@ impl Sim {
                         Message::PreAcceptReply { .. } => "PreAcceptReply",
                         Message::Accept { .. } => "Accept",
                         Message::AcceptReply { .. } => "AcceptReply",
-                        Message::Commit { .. } => "Commit",
+                        Message::Commit { .. } | Message::CommitInVersion { .. } => "Commit",
                         Message::Recover { .. } => "Recover",
                         Message::RecoverReply { .. } => "RecoverReply",
                         Message::RecoveryVote { .. } => "RecoverReply",
@@ -572,6 +572,7 @@ fn a_sealed_majority_reports_a_delayed_decision_and_refuses_new_votes() {
 fn chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes() {
     let trace = std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_some();
     let successor_trace = std::env::var_os("PLAIT_TLC_SUCCESSOR_TRACE").is_some();
+    let activation_trace = std::env::var_os("PLAIT_TLC_ACTIVATION_TRACE").is_some();
     let [target, first, second] = [node("cut-target"), node("cut-first"), node("cut-second")];
     let mut sim = Sim::new(&[target, first, second]);
     sim.propose(
@@ -871,6 +872,229 @@ fn chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes() {
             certificate.successor().version(),
         );
     }
+    assert_eq!(
+        divergent.activate_handoff(&certificate),
+        Err(HandoffError::MismatchedReadiness)
+    );
+    let lagging = sim.nodes[&second].snapshot();
+    let mut unready = Replica::<Book>::from_snapshot(second, lagging, sim.options.clone());
+    assert_eq!(
+        unready.activate_handoff(&certificate),
+        Err(HandoffError::LocalReadinessRequired)
+    );
+    assert_eq!(
+        sim.nodes
+            .get_mut(&first)
+            .unwrap()
+            .activate_handoff(&certificate),
+        Ok(true)
+    );
+    assert_eq!(
+        sim.nodes
+            .get_mut(&first)
+            .unwrap()
+            .activate_handoff(&certificate),
+        Ok(false)
+    );
+    assert_eq!(sim.nodes[&second].config().version(), 0);
+    if activation_trace {
+        eprintln!(
+            "PLAIT_TLC_ACTIVATION_TRACE [event |-> \"first_active\", old |-> {{{}}}, removed |-> \"{target}\", signers |-> {{{}}}, active |-> {{\"{first}\"}}, firstVersion |-> {}, secondVersion |-> {}]",
+            trace_nodes(&BTreeSet::from([target, first, second])),
+            trace_nodes(certificate.signers()),
+            sim.nodes[&first].config().version(),
+            sim.nodes[&second].config().version(),
+        );
+    }
+
+    sim.deliver(
+        second,
+        first,
+        Message::HandoffRecovery(Box::new(Message::Recover {
+            id: pending,
+            ballot: Ballot::new(101, second),
+            config_version: 0,
+        })),
+    );
+    let replies = sim.nodes.get_mut(&first).unwrap().take_outbox().into_iter().filter(|out| {
+        out.to == second && matches!(out.message, Message::RecoverReply { id, state: Some(_), config_version: 0 } if id == pending)
+    }).count();
+    assert_eq!(replies, 1);
+    let old_message = Message::Commit {
+        id: outside,
+        value: Value {
+            command: publish(16),
+            attrs: Attrs::default(),
+            ballot: Ballot::zero(target),
+        },
+    };
+    // A surviving sender can still have an old announcement in flight.
+    sim.deliver(second, first, old_message.clone());
+    assert!(!sim.book(first).applied.contains(&outside));
+    let command = sim.propose(first, publish(20));
+    sim.pump();
+    let early_applied = successor
+        .iter()
+        .filter(|&&id| sim.book(id).applied.contains(&command))
+        .count();
+    assert_eq!(early_applied, 0);
+    if activation_trace {
+        eprintln!(
+            "PLAIT_TLC_ACTIVATION_TRACE [event |-> \"fenced\", oldReadReplies |-> {replies}, earlyApplied |-> {early_applied}, oldCommitsApplied |-> {}]",
+            usize::from(sim.book(first).applied.contains(&outside))
+        );
+    }
+    assert_eq!(
+        sim.nodes
+            .get_mut(&second)
+            .unwrap()
+            .activate_handoff(&certificate),
+        Ok(true)
+    );
+    if activation_trace {
+        eprintln!(
+            "PLAIT_TLC_ACTIVATION_TRACE [event |-> \"second_active\", active |-> {{{}}}, version |-> {}]",
+            trace_nodes(&successor),
+            sim.nodes[&second].config().version()
+        );
+    }
+    sim.tick_all(35);
+    sim.pump();
+    sim.assert_consistent(3);
+    let mut restarted =
+        Replica::<Book>::from_snapshot(first, sim.nodes[&first].snapshot(), sim.options.clone());
+    restarted.handle(second, old_message, sim.now);
+    assert!(!restarted.machine().applied.contains(&outside));
+    assert_eq!(restarted.machine().value, 20);
+    if activation_trace {
+        let applied = successor
+            .iter()
+            .filter(|&&id| sim.book(id).applied.contains(&command))
+            .copied()
+            .collect();
+        eprintln!(
+            "PLAIT_TLC_ACTIVATION_TRACE [event |-> \"committed\", applied |-> {{{}}}, version |-> {}, restartOldCommitsApplied |-> {}]",
+            trace_nodes(&applied),
+            sim.nodes[&first].config().version(),
+            usize::from(restarted.machine().applied.contains(&outside))
+        );
+    }
+}
+
+#[test]
+fn late_successor_replays_queued_decisions_and_discards_unchosen_work() {
+    let [removed, a, b, c, lagging] = [
+        node("unused-old-voter"),
+        node("cut-a"),
+        node("cut-b"),
+        node("cut-c"),
+        node("lagging-successor"),
+    ];
+    let mut sim = Sim::new(&[removed, a, b, c, lagging]);
+    sim.propose(
+        a,
+        Command::Membership(MembershipChange::StageRemove { node: removed }),
+    );
+    sim.pump();
+
+    // Only the survivor outside the old seal quorum stored this proposal.
+    let abandoned = sim.propose(lagging, publish(7));
+    sim.queue.clear();
+    sim.nodes.remove(&removed);
+    let quorum = [a, b, c];
+    let reports = quorum.map(|id| {
+        sim.nodes
+            .get_mut(&id)
+            .unwrap()
+            .seal_volatile_epoch(0)
+            .unwrap()
+    });
+    let config = sim.nodes[&a].config();
+    let cut = HandoffCut::from_reports(config, reports).unwrap();
+    assert!(!cut.instances().contains(&abandoned));
+    let plan = HandoffPlan::new(config, removed, cut).unwrap();
+    let ballot = Ballot::new(1, a);
+    let promises = quorum.map(|id| {
+        sim.nodes
+            .get_mut(&id)
+            .unwrap()
+            .prepare_handoff(0, ballot)
+            .unwrap()
+    });
+    let prepared = sim
+        .nodes
+        .get_mut(&a)
+        .unwrap()
+        .select_handoff(ballot, plan, promises)
+        .unwrap();
+    let votes = quorum.map(|id| {
+        sim.nodes
+            .get_mut(&id)
+            .unwrap()
+            .accept_handoff(&prepared)
+            .unwrap()
+    });
+    let chosen = prepared.certify(votes).unwrap();
+    let lagging_replica = sim.nodes.get_mut(&lagging).unwrap();
+    assert!(
+        lagging_replica
+            .seal_volatile_epoch(0)
+            .unwrap()
+            .instances
+            .contains(&abandoned)
+    );
+    for replica in sim.nodes.values_mut() {
+        replica.install_handoff(chosen.clone()).unwrap();
+    }
+    let receipts = quorum.map(|id| {
+        sim.nodes
+            .get_mut(&id)
+            .unwrap()
+            .mark_handoff_ready()
+            .unwrap()
+    });
+    let certificate = chosen.certify_successor(receipts).unwrap();
+    for id in quorum {
+        assert!(
+            sim.nodes
+                .get_mut(&id)
+                .unwrap()
+                .activate_handoff(&certificate)
+                .unwrap()
+        );
+    }
+    let already_committed = sim.propose(a, publish(5));
+    sim.pump();
+    assert!(
+        quorum
+            .iter()
+            .all(|&id| sim.book(id).applied.contains(&already_committed))
+    );
+    assert!(!sim.book(lagging).applied.contains(&already_committed));
+    let lagging_replica = sim.nodes.get_mut(&lagging).unwrap();
+    lagging_replica.mark_handoff_ready().unwrap();
+    assert!(lagging_replica.activate_handoff(&certificate).unwrap());
+    assert!(
+        lagging_replica
+            .machine()
+            .applied
+            .contains(&already_committed)
+    );
+    assert!(
+        !sim.nodes[&lagging]
+            .snapshot()
+            .records
+            .iter()
+            .any(|(id, _)| *id == abandoned)
+    );
+    let next = sim.propose(lagging, publish(8));
+    assert_eq!(next.counter, abandoned.counter + 1);
+    assert!(sim.queue.iter().any(|(_, _, message)| {
+        matches!(message, Message::PreAccept { id, attrs, config_version: 1, .. }
+            if *id == next && !attrs.deps.contains(&abandoned))
+    }));
+    sim.pump();
+    sim.assert_consistent(3);
 }
 
 #[test]
@@ -1364,7 +1588,15 @@ fn dependency_lookup_learns_a_decision_from_a_surviving_voter_in_the_previous_ep
         attrs: Attrs::new(2, BTreeSet::from([first])),
         ballot: Ballot::zero(survivor),
     };
-    current.handle(survivor, Message::Commit { id: second, value }, 2);
+    current.handle(
+        survivor,
+        Message::CommitInVersion {
+            id: second,
+            value,
+            config_version: 1,
+        },
+        2,
+    );
     assert!(current.machine().order.is_empty());
     current.tick(3);
     let probe =

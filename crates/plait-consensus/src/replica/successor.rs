@@ -1,14 +1,117 @@
 use std::collections::BTreeMap;
 
-use plait_core::{Key, Mode};
+use plait_core::{Key, Mode, NodeId};
 use sha2::{Digest, Sha256};
 
-use crate::handoff::{HandoffError, HandoffReady, hash_value};
-use crate::{InstanceId, Phase};
+use crate::handoff::{HandoffError, HandoffReady, SuccessorCertificate, hash_value};
+use crate::{AcceptorState, InstanceId, Message, Phase, Value};
 
 use super::{Replica, StateMachine};
 
 impl<S: StateMachine> Replica<S> {
+    /// Install a certified successor on a volatile voter with the same frozen history.
+    pub fn activate_handoff(
+        &mut self,
+        certificate: &SuccessorCertificate,
+    ) -> Result<bool, HandoffError> {
+        if self.delta.is_some() {
+            return Err(HandoffError::RestartableVoter);
+        }
+        if !certificate.successor().is_voter(self.id) {
+            return Err(HandoffError::NotSuccessorVoter(self.id));
+        }
+        let ready = self
+            .volatile_seal
+            .as_ref()
+            .and_then(|seal| seal.ready.as_ref())
+            .ok_or(HandoffError::LocalReadinessRequired)?;
+        if !certificate.matches(ready) {
+            return Err(HandoffError::MismatchedReadiness);
+        }
+        let version = self.config.version();
+        if version == certificate.successor().version() {
+            return Ok(false);
+        }
+        if !self.handoff_frozen()
+            || version.checked_add(1) != Some(certificate.successor().version())
+        {
+            return Err(HandoffError::ConfigurationChanged);
+        }
+
+        let queued = std::mem::take(
+            &mut self
+                .volatile_seal
+                .as_mut()
+                .expect("a frozen replica has a seal")
+                .successor_commits,
+        );
+        // The certified history covers every old decision. Uncommitted records
+        // outside the cut must not become dependencies of successor proposals.
+        self.records.retain(|id, _| self.executed.contains(id));
+        self.indexed.retain(|id| self.executed.contains(id));
+        self.record_index.retain(|_, ids| {
+            ids.retain(|id| self.executed.contains(id));
+            !ids.is_empty()
+        });
+        self.acceptor = AcceptorState::default();
+        self.outbox.clear();
+        self.config = certificate.successor().clone();
+        self.machine.reconcile_membership(&self.config);
+        let version = self.config.version();
+        for (id, value) in queued {
+            self.commit_value(id, value, version, self.clock_ms);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn defer_successor_commit(
+        &mut self,
+        from: NodeId,
+        id: InstanceId,
+        value: Value,
+        version: u64,
+    ) {
+        let Some(plan) = self.installed_handoff() else {
+            return;
+        };
+        if plan.version().checked_add(1) != Some(version)
+            || plan.removed_voter() == from
+            || !self.config.is_voter(from)
+        {
+            return;
+        }
+        let seal = self
+            .volatile_seal
+            .as_mut()
+            .expect("installed handoff has a seal");
+        seal.successor_commits.entry(id).or_insert(value);
+    }
+
+    pub(super) fn serve_previous_handoff_read(&mut self, from: NodeId, message: &Message) {
+        if !matches!(
+            message,
+            Message::Recover { .. } | Message::HandoffLookup { .. }
+        ) || !self.config.is_voter(from)
+        {
+            return;
+        }
+        let Some((id, version)) = message.handoff_recovery_scope(from) else {
+            return;
+        };
+        let Some(seal) = &self.volatile_seal else {
+            return;
+        };
+        if self.config.version() > version
+            && seal.ready.is_some()
+            && seal.chosen.as_ref().is_some_and(|chosen| {
+                chosen.plan().version() == version && chosen.plan().cut().instances().contains(&id)
+            })
+            && self.executed.contains(&id)
+        {
+            self.reply_with_decision(from, id);
+        }
+    }
+
     /// Freeze the recovered old history and issue a receipt for the successor.
     /// A sealed voter can still answer read-only lookups after this point.
     pub fn mark_handoff_ready(&mut self) -> Result<HandoffReady, HandoffError> {
@@ -101,11 +204,11 @@ impl<S: StateMachine> Replica<S> {
 
 #[cfg(test)]
 mod tests {
-    use plait_core::{ClusterConfig, Command, NodeId, ShardId, TensorId, TensorKey};
+    use plait_core::{ClusterConfig, Command, ShardId, TensorId, TensorKey};
 
     use crate::{Attrs, Ballot, Options, Replica, StateMachine, Value};
 
-    use super::InstanceId;
+    use super::{InstanceId, NodeId};
 
     #[derive(Default)]
     struct Sink;
@@ -142,6 +245,7 @@ mod tests {
                     attrs: Attrs::default(),
                     ballot: Ballot::zero(node),
                 },
+                0,
                 0,
             );
         }

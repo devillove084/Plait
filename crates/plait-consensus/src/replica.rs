@@ -24,6 +24,9 @@ use crate::types::{
 pub trait StateMachine: Send + Sync {
     fn apply(&mut self, instance: InstanceId, command: &Command);
 
+    /// Reconcile membership metadata after a certified handoff or snapshot install.
+    fn reconcile_membership(&mut self, _config: &ClusterConfig) {}
+
     /// Whether independent SCC batches may run concurrently. A state machine
     /// that returns true must implement `fork_batch`/`merge_batch` so the final
     /// state is the same as sequential execution in batch order.
@@ -380,13 +383,16 @@ impl<S: StateMachine> Replica<S> {
         let message = match message {
             Message::HandoffRecovery(message) => {
                 if !self.allows_handoff_message(from, &message) {
+                    self.serve_previous_handoff_read(from, &message);
                     return;
                 }
                 *message
             }
             Message::HandoffLookup { .. } | Message::HandoffHint { .. } => return,
             message if self.epoch_sealed() => match message {
-                Message::Commit { .. } | Message::RecoverReply { .. } => message,
+                Message::Commit { .. }
+                | Message::CommitInVersion { .. }
+                | Message::RecoverReply { .. } => message,
                 Message::Recover { ballot, .. } if ballot == Ballot::zero(from) => message,
                 _ => return,
             },
@@ -396,13 +402,18 @@ impl<S: StateMachine> Replica<S> {
             // Lagging voters may read the decisions they still need. No
             // message can change the history already acknowledged here.
             match message {
-                Message::Recover {
-                    id, config_version, ..
-                } if self.config.is_voter(from) => {
-                    self.on_recover(from, id, Ballot::zero(from), config_version);
+                Message::Recover { id, .. } if self.config.is_voter(from) => {
+                    self.reply_with_decision(from, id);
                 }
                 Message::HandoffLookup { id, config_version } => {
                     self.on_handoff_lookup(from, id, config_version);
+                }
+                Message::CommitInVersion {
+                    id,
+                    value,
+                    config_version,
+                } => {
+                    self.defer_successor_commit(from, id, value, config_version);
                 }
                 _ => {}
             }
@@ -483,7 +494,14 @@ impl<S: StateMachine> Replica<S> {
             } => {
                 self.on_try_preaccept_reply(from, id, attrs, ballot, state, config_version, now_ms)
             }
-            Message::Commit { id, value } => self.commit_value(id, value, now_ms),
+            Message::Commit { id, value } => self.on_commit(from, id, value, 0, now_ms),
+            Message::CommitInVersion {
+                id,
+                value,
+                config_version,
+            } => {
+                self.on_commit(from, id, value, config_version, now_ms);
+            }
             Message::Recover {
                 id,
                 ballot,
@@ -501,7 +519,7 @@ impl<S: StateMachine> Replica<S> {
                     && self.config.is_voter(from)
                     && self.needs_decision(id)
                 {
-                    self.learn_decision(id, state.as_ref(), now_ms);
+                    self.learn_decision(id, state.as_ref(), config_version, now_ms);
                 }
             }
             Message::RecoveryVote {
@@ -859,10 +877,7 @@ impl<S: StateMachine> Replica<S> {
             }
             self.send(
                 node,
-                Message::Commit {
-                    id,
-                    value: value.clone(),
-                },
+                Message::decision(id, value.clone(), self.config.version()),
             );
         }
     }
@@ -1120,7 +1135,7 @@ impl<S: StateMachine> Replica<S> {
         if let Some(state) = state {
             match state.phase {
                 Phase::Committed | Phase::Executed => {
-                    self.commit_value(id, state.value, now_ms);
+                    self.commit_value(id, state.value, config_version, now_ms);
                     return;
                 }
                 Phase::Accepted if matches!(active.phase, ActivePhase::PreAccept { .. }) => {
@@ -1173,7 +1188,7 @@ impl<S: StateMachine> Replica<S> {
         }
         let all_equal = replies.values().all(|attrs| attrs == &value.attrs);
         if all_equal {
-            self.commit_value(id, value.clone(), now_ms);
+            self.commit_value(id, value.clone(), active.config_version, now_ms);
         } else {
             let mut merged = Attrs {
                 seq: 1,
@@ -1384,7 +1399,7 @@ impl<S: StateMachine> Replica<S> {
             return;
         };
         if active.quorum.acked(&acks) {
-            self.commit_value(id, value, now_ms);
+            self.commit_value(id, value, active.config_version, now_ms);
         }
     }
 
@@ -1408,7 +1423,7 @@ impl<S: StateMachine> Replica<S> {
         if !active.quorum.is_voter(from) {
             return;
         }
-        if self.learn_decision(id, state.as_ref(), now_ms)
+        if self.learn_decision(id, state.as_ref(), config_version, now_ms)
             || !matches!(active.phase, ActivePhase::Accept { .. })
         {
             return;
@@ -1613,7 +1628,7 @@ impl<S: StateMachine> Replica<S> {
         if !active.quorum.is_voter(from) {
             return;
         }
-        if self.learn_decision(id, state.as_ref(), now_ms)
+        if self.learn_decision(id, state.as_ref(), config_version, now_ms)
             || !matches!(active.phase, ActivePhase::TryPreAccept { .. })
         {
             return;
@@ -1664,7 +1679,15 @@ impl<S: StateMachine> Replica<S> {
         self.begin_accept(id, value.command.clone(), merged, active.ballot, now_ms);
     }
 
-    fn commit_value(&mut self, id: InstanceId, value: Value, now_ms: u64) {
+    fn on_commit(&mut self, from: NodeId, id: InstanceId, value: Value, version: u64, now_ms: u64) {
+        if version == self.config.version() && self.config.is_member(from) {
+            self.commit_value(id, value, version, now_ms);
+        } else if version > self.config.version() {
+            self.defer_successor_commit(from, id, value, version);
+        }
+    }
+
+    fn commit_value(&mut self, id: InstanceId, value: Value, config_version: u64, now_ms: u64) {
         if let Some(record) = self.records.get(&id)
             && matches!(record.phase, Phase::Committed | Phase::Executed)
         {
@@ -1681,13 +1704,14 @@ impl<S: StateMachine> Replica<S> {
         if let Some(record) = self.record_mut(id) {
             record.value = value.clone();
             record.phase = Phase::Committed;
+            record.config_version = config_version;
             record.updated_ms = now_ms;
         } else {
             let record = Record {
                 value: value.clone(),
                 phase: Phase::Committed,
                 quorum: QuorumPolicy::majority(self.config.voters()),
-                config_version: self.config.version(),
+                config_version,
                 updated_ms: now_ms,
             };
             self.insert_record(id, record);
@@ -1700,7 +1724,9 @@ impl<S: StateMachine> Replica<S> {
             value.attrs.seq,
             &value.attrs.deps,
         );
-        self.broadcast_commit(id, &value);
+        if config_version == self.config.version() {
+            self.broadcast_commit(id, &value);
+        }
         self.execute_ready(now_ms);
     }
 
@@ -1928,6 +1954,7 @@ impl<S: StateMachine + Default> Replica<S> {
                 );
             }
         }
+        replica.machine.reconcile_membership(&replica.config);
         replica
     }
 }

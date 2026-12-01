@@ -19,17 +19,8 @@ impl<S: StateMachine> Replica<S> {
         ballot: Ballot,
         config_version: u64,
     ) {
-        let state = self.reply_state(id);
         if ballot == Ballot::zero(from) {
-            self.send(
-                from,
-                Message::RecoverReply {
-                    id,
-                    state: state
-                        .filter(|state| matches!(state.phase, Phase::Committed | Phase::Executed)),
-                    config_version: self.config.version(),
-                },
-            );
+            self.reply_with_decision(from, id);
             return;
         }
         if ballot.node != from
@@ -40,6 +31,7 @@ impl<S: StateMachine> Replica<S> {
         {
             return;
         }
+        let state = self.reply_state(id);
         let mut promised = ballot;
         if let Some(previous) = self.superseding_promise(id, ballot) {
             promised = previous;
@@ -109,19 +101,31 @@ impl<S: StateMachine> Replica<S> {
         self.begin_recovery(id, quorum, config_version, floor, now_ms);
     }
 
+    pub(super) fn reply_with_decision(&mut self, from: NodeId, id: InstanceId) {
+        let state = self
+            .reply_state(id)
+            .filter(|state| state.phase == Phase::Committed);
+        let config_version = if state.is_some() {
+            self.records[&id].config_version
+        } else {
+            self.config.version()
+        };
+        self.send(
+            from,
+            Message::RecoverReply {
+                id,
+                state,
+                config_version,
+            },
+        );
+    }
+
     pub(super) fn on_handoff_lookup(&mut self, from: NodeId, id: InstanceId, version: u64) {
         let Some(record) = self.records.get(&id) else {
             return;
         };
         if matches!(record.phase, Phase::Committed | Phase::Executed) {
-            self.send(
-                from,
-                Message::RecoverReply {
-                    id,
-                    state: self.reply_state(id),
-                    config_version: version,
-                },
-            );
+            self.reply_with_decision(from, id);
         } else if record.config_version == version {
             self.send(
                 from,
@@ -223,14 +227,16 @@ impl<S: StateMachine> Replica<S> {
         }
         let Some(active) = self.active.get(&id).cloned() else {
             if self.config.is_voter(from) && self.execution.is_unresolved(id) {
-                self.learn_decision(id, report.state.as_ref(), now_ms);
+                self.learn_decision(id, report.state.as_ref(), config_version, now_ms);
             }
             return;
         };
         if !active.quorum.is_voter(from) || config_version != active.config_version {
             return;
         }
-        if self.learn_decision(id, report.state.as_ref(), now_ms) || ballot != active.ballot {
+        if self.learn_decision(id, report.state.as_ref(), config_version, now_ms)
+            || ballot != active.ballot
+        {
             return;
         }
         let Some(Active {
@@ -266,6 +272,7 @@ impl<S: StateMachine> Replica<S> {
         &mut self,
         id: InstanceId,
         state: Option<&ValueState>,
+        config_version: u64,
         now_ms: u64,
     ) -> bool {
         let Some(state) = state else {
@@ -274,7 +281,7 @@ impl<S: StateMachine> Replica<S> {
         if !matches!(state.phase, Phase::Committed | Phase::Executed) {
             return false;
         }
-        self.commit_value(id, state.value.clone(), now_ms);
+        self.commit_value(id, state.value.clone(), config_version, now_ms);
         true
     }
 
@@ -303,7 +310,7 @@ impl<S: StateMachine> Replica<S> {
         for state in replies.values().filter_map(|report| report.state.as_ref()) {
             match state.phase {
                 Phase::Committed | Phase::Executed => {
-                    self.commit_value(id, state.value.clone(), now_ms);
+                    self.commit_value(id, state.value.clone(), active.config_version, now_ms);
                     return;
                 }
                 Phase::Accepted => accepted.push(&state.value),
@@ -415,10 +422,7 @@ impl<S: StateMachine> Replica<S> {
         {
             self.send(
                 from,
-                Message::Commit {
-                    id,
-                    value: state.value,
-                },
+                Message::decision(id, state.value, self.records[&id].config_version),
             );
         } else if let Some(conflicts) =
             self.validate_recovery(id, &value, quorum, config_version, now_ms)

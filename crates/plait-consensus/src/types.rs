@@ -179,6 +179,7 @@ pub enum Message {
         state: Option<ValueState>,
         config_version: u64,
     },
+    /// Original commitment frame, interpreted as configuration zero.
     Commit {
         id: InstanceId,
         value: Value,
@@ -193,6 +194,7 @@ pub enum Message {
     RecoverReply {
         id: InstanceId,
         state: Option<ValueState>,
+        /// The decision's configuration, or the responder's if no value was found.
         config_version: u64,
     },
     /// A prepare vote identifies the requested round. A greater promise rejects it.
@@ -228,9 +230,27 @@ pub enum Message {
         ballot: Ballot,
         config_version: u64,
     },
+    /// Announcement of a decision in a later configuration.
+    CommitInVersion {
+        id: InstanceId,
+        value: Value,
+        config_version: u64,
+    },
 }
 
 impl Message {
+    pub(crate) fn decision(id: InstanceId, value: Value, config_version: u64) -> Self {
+        if config_version == 0 {
+            Self::Commit { id, value }
+        } else {
+            Self::CommitInVersion {
+                id,
+                value,
+                config_version,
+            }
+        }
+    }
+
     pub(crate) fn handoff_recovery_scope(&self, from: NodeId) -> Option<(InstanceId, u64)> {
         match self {
             Self::Recover {

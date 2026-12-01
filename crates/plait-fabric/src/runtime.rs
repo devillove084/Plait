@@ -15,8 +15,8 @@ use plait_core::serving::{
     W4DrainStatus, WorkerDispatch, WorkerGrant,
 };
 use plait_core::{
-    AcceleratorKind, Command, ComputeTask, DeviceId, DeviceProfile, FuseKind, MembershipChange,
-    NodeId, OpId, OpSpec, TensorKey, TensorVersion, TensorView,
+    AcceleratorKind, ClusterConfig, Command, ComputeTask, DeviceId, DeviceProfile, FuseKind,
+    MembershipChange, NodeId, OpId, OpSpec, TensorKey, TensorVersion, TensorView,
 };
 
 use crate::serving::ServingState;
@@ -847,6 +847,17 @@ impl StateMachine for Runtime {
         self.apply_command(command);
     }
 
+    fn reconcile_membership(&mut self, config: &ClusterConfig) {
+        self.members.retain(|node, _| {
+            if config.is_member(*node) {
+                true
+            } else {
+                self.events.push(Event::MemberRemoved(*node));
+                false
+            }
+        });
+    }
+
     fn supports_parallel(&self) -> bool {
         true
     }
@@ -1241,6 +1252,43 @@ mod tests {
         );
         assert!(!runtime.members().contains_key(&new));
     }
+
+    #[test]
+    fn replay_reconciles_addresses_with_the_snapshot_membership() {
+        let local = node("local");
+        let departed = node("departed");
+        let joining = node("joining");
+        let options = plait_consensus::Options::default();
+        let mut replica = plait_consensus::Replica::new(
+            local,
+            ClusterConfig::bootstrap([local]),
+            Runtime::new(),
+            options.clone(),
+        );
+        for (node, addr) in [(departed, "127.0.0.1:9004"), (joining, "127.0.0.1:9005")] {
+            replica
+                .propose(
+                    Command::Membership(MembershipChange::StageAdd {
+                        node,
+                        addr: addr.into(),
+                    }),
+                    0,
+                )
+                .unwrap();
+        }
+        let mut snapshot = replica.snapshot();
+        for change in [
+            MembershipChange::CommitAdd { node: departed },
+            MembershipChange::StageRemove { node: departed },
+            MembershipChange::CommitRemove { node: departed },
+        ] {
+            snapshot.config.apply(&change).unwrap();
+        }
+        let restored = plait_consensus::Replica::<Runtime>::from_snapshot(local, snapshot, options);
+        assert!(!restored.machine().members().contains_key(&departed));
+        assert!(restored.machine().members().contains_key(&joining));
+    }
+
     #[test]
     fn fused_runtime_events_conform_to_unified_tla_actions() {
         let nodes = [node("a"), node("b"), node("c")];
