@@ -3,7 +3,9 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use super::PeerGroup;
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+use super::rdma;
+use super::{Link, PeerGroup};
 use crate::profile::{self, Timer};
 
 pub(super) fn write(mut stream: &TcpStream, header: &[u8], data: &[u8]) -> io::Result<()> {
@@ -62,6 +64,131 @@ pub(super) fn exchange_all<'a>(
         }
     }
     Ok(())
+}
+
+pub(super) fn exchange_links<'a>(
+    peers: impl Iterator<Item = (usize, &'a Link, &'a [u8], &'a mut [u8])>,
+    header: &[u8; 24],
+    timeout: Duration,
+    wire: &mut Timer,
+    trace: Option<&ShardTrace>,
+) -> io::Result<()> {
+    #[cfg(not(all(target_os = "linux", feature = "rdma")))]
+    return exchange_all(
+        peers.map(|(peer, link, send, receive)| (peer, &link.collective, send, receive)),
+        header,
+        timeout,
+        wire,
+        trace,
+    );
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    {
+        let (tcp, verbs) = wire.measure(|| {
+            let deadline = phase_deadline(timeout)?;
+            let mut tcp = Vec::new();
+            let mut verbs = Vec::new();
+            for (peer, link, outgoing, incoming) in peers {
+                let progress = Progress::new(trace.is_some());
+                if let Some(lane) = &link.rdma {
+                    verbs.push(RdmaTransfer {
+                        peer,
+                        lane,
+                        outgoing,
+                        incoming,
+                        progress,
+                        receive_posted: false,
+                    });
+                } else {
+                    tcp.push(Transfer {
+                        peer,
+                        stream: &link.collective,
+                        outgoing,
+                        incoming,
+                        progress,
+                    });
+                }
+            }
+            transfer_mixed(&mut tcp, &mut verbs, header, deadline)?;
+            Ok::<_, io::Error>((tcp, verbs))
+        })?;
+        if let Some(trace) = trace {
+            for transfer in &tcp {
+                trace.record(header, transfer.peer, &transfer.progress);
+            }
+            for transfer in &verbs {
+                trace.record(header, transfer.peer, &transfer.progress);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+struct RdmaTransfer<'a> {
+    peer: usize,
+    lane: &'a rdma::Lane,
+    outgoing: &'a [u8],
+    incoming: &'a mut [u8],
+    progress: Progress,
+    receive_posted: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+impl RdmaTransfer<'_> {
+    fn advance(&mut self, header: &[u8; 24]) -> io::Result<bool> {
+        self.lane.with_messages(|lane| {
+            let progress = &mut self.progress;
+            let was_sending = lane.sending();
+            lane.poll()?;
+            if was_sending
+                && !lane.sending()
+                && let Some(marks) = &mut progress.marks
+            {
+                marks.tx_last = Some(Instant::now());
+            }
+            if let Some(message) = lane.take_received() {
+                let (prefix, data) = message.split_at(rdma::HEADER_BYTES);
+                let (received_header, scope) = prefix.split_at(header.len());
+                if scope != self.lane.scope {
+                    return Err(io::Error::other("peer RDMA collective scope mismatch"));
+                }
+                check_header(self.peer, header, received_header.try_into().unwrap())?;
+                let end = progress.body_bytes + data.len();
+                self.incoming[progress.body_bytes..end].copy_from_slice(data);
+                progress.body_bytes = end;
+                progress.header_bytes = header.len();
+                self.receive_posted = false;
+                if let Some(marks) = &mut progress.marks {
+                    let now = Instant::now();
+                    marks.rx_header.get_or_insert(now);
+                    if !data.is_empty() {
+                        marks.rx_first.get_or_insert(now);
+                    }
+                    marks.rx_last = Some(now);
+                }
+            }
+            if progress.receiving(self.incoming.len()) && !self.receive_posted {
+                let remaining = self.incoming.len() - progress.body_bytes;
+                lane.post_receive(rdma::HEADER_BYTES + remaining.min(self.lane.chunk_bytes))?;
+                self.receive_posted = true;
+            }
+            if progress.sending(self.outgoing.len()) && !lane.sending() {
+                let start = progress.sent.saturating_sub(header.len());
+                let end = start + (self.outgoing.len() - start).min(self.lane.chunk_bytes);
+                let mut prefix = [0; rdma::HEADER_BYTES];
+                prefix[..header.len()].copy_from_slice(header);
+                prefix[header.len()..].copy_from_slice(&self.lane.scope);
+                lane.post_send(&prefix, &self.outgoing[start..end])?;
+                progress.sent = header.len() + end;
+                if start != end
+                    && let Some(marks) = &mut progress.marks
+                {
+                    marks.tx_first.get_or_insert_with(Instant::now);
+                }
+            }
+            Ok(lane.sending() || self.receive_posted)
+        })
+    }
 }
 
 pub(super) fn exchange_pair(
@@ -432,6 +559,54 @@ fn transfer_all(
             return Ok(());
         }
         wait_ready(&mut waiting, deadline)?;
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+fn transfer_mixed(
+    tcp: &mut [Transfer<'_>],
+    verbs: &mut [RdmaTransfer<'_>],
+    header: &[u8; 24],
+    deadline: Instant,
+) -> io::Result<()> {
+    if verbs.is_empty() {
+        return transfer_all(tcp, header, deadline);
+    }
+    let mut waiting = Vec::with_capacity(tcp.len());
+    let mut spins = 0;
+    loop {
+        let mut pending = false;
+        for transfer in verbs.iter_mut() {
+            pending |= transfer.advance(header)?;
+        }
+        waiting.clear();
+        for transfer in tcp.iter_mut() {
+            let events = transfer.progress(header)?;
+            if events != 0 {
+                waiting.push(libc::pollfd {
+                    fd: transfer.stream.as_raw_fd(),
+                    events,
+                    revents: 0,
+                });
+            }
+        }
+        if !pending {
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            wait_ready(&mut waiting, deadline)?;
+        } else if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer RDMA collective exchange",
+            ));
+        } else if spins == 64 {
+            std::thread::yield_now();
+            spins = 0;
+        } else {
+            std::hint::spin_loop();
+            spins += 1;
+        }
     }
 }
 

@@ -4,6 +4,32 @@ Plait separates **ordering** from **bulk movement**. Consensus commands carry
 tensor identities, offsets, small partials, and `RegionDescriptor`s. Large
 buffers stay in page-aligned registered memory.
 
+## NCCL-compatible peer collectives
+
+Build the Linux NCCL-compatible library with `cargo build -p plait-nccl
+--release --features rdma`. Add `rdma` to the `python` feature when building
+the Python extension. Build hosts need the rdma-core development libraries.
+Runtime workers need a verbs provider, an active port, and enough locked memory
+for two staging buffers per RDMA peer.
+
+Set `PLAIT_NCCL_PEER_RDMA=1` on every worker in a group. Set
+`PLAIT_NCCL_RDMA_DEVICE` to `name:port:gid_index` to select the local port
+and GID. For RoCE, select a GID for the interface that reaches the peer.
+`PLAIT_NCCL_RDMA_CHUNK_BYTES` sets the payload per work request and defaults
+to 256 KiB. Each pair uses the smaller advertised chunk size.
+
+Workers exchange queue-pair offers over the existing version-bound TCP links
+and verify the group digest over each candidate RDMA link. Both endpoints
+must pass this probe before the pair uses RDMA. The startup log reports the
+number of enabled collective links. A pair without a working RDMA route uses
+TCP, and a group can use both paths in one collective. A completion error,
+timeout, or descriptor mismatch during a collective fails that communicator.
+
+The peer path uses two-sided RC send and receive with registered host staging.
+The receiver validates the version scope and collective descriptor before
+consuming a chunk. Point-to-point and grouped send/receive traffic use the
+separate TCP lane.
+
 ## Why `rdma-io`
 
 The backend uses the community [`rdma-io`](https://github.com/youyuanwu/rust-rdma-io)
@@ -44,7 +70,7 @@ node, region, addr, offset, len, rkey, kind
 selects a range. Loopback uses the offset; verbs adds it to `addr` to form the
 remote virtual address. `rkey` authorizes the remote operation.
 
-## Data path
+## One-sided registered-memory operations
 
 1. `RdmaDevice::open_first` opens an active verbs device, allocates a PD,
    selects the active port and a usable GID index.

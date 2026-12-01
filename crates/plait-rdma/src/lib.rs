@@ -23,6 +23,9 @@ use rdma_io::wr::{QpType, SendFlags, SendWr, Sge, WrOpcode};
 use rdma_io_sys::ibverbs as ffi;
 use serde::{Deserialize, Serialize};
 
+mod messages;
+pub use messages::MessageLane;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
@@ -71,8 +74,21 @@ impl RdmaDevice {
     /// Open the first active verbs device. Returns `Ok(None)` when the host has
     /// no RDMA device (including an unconfigured Soft-RoCE host).
     pub fn open_first() -> io::Result<Option<Self>> {
+        Self::open(None)
+    }
+
+    /// Select a local verbs device, port, and GID index. GID indices are local
+    /// to the port and can differ across the endpoints of a connection.
+    pub fn open_selected(name: &str, port: u8, gid_index: u8) -> io::Result<Option<Self>> {
+        Self::open(Some((name, port, gid_index)))
+    }
+
+    fn open(selection: Option<(&str, u8, u8)>) -> io::Result<Option<Self>> {
         let devices = rdma_io::device::devices().map_err(io_error)?;
-        let Some(device) = devices.first() else {
+        let Some(device) = devices
+            .iter()
+            .find(|device| selection.is_none_or(|(name, _, _)| device.name() == name))
+        else {
             return Ok(None);
         };
         let name = device.name().to_owned();
@@ -81,6 +97,9 @@ impl RdmaDevice {
         let mut port = 0u8;
         let mut port_attr = None;
         for candidate in 1..=device_attr.phys_port_cnt {
+            if selection.is_some_and(|(_, port, _)| candidate != port) {
+                continue;
+            }
             let attr = ctx.query_port(candidate).map_err(io_error)?;
             if attr.state == ffi::IBV_PORT_ACTIVE {
                 port = candidate;
@@ -91,12 +110,32 @@ impl RdmaDevice {
         let Some(port_attr) = port_attr else {
             return Ok(None);
         };
-        let gid_index = choose_gid(
-            &ctx,
-            port,
-            port_attr.link_layer as u32,
-            port_attr.gid_tbl_len,
-        )?;
+        let gid_index = match selection {
+            Some((_, _, index)) if (index as i32) < port_attr.gid_tbl_len => {
+                let gid = ctx.query_gid(port, index as i32).map_err(io_error)?;
+                if port_attr.link_layer as u32 == ffi::IBV_LINK_LAYER_ETHERNET
+                    && unsafe { gid.raw } == [0; 16]
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "empty RoCE GID",
+                    ));
+                }
+                index as i32
+            }
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid RDMA GID index",
+                ));
+            }
+            None => choose_gid(
+                &ctx,
+                port,
+                port_attr.link_layer as u32,
+                port_attr.gid_tbl_len,
+            )?,
+        };
         let pd = ctx.alloc_pd().map_err(io_error)?;
         Ok(Some(Self {
             ctx,
@@ -117,21 +156,23 @@ impl RdmaDevice {
     }
 
     pub fn create_qp(&self) -> io::Result<RdmaQp> {
-        let cq = CompletionQueue::new(self.ctx.clone(), 128).map_err(io_error)?;
+        self.create_rc_qp(128, AccessFlags::REMOTE_WRITE | AccessFlags::REMOTE_READ)
+    }
+
+    fn create_rc_qp(&self, depth: u32, remote_access: AccessFlags) -> io::Result<RdmaQp> {
+        let cq = CompletionQueue::new(self.ctx.clone(), depth as i32).map_err(io_error)?;
         let init = QpInitAttr {
             qp_type: QpType::Rc,
-            max_send_wr: 128,
-            max_recv_wr: 128,
+            max_send_wr: depth,
+            max_recv_wr: depth,
             max_send_sge: 1,
             max_recv_sge: 1,
             max_inline_data: 0,
             sq_sig_all: false,
         };
         let qp = self.pd.create_qp(&cq, &cq, &init).map_err(io_error)?;
-        let access =
-            (AccessFlags::LOCAL_WRITE | AccessFlags::REMOTE_WRITE | AccessFlags::REMOTE_READ)
-                .bits();
-        qp.to_init(self.port, 0, access).map_err(io_error)?;
+        qp.to_init(self.port, 0, remote_access.bits())
+            .map_err(io_error)?;
         let port_attr = self.ctx.query_port(self.port).map_err(io_error)?;
         let gid = self
             .ctx
@@ -151,6 +192,7 @@ impl RdmaDevice {
             port: self.port,
             gid_index: self.gid_index,
             link_layer: self.link_layer,
+            active_mtu: port_attr.active_mtu,
         })
     }
 
@@ -209,6 +251,7 @@ pub struct RdmaQp {
     port: u8,
     gid_index: i32,
     link_layer: u8,
+    active_mtu: u32,
 }
 
 impl RdmaQp {
@@ -217,6 +260,22 @@ impl RdmaQp {
     }
 
     pub fn connect(&self, remote: Endpoint) -> io::Result<()> {
+        self.connect_route(remote, ffi::IBV_MTU_1024, 12)
+    }
+
+    fn connect_route(
+        &self,
+        remote: Endpoint,
+        remote_mtu: u32,
+        min_rnr_timer: u8,
+    ) -> io::Result<()> {
+        let path_mtu = self.active_mtu.min(remote_mtu);
+        if !(ffi::IBV_MTU_256..=ffi::IBV_MTU_4096).contains(&path_mtu) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid RDMA path MTU",
+            ));
+        }
         let ah_attr = if self.link_layer as u32 == ffi::IBV_LINK_LAYER_ETHERNET {
             let mut gid = ffi::ibv_gid::default();
             gid.raw = remote.gid;
@@ -242,11 +301,11 @@ impl RdmaQp {
         };
         let mut attr = ffi::ibv_qp_attr {
             qp_state: ffi::IBV_QPS_RTR,
-            path_mtu: ffi::IBV_MTU_1024,
+            path_mtu,
             dest_qp_num: remote.qpn,
             rq_psn: 0,
             max_dest_rd_atomic: 1,
-            min_rnr_timer: 12,
+            min_rnr_timer,
             ah_attr,
             ..Default::default()
         };

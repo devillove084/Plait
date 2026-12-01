@@ -452,6 +452,7 @@ dependencies = [
  "plait-collective",
  "plait-core",
  "plait-net",
+ "plait-rdma",
  "pyo3",
  "serde",
  "sha2",

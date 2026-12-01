@@ -30,6 +30,8 @@ pub(crate) use gpu::Buffers as DeviceBuffers;
 #[cfg(target_os = "linux")]
 mod local;
 mod rankless;
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+mod rdma;
 pub(crate) mod requests;
 #[cfg(feature = "control")]
 pub(crate) use rankless::ModelScopes;
@@ -50,6 +52,8 @@ pub struct Listener {
     replicated_egress_bytes: Option<u64>,
     local_shm: bool,
     local_ipc: bool,
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    rdma: Option<rdma::Options>,
     #[cfg(target_os = "linux")]
     local_ipc_bytes: usize,
     #[cfg(target_os = "linux")]
@@ -58,6 +62,8 @@ pub struct Listener {
 
 #[derive(Default)]
 struct LocalOptions {
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    rdma: Option<rdma::Options>,
     #[cfg(target_os = "linux")]
     shm: bool,
     #[cfg(target_os = "linux")]
@@ -105,6 +111,13 @@ impl Listener {
         socket.set_nonblocking(true)?;
         let local_ipc = cfg!(target_os = "linux")
             && std::env::var("PLAIT_NCCL_LOCAL_IPC").as_deref() == Ok("1");
+        #[cfg(not(all(target_os = "linux", feature = "rdma")))]
+        if std::env::var("PLAIT_NCCL_PEER_RDMA").as_deref() == Ok("1") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "PLAIT_NCCL_PEER_RDMA requires a Linux build with the rdma feature",
+            ));
+        }
         Ok(Self {
             socket,
             endpoint,
@@ -114,6 +127,8 @@ impl Listener {
             local_shm: cfg!(target_os = "linux")
                 && std::env::var("PLAIT_NCCL_LOCAL_SHM").as_deref() == Ok("1"),
             local_ipc,
+            #[cfg(all(target_os = "linux", feature = "rdma"))]
+            rdma: rdma::Options::from_env()?,
             #[cfg(target_os = "linux")]
             local_ipc_bytes: gpu::bank_bytes(local_ipc)?,
             #[cfg(target_os = "linux")]
@@ -194,6 +209,11 @@ impl Listener {
     }
 
     fn local_scope(&self, _addresses: impl Iterator<Item = SocketAddr>) -> LocalOptions {
+        let mut options = LocalOptions::default();
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        {
+            options.rdma = self.rdma.clone();
+        }
         #[cfg(target_os = "linux")]
         {
             let mut addresses = _addresses;
@@ -202,18 +222,23 @@ impl Listener {
                     .next()
                     .is_some_and(|first| addresses.all(|peer| peer.ip() == first.ip()))
             {
-                return LocalOptions {
-                    shm: self.local_shm,
-                    ipc: self.local_ipc,
-                    ipc_bytes: self.local_ipc_bytes,
-                    device: self.device.clone(),
-                };
+                options.shm = self.local_shm;
+                options.ipc = self.local_ipc;
+                options.ipc_bytes = self.local_ipc_bytes;
+                options.device = self.device.clone();
             }
         }
-        LocalOptions::default()
+        options
     }
 
     fn wire_digest(&self, mut manifest: [u8; 32]) -> [u8; 32] {
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        if self.rdma.is_some() {
+            let mut digest = Sha256::new();
+            digest.update(b"plait-peer-verbs-v1");
+            digest.update(manifest);
+            manifest = digest.finalize().into();
+        }
         if self.local_shm || self.local_ipc {
             let mut digest = Sha256::new();
             digest.update(b"plait-peer-local-v4");
@@ -299,6 +324,8 @@ impl Listener {
                         collective.set_nonblocking(true)?;
                         Some(Link {
                             collective,
+                            #[cfg(all(target_os = "linux", feature = "rdma"))]
+                            rdma: None,
                             direct_write: Mutex::new(None),
                             direct_read: Mutex::new(()),
                             direct,
@@ -459,6 +486,8 @@ fn greeting(manifest: &[u8; 32], source: usize, target: usize, lane: u8) -> [u8;
 
 struct Link {
     collective: TcpStream,
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    rdma: Option<rdma::Lane>,
     direct: TcpStream,
     direct_write: Mutex<Option<SyncSender<DirectMessage>>>,
     direct_read: Mutex<()>,
@@ -535,6 +564,8 @@ fn use_replicated_exchange(
 pub(crate) struct PeerGroup {
     slot: usize,
     links: Vec<Option<Link>>,
+    #[cfg(all(target_os = "linux", feature = "rdma"))]
+    has_rdma: bool,
     profile_group: u128,
     timeout: Duration,
     replicated_egress_bytes: Option<u64>,
@@ -601,9 +632,21 @@ impl PeerGroup {
             let arena = arena.filter(|_| use_local.shm || device_lane.is_some());
             (arena, device_lane)
         };
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        let (links, has_rdma) = {
+            let mut links = links;
+            let has_rdma = if let Some(options) = &use_local.rdma {
+                rdma::negotiate(&mut links, options, &manifest, timeout)?
+            } else {
+                false
+            };
+            (links, has_rdma)
+        };
         Ok(Arc::new(Self {
             slot,
             links,
+            #[cfg(all(target_os = "linux", feature = "rdma"))]
+            has_rdma,
             profile_group: u128::from_le_bytes(manifest[..16].try_into().unwrap()),
             timeout,
             replicated_egress_bytes,
@@ -700,6 +743,10 @@ impl PeerGroup {
         for link in self.links.iter().flatten() {
             let _ = link.collective.shutdown(Shutdown::Both);
             let _ = link.direct.shutdown(Shutdown::Both);
+            #[cfg(all(target_os = "linux", feature = "rdma"))]
+            if let Some(lane) = &link.rdma {
+                lane.abort();
+            }
         }
         #[cfg(feature = "control")]
         if let Some(watch) = self.grant_watch.get() {
@@ -753,14 +800,33 @@ impl PeerGroup {
         outgoing: &[u8],
         incoming: &mut [u8],
     ) -> io::Result<()> {
+        let link = self.link(peer);
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        if link.rdma.is_some() {
+            return frame::exchange_links(
+                std::iter::once((peer, link, outgoing, incoming)),
+                header,
+                self.timeout,
+                &mut Timer::new(false),
+                None,
+            );
+        }
         frame::exchange_pair(
             peer,
-            &self.link(peer).collective,
+            &link.collective,
             header,
             outgoing,
             incoming,
             self.timeout,
         )
+    }
+
+    fn use_tcp_pipeline(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "rdma"))]
+        if self.has_rdma {
+            return false;
+        }
+        true
     }
 
     #[cfg(test)]
@@ -1039,18 +1105,14 @@ impl PeerGroup {
             inputs[self.slot].copy_from_slice(input);
             let peers = self.links.iter().zip(&mut inputs).enumerate().filter_map(
                 |(peer, (link, received))| {
-                    Some((
-                        peer,
-                        &link.as_ref()?.collective,
-                        input,
-                        received.as_mut_slice(),
-                    ))
+                    Some((peer, link.as_ref()?, input, received.as_mut_slice()))
                 },
             );
-            frame::exchange_all(peers, &header, self.timeout, wire, None)?;
+            frame::exchange_links(peers, &header, self.timeout, wire, None)?;
             return Ok(fold.measure(|| collective.reduce(&inputs)));
         }
-        if (world == 2 || (world > 2 && bytes / world >= MIN_MULTI_PIPELINE_SHARD_BYTES))
+        if self.use_tcp_pipeline()
+            && (world == 2 || (world > 2 && bytes / world >= MIN_MULTI_PIPELINE_SHARD_BYTES))
             && matches!(
                 collective,
                 Collective::AllReduce(DataType::Float16 | DataType::Bfloat16, ReduceOp::Sum)
@@ -1229,12 +1291,12 @@ impl PeerGroup {
             .filter_map(|(peer, (link, received))| {
                 Some((
                     peer,
-                    &link.as_ref()?.collective,
+                    link.as_ref()?,
                     &input[ranges[peer].clone()],
                     received.as_mut_slice(),
                 ))
             });
-        frame::exchange_all(peers, header, self.timeout, wire, trace)?;
+        frame::exchange_links(peers, header, self.timeout, wire, trace)?;
         Ok(contributions)
     }
 
@@ -1256,13 +1318,13 @@ impl PeerGroup {
                     let (shard, rest) = std::mem::take(&mut output).split_at_mut(bytes);
                     output = rest;
                     if let Some(link) = link {
-                        Some((peer, &link.collective, input, shard))
+                        Some((peer, link, input, shard))
                     } else {
                         shard.copy_from_slice(input);
                         None
                     }
                 });
-        frame::exchange_all(peers, header, self.timeout, wire, trace)
+        frame::exchange_links(peers, header, self.timeout, wire, trace)
     }
 
     pub fn send(self: &Arc<Self>, peer: usize, dtype: DataType, input: Vec<u8>) -> io::Result<()> {

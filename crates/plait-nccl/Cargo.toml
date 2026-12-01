@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 default = []
 control = ["dep:plait-net", "dep:tokio"]
 python = ["pyo3", "control"]
+rdma = ["dep:plait-rdma"]
 
 [dependencies]
 bincode.workspace = true
@@ -28,6 +29,9 @@ libloading = "0.8"
 serde.workspace = true
 sha2.workspace = true
 pyo3 = { version = "0.23", optional = true, features = ["extension-module"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+plait-rdma = { workspace = true, optional = true }
 
 [package.metadata.maturin]
 name = "plait_nccl"
