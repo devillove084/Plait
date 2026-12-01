@@ -145,6 +145,13 @@ pub enum HandoffMessage {
     Probe {
         version: u64,
     },
+    EpochStatus {
+        version: u64,
+    },
+    Retired {
+        chosen: ChosenHandoff,
+        certificate: SuccessorCertificate,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -23,5 +23,7 @@ ProcessHandoff ==
        ELSE /\ Trace[3].newVoters = Trace[1].oldVoters - 1
             /\ Trace[3].active > Trace[3].newVoters \div 2
     /\ IF step < 4 THEN TRUE
-       ELSE Trace[4].matching = Trace[3].active
+       ELSE /\ Trace[4].matching = Trace[3].active
+            /\ Trace[4].retiredExited = 1
+            /\ Trace[4].restartRefused = 1
 ====

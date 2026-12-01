@@ -624,6 +624,21 @@ async fn durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts()
                 .is_ok_and(|view| view.values == Some(vec![4.0]))
         );
     }
+    // The removed process has never applied the staged intent. It discovers
+    // the active handoff at startup and persists its own terminal fence.
+    children[2] = launch(2, false);
+    let retired = tokio::time::timeout(Duration::from_secs(10), children[2].wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(retired.success());
+    assert!(plait_net::probe_voter(addrs[2]).await.is_err());
+    children[2] = launch(2, false);
+    let denied = tokio::time::timeout(Duration::from_secs(10), children[2].wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!denied.success());
     if trace {
         let mut matching = 0;
         for voter in [first, second] {
@@ -631,7 +646,9 @@ async fn durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts()
             matching += usize::from(view.values == Some(vec![4.0]));
         }
         eprintln!(
-            "PLAIT_TLC_TCP_HANDOFF_TRACE [event |-> \"successor_decided\", matching |-> {matching}]"
+            "PLAIT_TLC_TCP_HANDOFF_TRACE [event |-> \"successor_decided\", matching |-> {matching}, retiredExited |-> {}, restartRefused |-> {}]",
+            usize::from(retired.success()),
+            usize::from(!denied.success())
         );
     }
     for child in &mut children[..2] {

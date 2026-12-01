@@ -14,7 +14,14 @@ pub(super) struct Driver {
     ready: BTreeMap<NodeId, HandoffReady>,
     activation: Option<SuccessorCertificate>,
     next_poll: u64,
+    resume: Option<ResumeCheck>,
     pub(super) outbox: Vec<(NodeId, HandoffMessage)>,
+}
+
+struct ResumeCheck {
+    version: u64,
+    confirmed: BTreeSet<NodeId>,
+    next_probe: u64,
 }
 
 struct Election {
@@ -39,6 +46,17 @@ impl Election {
 }
 
 impl Driver {
+    pub(super) fn resumed(version: u64, local: NodeId) -> Self {
+        Self {
+            resume: Some(ResumeCheck {
+                version,
+                confirmed: BTreeSet::from([local]),
+                next_probe: 0,
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn begin(
         &mut self,
         replica: &mut Replica<Runtime>,
@@ -97,6 +115,12 @@ impl Driver {
         retry: u64,
     ) {
         let version = replica.config().version();
+        if let HandoffMessage::Probe { version: requested } = message {
+            if from != replica.id() && replica.config().is_voter(replica.id()) {
+                self.answer_probe(replica, from, requested);
+            }
+            return;
+        }
         if !replica.config().is_voter(from)
             || !replica.config().is_voter(replica.id())
             || from == replica.id()
@@ -104,6 +128,13 @@ impl Driver {
             return;
         }
         match message {
+            HandoffMessage::EpochStatus { version: confirmed } if confirmed == version => {
+                if let Some(check) = &mut self.resume
+                    && check.version == version
+                {
+                    check.confirmed.insert(from);
+                }
+            }
             HandoffMessage::Prepare {
                 version: old,
                 removed,
@@ -207,12 +238,12 @@ impl Driver {
             {
                 self.activation = Some(certificate);
             }
-            HandoffMessage::Probe { version } => self.send_evidence(replica, from, version),
             _ => {}
         }
     }
 
     pub(super) fn tick(&mut self, replica: &mut Replica<Runtime>, now: u64, retry: u64) {
+        self.probe_after_resume(replica, now, retry);
         let Some(state) = replica.handoff_evidence() else {
             return;
         };
@@ -267,6 +298,53 @@ impl Driver {
             for voter in targets {
                 self.outbox.push((voter, HandoffMessage::Probe { version }));
             }
+        }
+    }
+
+    fn probe_after_resume(&mut self, replica: &Replica<Runtime>, now: u64, retry: u64) {
+        let Some(check) = &mut self.resume else {
+            return;
+        };
+        let config = replica.config();
+        if check.version != config.version()
+            || !config.is_voter(replica.id())
+            || QuorumPolicy::majority(config.voters()).acked(&check.confirmed)
+        {
+            self.resume = None;
+        } else if now >= check.next_probe {
+            check.next_probe = now.saturating_add(retry);
+            for voter in config.voters().difference(&check.confirmed) {
+                self.outbox.push((
+                    *voter,
+                    HandoffMessage::Probe {
+                        version: check.version,
+                    },
+                ));
+            }
+        }
+    }
+
+    fn answer_probe(&mut self, replica: &Replica<Runtime>, from: NodeId, version: u64) {
+        let config = replica.config();
+        if config.is_voter(from) {
+            if version == config.version() {
+                self.outbox
+                    .push((from, HandoffMessage::EpochStatus { version }));
+            }
+            self.send_evidence(replica, from, version);
+        } else if let Some(state) = replica.handoff_evidence()
+            && state.report().config_version == version
+            && let (Some(chosen), Some(certificate)) = (state.chosen(), state.activation())
+            && chosen.plan().removed_voter() == from
+            && certificate.successor().is_voter(replica.id())
+        {
+            self.outbox.push((
+                from,
+                HandoffMessage::Retired {
+                    chosen: chosen.clone(),
+                    certificate: certificate.clone(),
+                },
+            ));
         }
     }
 

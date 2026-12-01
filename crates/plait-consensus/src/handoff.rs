@@ -101,15 +101,21 @@ impl HandoffPlan {
     }
 
     pub fn validate(&self, config: &ClusterConfig) -> Result<(), HandoffError> {
+        self.validate_epoch(config)?;
+        if !config.staged_remove().contains(&self.remove) {
+            return Err(HandoffError::NoRemovalIntent);
+        }
+        Ok(())
+    }
+
+    fn validate_epoch(&self, config: &ClusterConfig) -> Result<(), HandoffError> {
         if self.version() != config.version()
             || &self.cut.voters != config.voters()
+            || !config.is_voter(self.remove)
             || !self.cut.signers.is_subset(config.voters())
             || !QuorumPolicy::majority(config.voters()).acked(&self.cut.signers)
         {
             return Err(HandoffError::ConfigurationChanged);
-        }
-        if !config.staged_remove().contains(&self.remove) {
-            return Err(HandoffError::NoRemovalIntent);
         }
         Ok(())
     }
@@ -205,12 +211,41 @@ impl ChosenHandoff {
 
     pub fn validate(&self, config: &ClusterConfig) -> Result<(), HandoffError> {
         self.plan.validate(config)?;
+        self.validate_signers(config)
+    }
+
+    fn validate_signers(&self, config: &ClusterConfig) -> Result<(), HandoffError> {
         if !self.signers.is_subset(config.voters())
             || !QuorumPolicy::majority(config.voters()).acked(&self.signers)
         {
             return Err(HandoffError::MissingMajority);
         }
         Ok(())
+    }
+
+    /// Check a retirement notice against the recipient's old voter set.
+    /// A partitioned voter may have missed the staged intent and its history.
+    pub fn certifies_retirement(
+        &self,
+        config: &ClusterConfig,
+        retired: NodeId,
+        witness: NodeId,
+        certificate: &SuccessorCertificate,
+    ) -> bool {
+        if self.plan.removed_voter() != retired
+            || self.plan.validate_epoch(config).is_err()
+            || self.validate_signers(config).is_err()
+            || self.plan.digest().ok() != Some(certificate.plan)
+            || config.version().checked_add(1) != Some(certificate.successor().version())
+            || !certificate.successor().is_voter(witness)
+            || certificate.successor().is_member(retired)
+            || !certificate.has_quorum()
+        {
+            return false;
+        }
+        let mut expected = config.voters().clone();
+        expected.remove(&retired);
+        certificate.successor().voters() == &expected
     }
 
     /// Confirm one identical, frozen history on a majority of successor voters.

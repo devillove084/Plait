@@ -17,7 +17,7 @@ use plait_core::{
     DeviceProfile, FuseKind, NodeId, OpId, OpSpec, ShardId, TensorId, TensorKey,
 };
 use plait_fabric::Runtime;
-use plait_net::{TcpTransport, Wire};
+use plait_net::{HandoffMessage, TcpTransport, Wire};
 use serde::{Deserialize, Serialize};
 
 mod execution_host;
@@ -85,6 +85,7 @@ impl RunningNode {
         let journal = storage
             .map(|mode| Journal::open(mode, config.id))
             .transpose()?;
+        let resumed = journal.as_ref().is_some_and(|(_, saved)| saved.is_some());
         let (replica, journal) = if let Some((mut journal, saved)) = journal {
             let mut replica = if let Some(saved) = saved {
                 let image = saved.image;
@@ -130,7 +131,7 @@ impl RunningNode {
             peers.insert(join.node, join.addr.clone());
         }
         let transport = TcpTransport::bind(config.id, &config.listen, peers).await?;
-        Ok(Self::spawn(config, transport, replica, journal))
+        Ok(Self::spawn(config, transport, replica, journal, resumed))
     }
 
     fn bootstrap_replica(config: &NodeConfig) -> io::Result<Replica<Runtime>> {
@@ -155,7 +156,7 @@ impl RunningNode {
         cluster: ClusterConfig,
     ) -> io::Result<Self> {
         let replica = Replica::new(config.id, cluster, Runtime::new(), config.options.clone());
-        Ok(Self::spawn(config, transport, replica, None))
+        Ok(Self::spawn(config, transport, replica, None, false))
     }
 
     fn spawn(
@@ -163,9 +164,15 @@ impl RunningNode {
         transport: TcpTransport,
         replica: Replica<Runtime>,
         journal: Option<Journal>,
+        resumed: bool,
     ) -> Self {
         let id = config.id;
         let addr = transport.local_addr().to_owned();
+        let voter_handoff = if resumed {
+            voter_handoff::Driver::resumed(replica.config().version(), id)
+        } else {
+            voter_handoff::Driver::default()
+        };
         transport.advertise_voter(config.join.is_none() && replica.config().is_voter(id));
         let stop = Arc::new(Notify::new());
         let task_stop = stop.clone();
@@ -188,7 +195,8 @@ impl RunningNode {
             last_ready: 0,
             started: Instant::now(),
             observations: BTreeMap::new(),
-            voter_handoff: voter_handoff::Driver::default(),
+            voter_handoff,
+            retired: false,
             execution_hosts: execution_host::HostWatch::default(),
             next_hosted_pd_scan: 0,
         };
@@ -244,6 +252,7 @@ struct NodeState {
     started: Instant,
     observations: BTreeMap<(NodeId, u64), PendingObservation>,
     voter_handoff: voter_handoff::Driver,
+    retired: bool,
     execution_hosts: execution_host::HostWatch,
     next_hosted_pd_scan: u64,
 }
@@ -279,6 +288,9 @@ impl NodeState {
                 Event::Incoming(Some((from, wire))) => {
                     let now = self.now();
                     self.handle(from, wire, now).await?;
+                    if self.retired {
+                        break;
+                    }
                     self.persist()?;
                     self.advertise_voter();
                     self.reply_to_observations().await;
@@ -387,13 +399,37 @@ impl NodeState {
             }
             Wire::VoterHandoff(message) => {
                 if self.joined && self.journal.is_some() {
-                    self.voter_handoff.receive(
-                        &mut self.replica,
-                        from,
-                        *message,
-                        now,
-                        self.options.retry_ms.max(10),
-                    );
+                    match *message {
+                        HandoffMessage::Retired {
+                            chosen,
+                            certificate,
+                        } if chosen.certifies_retirement(
+                            self.replica.config(),
+                            self.id,
+                            from,
+                            &certificate,
+                        ) =>
+                        {
+                            self.journal.as_mut().expect("journaled voter").retire(
+                                self.replica.config().version(),
+                                certificate.successor().version(),
+                            )?;
+                            self.transport.advertise_voter(false);
+                            self.retired = true;
+                            eprintln!(
+                                "{}: voter retired by configuration {}",
+                                self.id,
+                                certificate.successor().version()
+                            );
+                        }
+                        message => self.voter_handoff.receive(
+                            &mut self.replica,
+                            from,
+                            message,
+                            now,
+                            self.options.retry_ms.max(10),
+                        ),
+                    }
                 }
             }
             Wire::JoinRequest { node, addr } => {

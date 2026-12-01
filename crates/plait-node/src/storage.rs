@@ -56,6 +56,10 @@ enum Frame {
         checkpoint: Checkpoint,
         handoff: Box<HandoffState>,
     },
+    Retired {
+        old_version: u64,
+        successor_version: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,6 +133,18 @@ impl Journal {
 
     pub fn record<S: StateMachine>(&mut self, replica: &mut Replica<S>) -> io::Result<()> {
         self.record_with_compaction_threshold(replica, COMPACT_GROWTH_BYTES)
+    }
+
+    /// Publish the terminal fence before this voter exits.
+    pub fn retire(&mut self, old_version: u64, successor_version: u64) -> io::Result<()> {
+        if old_version.checked_add(1) != Some(successor_version) {
+            return Err(invalid("invalid retirement epoch"));
+        }
+        self.append(&Frame::Retired {
+            old_version,
+            successor_version,
+        })?;
+        Ok(())
     }
 
     fn record_with_compaction_threshold<S: StateMachine>(
@@ -317,6 +333,22 @@ impl Journal {
                         self.id,
                     )?);
                     self.image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
+                }
+                Frame::Retired {
+                    old_version,
+                    successor_version,
+                } => {
+                    if replay.as_ref().is_none_or(|state| {
+                        state.image.snapshot.config.version() != old_version
+                            || !state.image.snapshot.config.is_voter(self.id)
+                    }) || old_version.checked_add(1) != Some(successor_version)
+                    {
+                        return Err(invalid("retirement does not match the saved electorate"));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("voter retired by configuration {successor_version}"),
+                    ));
                 }
             }
             offset += HEADER_BYTES + length + CHECKSUM_BYTES;
