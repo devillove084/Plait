@@ -389,6 +389,7 @@ pub struct PeerSumKernel {
     context: Arc<CudaContext>,
     module: sys::CUmodule,
     functions: [sys::CUfunction; 3],
+    bf16_packed: sys::CUfunction,
 }
 
 #[derive(Clone, Copy)]
@@ -423,6 +424,7 @@ impl PeerSumKernel {
                 context,
                 module,
                 functions: [std::ptr::null_mut(); 3],
+                bf16_packed: std::ptr::null_mut(),
             };
             let names = [
                 c"plait_peer_sum_f32",
@@ -435,6 +437,16 @@ impl PeerSumKernel {
                     "cuModuleGetFunction peer sum",
                 )?;
             }
+            check(
+                unsafe {
+                    sys::cuModuleGetFunction(
+                        &mut kernel.bf16_packed,
+                        module,
+                        c"plait_peer_sum_bf16_packed".as_ptr(),
+                    )
+                },
+                "cuModuleGetFunction packed BF16 peer sum",
+            )?;
             Ok(kernel)
         }
     }
@@ -468,13 +480,22 @@ impl PeerSumKernel {
             PeerSumType::Float16 => 1,
             PeerSumType::Bfloat16 => 2,
         };
+        let (function, elements, block) = if matches!(dtype, PeerSumType::Bfloat16)
+            && count >= 16 * 1024
+            && output.is_multiple_of(8)
+            && inputs.iter().all(|input| input.is_multiple_of(8))
+        {
+            (self.bf16_packed, (count as u32).div_ceil(4), 128)
+        } else {
+            (self.functions[index], count as u32, 256)
+        };
         let result = unsafe {
             sys::cuLaunchKernel(
-                self.functions[index],
-                (count as u32).div_ceil(256),
+                function,
+                elements.div_ceil(block),
                 1,
                 1,
-                256,
+                block,
                 1,
                 1,
                 0,

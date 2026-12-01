@@ -324,16 +324,20 @@ __device__ inline float plait_read(__half value) { return __half2float(value); }
 __device__ inline float plait_read(__nv_bfloat16 value) { return __bfloat162float(value); }
 
 template <typename T>
-__device__ void plait_peer_sum(T* output, PlaitPeerInputs inputs, int peers, int elements) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= elements) {
-        return;
-    }
+__device__ void plait_peer_sum_element(T* output, PlaitPeerInputs inputs, int peers, int i) {
     float sum = plait_read(static_cast<const T*>(inputs.ptrs[0])[i]);
     for (int slot = 1; slot < peers; ++slot) {
         sum += plait_read(static_cast<const T*>(inputs.ptrs[slot])[i]);
     }
     output[i] = static_cast<T>(sum);
+}
+
+template <typename T>
+__device__ void plait_peer_sum(T* output, PlaitPeerInputs inputs, int peers, int elements) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < elements) {
+        plait_peer_sum_element(output, inputs, peers, i);
+    }
 }
 
 extern "C" __global__ void plait_peer_sum_f32(
@@ -352,4 +356,45 @@ extern "C" __global__ void plait_peer_sum_bf16(
     __nv_bfloat16* output, PlaitPeerInputs inputs, int peers, int elements)
 {
     plait_peer_sum(output, inputs, peers, elements);
+}
+
+__device__ inline float plait_unpack_bf16(unsigned int bits) {
+    return __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(bits)));
+}
+
+__device__ inline unsigned int plait_pack_bf16(float low, float high) {
+    return static_cast<unsigned int>(__bfloat16_as_ushort(__float2bfloat16_rn(low))) |
+           (static_cast<unsigned int>(__bfloat16_as_ushort(__float2bfloat16_rn(high))) << 16);
+}
+
+extern "C" __global__ void plait_peer_sum_bf16_packed(
+    __nv_bfloat16* output, PlaitPeerInputs inputs, int peers, int elements)
+{
+    int pack = blockIdx.x * blockDim.x + threadIdx.x;
+    int first = pack * 4;
+    if (first >= elements) {
+        return;
+    }
+    if (elements - first < 4) {
+        for (int i = first; i < elements; ++i) {
+            plait_peer_sum_element(output, inputs, peers, i);
+        }
+        return;
+    }
+    // The launcher verifies 8-byte alignment. Keep each element's additions
+    // in slot order and write only after consuming all inputs for this pack.
+    uint2 initial = static_cast<const uint2*>(inputs.ptrs[0])[pack];
+    float sum0 = plait_unpack_bf16(initial.x);
+    float sum1 = plait_unpack_bf16(initial.x >> 16);
+    float sum2 = plait_unpack_bf16(initial.y);
+    float sum3 = plait_unpack_bf16(initial.y >> 16);
+    for (int slot = 1; slot < peers; ++slot) {
+        uint2 value = static_cast<const uint2*>(inputs.ptrs[slot])[pack];
+        sum0 += plait_unpack_bf16(value.x);
+        sum1 += plait_unpack_bf16(value.x >> 16);
+        sum2 += plait_unpack_bf16(value.y);
+        sum3 += plait_unpack_bf16(value.y >> 16);
+    }
+    reinterpret_cast<uint2*>(output)[pack] = make_uint2(
+        plait_pack_bf16(sum0, sum1), plait_pack_bf16(sum2, sum3));
 }

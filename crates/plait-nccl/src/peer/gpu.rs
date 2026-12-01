@@ -18,6 +18,7 @@ use crate::BackendError;
 pub(super) const REPLICATED_BYTES: usize = 256 * 1024;
 const MAX_BANK_BYTES: usize = 64 * 1024 * 1024;
 const ALIGNMENT: usize = 64 * 1024;
+const SHARD_ALIGNMENT: usize = 256;
 
 pub(super) fn bank_bytes(enabled: bool) -> io::Result<usize> {
     let configured = if enabled {
@@ -41,6 +42,17 @@ pub(super) fn bank_bytes(enabled: bool) -> io::Result<usize> {
             )
         })
 }
+
+/// Assign whole transfer units to owners. Only the final unit can be partial.
+pub(super) fn shard_ranges(bytes: usize, peers: usize) -> Vec<Range<usize>> {
+    let padded = bytes.next_multiple_of(SHARD_ALIGNMENT);
+    let mut ranges = super::shard_ranges(padded, SHARD_ALIGNMENT, peers);
+    for range in &mut ranges {
+        *range = range.start.min(bytes)..range.end.min(bytes);
+    }
+    ranges
+}
+
 const MAX_PEERS: usize = 8;
 const TOKEN_BYTES: usize = 16;
 const MODE_OFFSET: usize = 2 * TOKEN_BYTES;
@@ -317,15 +329,56 @@ impl Lane {
         // copies before waiting for the caller stream, including on failure
         // after earlier copies were queued.
         let copied = shards.iter().enumerate().try_for_each(|(peer, shard)| {
-            self.backend.copy(
-                buffers.output + shard.start as u64,
-                self.address(peer, bank, shard.start),
-                shard.len(),
-                buffers.stream,
-            )
+            let aligned_end = shard.end - shard.len() % SHARD_ALIGNMENT;
+            [shard.start..aligned_end, aligned_end..shard.end]
+                .into_iter()
+                .filter(|range| !range.is_empty())
+                .try_for_each(|range| {
+                    self.backend.copy(
+                        buffers.output + range.start as u64,
+                        self.address(peer, bank, range.start),
+                        range.len(),
+                        buffers.stream,
+                    )
+                })
         });
         let completed = self.backend.wait(buffers.stream);
         copied.and(completed)
+    }
+}
+
+#[cfg(test)]
+mod shard_tests {
+    use super::*;
+
+    #[test]
+    fn device_shards_partition_bytes_with_at_most_one_partial_unit() {
+        for peers in [2, 3, 4, 8] {
+            for bytes in [
+                0,
+                2,
+                254,
+                256,
+                256 * peers,
+                256 * peers + 6,
+                10 * 1024 * 1024 + 6,
+            ] {
+                let ranges = shard_ranges(bytes, peers);
+                let mut end = 0;
+                for range in ranges {
+                    assert_eq!(range.start, end);
+                    assert!(range.end <= bytes);
+                    if !range.is_empty() {
+                        assert!(range.start.is_multiple_of(SHARD_ALIGNMENT));
+                    }
+                    if range.end != bytes {
+                        assert!(range.end.is_multiple_of(SHARD_ALIGNMENT));
+                    }
+                    end = range.end;
+                }
+                assert_eq!(end, bytes);
+            }
+        }
     }
 }
 

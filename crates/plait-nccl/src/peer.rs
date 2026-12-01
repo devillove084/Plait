@@ -246,6 +246,7 @@ impl Listener {
             #[cfg(target_os = "linux")]
             if self.local_ipc {
                 digest.update((self.local_ipc_bytes as u64).to_le_bytes());
+                digest.update(b"aligned-device-shards-v1");
             }
             digest.update(manifest);
             manifest = digest.finalize().into();
@@ -1020,7 +1021,7 @@ impl PeerGroup {
                             .measure(|| lane.fold(bank, dtype, count, buffers))
                             .map_err(io::Error::other)?;
                     } else {
-                        let ranges = shard_ranges(bytes, width, self.world());
+                        let ranges = gpu::shard_ranges(bytes, self.world());
                         let shard = &ranges[self.slot];
                         phases
                             .fold
