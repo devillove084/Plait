@@ -390,6 +390,7 @@ pub struct PeerSumKernel {
     module: sys::CUmodule,
     functions: [sys::CUfunction; 3],
     bf16_packed: sys::CUfunction,
+    bf16_four: sys::CUfunction,
 }
 
 #[derive(Clone, Copy)]
@@ -425,6 +426,7 @@ impl PeerSumKernel {
                 module,
                 functions: [std::ptr::null_mut(); 3],
                 bf16_packed: std::ptr::null_mut(),
+                bf16_four: std::ptr::null_mut(),
             };
             let names = [
                 c"plait_peer_sum_f32",
@@ -446,6 +448,16 @@ impl PeerSumKernel {
                     )
                 },
                 "cuModuleGetFunction packed BF16 peer sum",
+            )?;
+            check(
+                unsafe {
+                    sys::cuModuleGetFunction(
+                        &mut kernel.bf16_four,
+                        module,
+                        c"plait_peer_sum_bf16_four".as_ptr(),
+                    )
+                },
+                "cuModuleGetFunction four-peer BF16 sum",
             )?;
             Ok(kernel)
         }
@@ -480,12 +492,19 @@ impl PeerSumKernel {
             PeerSumType::Float16 => 1,
             PeerSumType::Bfloat16 => 2,
         };
+        let alignment_bits = inputs
+            .iter()
+            .copied()
+            .fold(output, |mask, pointer| mask | pointer);
         let (function, elements, block) = if matches!(dtype, PeerSumType::Bfloat16)
             && count >= 16 * 1024
-            && output.is_multiple_of(8)
-            && inputs.iter().all(|input| input.is_multiple_of(8))
+            && alignment_bits.is_multiple_of(8)
         {
-            (self.bf16_packed, (count as u32).div_ceil(4), 128)
+            if inputs.len() == 4 && alignment_bits.is_multiple_of(16) {
+                (self.bf16_four, (count as u32).div_ceil(8), 128)
+            } else {
+                (self.bf16_packed, (count as u32).div_ceil(4), 128)
+            }
         } else {
             (self.functions[index], count as u32, 256)
         };

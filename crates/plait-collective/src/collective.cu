@@ -398,3 +398,41 @@ extern "C" __global__ void plait_peer_sum_bf16_packed(
     reinterpret_cast<uint2*>(output)[pack] = make_uint2(
         plait_pack_bf16(sum0, sum1), plait_pack_bf16(sum2, sum3));
 }
+
+__device__ __forceinline__ unsigned int plait_sum_bf16_pair(
+    unsigned int a, unsigned int b, unsigned int c, unsigned int d)
+{
+    float low = ((plait_unpack_bf16(a) + plait_unpack_bf16(b))
+                  + plait_unpack_bf16(c)) + plait_unpack_bf16(d);
+    float high = ((plait_unpack_bf16(a >> 16) + plait_unpack_bf16(b >> 16))
+                   + plait_unpack_bf16(c >> 16)) + plait_unpack_bf16(d >> 16);
+    return plait_pack_bf16(low, high);
+}
+
+extern "C" __global__ void plait_peer_sum_bf16_four(
+    __nv_bfloat16* output, PlaitPeerInputs inputs, int peers, int elements)
+{
+    int pack = blockIdx.x * blockDim.x + threadIdx.x;
+    int first = pack * 8;
+    if (first >= elements) {
+        return;
+    }
+    if (elements - first < 8) {
+        for (int i = first; i < elements; ++i) {
+            plait_peer_sum_element(output, inputs, peers, i);
+        }
+        return;
+    }
+
+    // Load whole aligned packs before writing the output, which can alias one
+    // peer's local shard. Each packed sum retains the same FP32 slot order.
+    uint4 a = static_cast<const uint4*>(inputs.ptrs[0])[pack];
+    uint4 b = static_cast<const uint4*>(inputs.ptrs[1])[pack];
+    uint4 c = static_cast<const uint4*>(inputs.ptrs[2])[pack];
+    uint4 d = static_cast<const uint4*>(inputs.ptrs[3])[pack];
+    reinterpret_cast<uint4*>(output)[pack] = make_uint4(
+        plait_sum_bf16_pair(a.x, b.x, c.x, d.x),
+        plait_sum_bf16_pair(a.y, b.y, c.y, d.y),
+        plait_sum_bf16_pair(a.z, b.z, c.z, d.z),
+        plait_sum_bf16_pair(a.w, b.w, c.w, d.w));
+}
