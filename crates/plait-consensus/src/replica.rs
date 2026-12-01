@@ -7,6 +7,10 @@ use plait_core::{Access, ClusterConfig, Command, Key, Mode, NodeId, QuorumPolicy
 mod recovery;
 
 use crate::execution::ExecutionGraph;
+use crate::handoff::{
+    HandoffError, HandoffPlan, HandoffPromise, HandoffVote, PreparedHandoff, SealReport,
+    SealedEpoch,
+};
 use crate::types::{
     AcceptorState, Attrs, Ballot, InitialVote, InstanceId, Message, Options, Outbound, Phase,
     ProposeError, Record, RecoveryReport, ReplicaDelta, Snapshot, ValidationConflicts, Value,
@@ -102,6 +106,7 @@ pub struct Replica<S: StateMachine> {
     options: Options,
     records: BTreeMap<InstanceId, Record>,
     acceptor: AcceptorState,
+    volatile_seal: Option<SealedEpoch>,
     record_index: BTreeMap<Key, BTreeSet<InstanceId>>,
     applied_accesses: BTreeMap<Key, AppliedAccesses>,
     indexed: BTreeSet<InstanceId>,
@@ -126,6 +131,7 @@ impl<S: StateMachine> Replica<S> {
             options,
             records: BTreeMap::new(),
             acceptor: AcceptorState::default(),
+            volatile_seal: None,
             record_index: BTreeMap::new(),
             applied_accesses: BTreeMap::new(),
             indexed: BTreeSet::new(),
@@ -170,12 +176,91 @@ impl<S: StateMachine> Replica<S> {
         std::mem::take(&mut self.outbox)
     }
 
+    /// Stop voting in the old configuration and return its stable seal report.
+    /// Volatile voters retire this voting identity when the process restarts.
+    pub fn seal_volatile_epoch(&mut self, version: u64) -> Result<SealReport, HandoffError> {
+        if version != self.config.version() {
+            return Err(HandoffError::ConfigurationChanged);
+        }
+        if !self.config.is_voter(self.id) {
+            return Err(HandoffError::NotVoter(self.id));
+        }
+        if self.config.staged_remove().is_empty() {
+            return Err(HandoffError::NoRemovalIntent);
+        }
+        if let Some(seal) = &self.volatile_seal
+            && seal.report.config_version == version
+        {
+            return Ok(seal.report.clone());
+        }
+        let report = SealReport {
+            voter: self.id,
+            config_version: version,
+            voters: self.config.voters().clone(),
+            instances: self
+                .records
+                .iter()
+                .filter_map(|(id, record)| (record.config_version == version).then_some(*id))
+                .collect(),
+        };
+        self.active.clear();
+        self.volatile_seal = Some(SealedEpoch::new(report.clone()));
+        Ok(report)
+    }
+
+    pub fn prepare_handoff(
+        &mut self,
+        version: u64,
+        ballot: Ballot,
+    ) -> Result<HandoffPromise, HandoffError> {
+        self.handoff_seal(version)?.prepare(ballot)
+    }
+
+    pub fn select_handoff(
+        &mut self,
+        ballot: Ballot,
+        candidate: HandoffPlan,
+        promises: impl IntoIterator<Item = HandoffPromise>,
+    ) -> Result<PreparedHandoff, HandoffError> {
+        candidate.validate(&self.config)?;
+        self.handoff_seal(candidate.version())?
+            .select(ballot, candidate, promises)
+    }
+
+    pub fn accept_handoff(
+        &mut self,
+        proposal: &PreparedHandoff,
+    ) -> Result<HandoffVote, HandoffError> {
+        proposal.plan().validate(&self.config)?;
+        self.handoff_seal(proposal.plan().version())?
+            .accept(proposal)
+    }
+
+    fn handoff_seal(&mut self, version: u64) -> Result<&mut SealedEpoch, HandoffError> {
+        if version != self.config.version() {
+            return Err(HandoffError::ConfigurationChanged);
+        }
+        self.volatile_seal
+            .as_mut()
+            .filter(|seal| seal.report.config_version == version)
+            .ok_or(HandoffError::EpochNotSealed)
+    }
+
+    fn epoch_sealed(&self) -> bool {
+        self.volatile_seal
+            .as_ref()
+            .is_some_and(|seal| seal.report.config_version == self.config.version())
+    }
+
     /// Propose a command from this node. Every voter may do this; the counter
     /// is local to this node's identity, not a global rank.
     pub fn propose(&mut self, command: Command, now_ms: u64) -> Result<InstanceId, ProposeError> {
         self.clock_ms = now_ms;
         if !self.config.is_voter(self.id) {
             return Err(ProposeError::NotVoter(self.id));
+        }
+        if self.epoch_sealed() {
+            return Err(ProposeError::EpochSealed(self.config.version()));
         }
         let quorum = self.config.quorum_for(&command)?;
         let counter = self
@@ -231,6 +316,16 @@ impl<S: StateMachine> Replica<S> {
 
     pub fn handle(&mut self, from: NodeId, message: Message, now_ms: u64) {
         self.clock_ms = now_ms;
+        if self.epoch_sealed() {
+            // Decision learning and dependency lookup keep the old cut
+            // readable. A recovery ballot can still cast a vote, so only
+            // the read-only ballot is admitted here.
+            match &message {
+                Message::Commit { .. } | Message::RecoverReply { .. } => {}
+                Message::Recover { ballot, .. } if *ballot == Ballot::zero(from) => {}
+                _ => return,
+            }
+        }
         match message {
             Message::PreAccept {
                 id,
@@ -351,6 +446,10 @@ impl<S: StateMachine> Replica<S> {
 
     pub fn tick(&mut self, now_ms: u64) {
         self.clock_ms = now_ms;
+        if self.epoch_sealed() {
+            self.fetch_missing_dependencies(now_ms);
+            return;
+        }
         let ids: Vec<InstanceId> = self.active.keys().copied().collect();
         for id in ids {
             let Some(active) = self.active.get(&id).cloned() else {

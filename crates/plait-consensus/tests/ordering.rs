@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use plait_consensus::{
-    Attrs, Ballot, InstanceId, Message, Options, Phase, Record, RecoveryReport, Replica, Snapshot,
-    StateMachine, Value,
+    Attrs, Ballot, HandoffCut, HandoffError, HandoffPlan, InstanceId, Message, Options, Phase,
+    PreparedHandoff, ProposeError, Record, RecoveryReport, Replica, Snapshot, StateMachine, Value,
 };
 use plait_core::{
     ClusterConfig, Command, MembershipChange, NodeId, QuorumPolicy, ShardId, TensorId, TensorKey,
@@ -405,6 +405,331 @@ fn removal_intent_can_commit_when_the_target_is_unreachable() {
     sim.pump();
     assert_eq!(sim.book(ids[0]).value, 7);
     assert_eq!(sim.book(ids[1]).value, 7);
+}
+
+#[test]
+fn a_sealed_majority_reports_a_delayed_decision_and_refuses_new_votes() {
+    let [target, first, second] = [
+        node("fence-target"),
+        node("fence-first"),
+        node("fence-second"),
+    ];
+    let mut sim = Sim::new(&[target, first, second]);
+    assert_eq!(
+        sim.nodes.get_mut(&first).unwrap().seal_volatile_epoch(0),
+        Err(HandoffError::NoRemovalIntent)
+    );
+    let intent = sim.propose(
+        first,
+        Command::Membership(MembershipChange::StageRemove { node: target }),
+    );
+    sim.pump();
+    assert!(sim.book(first).applied.contains(&intent));
+
+    let decided = sim.propose(target, publish(9));
+    // The old proposer receives the vote that decides this instance. The
+    // surviving voters have yet to receive its commit message.
+    sim.deliver_where(|from, to, message| {
+        (from == &target
+            && to == &first
+            && matches!(message, Message::PreAccept { id, .. } if *id == decided))
+            || (from == &first
+                && to == &target
+                && matches!(message, Message::PreAcceptReply { id, .. } if *id == decided))
+    });
+    let delayed_commit = sim
+        .queue
+        .iter()
+        .find_map(|(_, _, message)| match message {
+            Message::Commit { id, .. } if *id == decided => Some(message.clone()),
+            _ => None,
+        })
+        .expect("the old quorum made a decision");
+    sim.queue.clear();
+    assert!(sim.book(target).applied.contains(&decided));
+    assert!(!sim.book(first).applied.contains(&decided));
+    assert!(!sim.book(second).applied.contains(&decided));
+
+    let first_report = sim
+        .nodes
+        .get_mut(&first)
+        .unwrap()
+        .seal_volatile_epoch(0)
+        .unwrap();
+    let second_report = sim
+        .nodes
+        .get_mut(&second)
+        .unwrap()
+        .seal_volatile_epoch(0)
+        .unwrap();
+    assert_eq!(
+        sim.nodes.get_mut(&first).unwrap().seal_volatile_epoch(1),
+        Err(HandoffError::ConfigurationChanged)
+    );
+    assert!(first_report.instances.contains(&decided));
+    assert!(!second_report.instances.contains(&decided));
+
+    let config = sim.nodes[&first].config();
+    assert_eq!(
+        HandoffCut::from_reports(config, [first_report.clone(), first_report.clone()]),
+        Err(HandoffError::MissingMajority),
+    );
+    let mut stale = second_report.clone();
+    stale.config_version += 1;
+    assert_eq!(
+        HandoffCut::from_reports(config, [first_report.clone(), stale]),
+        Err(HandoffError::ConfigurationChanged),
+    );
+    let mut inconsistent = second_report.clone();
+    inconsistent.instances.insert(decided);
+    assert_eq!(
+        HandoffCut::from_reports(config, [second_report.clone(), inconsistent]),
+        Err(HandoffError::ConflictingReports(second)),
+    );
+    let cut = HandoffCut::from_reports(config, [first_report, second_report.clone()]).unwrap();
+    assert_eq!(cut.signers(), &BTreeSet::from([first, second]));
+    assert!(cut.instances().contains(&decided));
+
+    assert_eq!(
+        sim.nodes
+            .get_mut(&first)
+            .unwrap()
+            .propose(publish(11), sim.now),
+        Err(ProposeError::EpochSealed(0))
+    );
+    let fresh = sim.propose(target, publish(12));
+    sim.pump();
+    let attrs = Attrs::new(1, BTreeSet::new());
+    let ballot = Ballot::new(1, target);
+    let quorum = QuorumPolicy::majority(sim.nodes[&target].config().voters());
+    for to in [first, second] {
+        for message in [
+            Message::Recover {
+                id: fresh,
+                ballot,
+                config_version: 0,
+            },
+            Message::TryPreAccept {
+                id: fresh,
+                command: publish(12),
+                attrs: attrs.clone(),
+                ballot,
+                quorum: quorum.clone(),
+                config_version: 0,
+            },
+            Message::Accept {
+                id: fresh,
+                command: publish(12),
+                attrs: attrs.clone(),
+                ballot,
+                quorum: quorum.clone(),
+                config_version: 0,
+            },
+        ] {
+            sim.deliver(target, to, message);
+        }
+        let replica = sim.nodes.get_mut(&to).unwrap();
+        assert!(replica.take_outbox().is_empty());
+        let (snapshot, acceptor) = replica.durable_snapshot();
+        assert!(!acceptor.promises.contains_key(&fresh));
+        assert!(!snapshot.records.iter().any(|(id, _)| *id == fresh));
+        sim.deliver(target, to, delayed_commit.clone());
+    }
+    sim.tick_all(500);
+    sim.pump();
+    for voter in [first, second] {
+        assert_eq!(sim.book(voter).value, 9);
+        assert!(!sim.book(voter).applied.contains(&fresh));
+        assert!(sim.nodes[&voter].violations().is_empty());
+    }
+    assert!(!sim.book(target).applied.contains(&fresh));
+    sim.deliver(
+        target,
+        first,
+        Message::Recover {
+            id: decided,
+            ballot: Ballot::zero(target),
+            config_version: 0,
+        },
+    );
+    assert!(sim.nodes.get_mut(&first).unwrap().take_outbox().iter().any(
+        |reply| matches!(&reply.message,
+            Message::RecoverReply { id, state: Some(state), .. }
+            if *id == decided && state.phase == Phase::Committed
+        )
+    ));
+    assert_eq!(
+        sim.nodes.get_mut(&second).unwrap().seal_volatile_epoch(0),
+        Ok(second_report),
+        "the original seal report stays stable across retries"
+    );
+}
+
+#[test]
+fn overlapping_majorities_choose_one_handoff_plan() {
+    let [a, b, c] = [node("choice-a"), node("choice-b"), node("choice-c")];
+    let mut sim = Sim::new(&[a, b, c]);
+    let first_ballot = Ballot::new(1, a);
+    assert_eq!(
+        sim.nodes
+            .get_mut(&a)
+            .unwrap()
+            .prepare_handoff(0, first_ballot),
+        Err(HandoffError::EpochNotSealed)
+    );
+    for remove in [a, c] {
+        sim.propose(
+            b,
+            Command::Membership(MembershipChange::StageRemove { node: remove }),
+        );
+        sim.pump();
+    }
+    let [report_a, report_b, report_c] = [a, b, c].map(|voter| {
+        sim.nodes
+            .get_mut(&voter)
+            .unwrap()
+            .seal_volatile_epoch(0)
+            .unwrap()
+    });
+    let config = sim.nodes[&a].config();
+    let plan1 = HandoffPlan::new(
+        config,
+        c,
+        HandoffCut::from_reports(config, [report_a, report_b.clone()]).unwrap(),
+    )
+    .unwrap();
+    let plan2 = HandoffPlan::new(
+        config,
+        a,
+        HandoffCut::from_reports(config, [report_b, report_c]).unwrap(),
+    )
+    .unwrap();
+    let promises = [a, b].map(|voter| {
+        sim.nodes
+            .get_mut(&voter)
+            .unwrap()
+            .prepare_handoff(0, first_ballot)
+            .unwrap()
+    });
+    assert_eq!(
+        sim.nodes.get_mut(&a).unwrap().select_handoff(
+            first_ballot,
+            plan1.clone(),
+            [promises[0].clone(), promises[0].clone()],
+        ),
+        Err(HandoffError::MissingMajority),
+    );
+    let first = sim
+        .nodes
+        .get_mut(&a)
+        .unwrap()
+        .select_handoff(first_ballot, plan1.clone(), promises)
+        .unwrap();
+    assert_eq!(
+        sim.nodes
+            .get_mut(&a)
+            .unwrap()
+            .select_handoff(first_ballot, plan2.clone(), [])
+            .unwrap(),
+        first,
+    );
+    let votes1 = [a, b].map(|voter| {
+        sim.nodes
+            .get_mut(&voter)
+            .unwrap()
+            .accept_handoff(&first)
+            .unwrap()
+    });
+    let first_signers = first.confirm(votes1.clone()).unwrap();
+    assert_eq!(first_signers, BTreeSet::from([a, b]));
+    trace_handoff_confirmation("first_confirmation", first_ballot, &first, &first_signers);
+
+    let later = Ballot::new(2, c);
+    let promises = [b, c].map(|voter| {
+        sim.nodes
+            .get_mut(&voter)
+            .unwrap()
+            .prepare_handoff(0, later)
+            .unwrap()
+    });
+    let second = sim
+        .nodes
+        .get_mut(&c)
+        .unwrap()
+        .select_handoff(later, plan2, promises)
+        .unwrap();
+    assert_eq!(second.plan(), &plan1);
+    assert_eq!(second.plan().removed_voter(), c);
+    assert_eq!(second.plan().cut().signers(), &BTreeSet::from([a, b]));
+    let HandoffError::HigherPromise(floor) = sim
+        .nodes
+        .get_mut(&b)
+        .unwrap()
+        .accept_handoff(&first)
+        .unwrap_err()
+    else {
+        panic!("the stale accept must be fenced by a promise");
+    };
+    assert_eq!(floor, later);
+    if std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_some() {
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"stale_accept\", requested |-> {}, promised |-> {}]",
+            first_ballot.round, floor.round,
+        );
+    }
+    let votes2 = [b, c].map(|voter| {
+        sim.nodes
+            .get_mut(&voter)
+            .unwrap()
+            .accept_handoff(&second)
+            .unwrap()
+    });
+    assert_eq!(
+        second.confirm([votes1[0].clone(), votes2[0].clone()]),
+        Err(HandoffError::MismatchedVote)
+    );
+    if std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_some() {
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"mixed_confirmation\", ballots |-> {{{}, {}}}, rejected |-> TRUE]",
+            first_ballot.round, later.round,
+        );
+    }
+    let second_signers = second.confirm(votes2).unwrap();
+    assert_eq!(second_signers, BTreeSet::from([b, c]));
+    trace_handoff_confirmation("second_confirmation", later, &second, &second_signers);
+}
+
+fn trace_handoff_confirmation(
+    event: &str,
+    ballot: Ballot,
+    proposal: &PreparedHandoff,
+    signers: &BTreeSet<NodeId>,
+) {
+    if std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_none() {
+        return;
+    }
+    let plan = proposal.plan();
+    let node_set = |nodes: &BTreeSet<NodeId>| {
+        nodes
+            .iter()
+            .map(|node| format!("{:?}", node.to_string()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let instances = plan
+        .cut()
+        .instances()
+        .iter()
+        .map(|id| format!("\"{id:?}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!(
+        "PLAIT_TLC_ACCEPTOR_TRACE [event |-> {event:?}, round |-> {}, remove |-> \"{}\", cut_signers |-> {{{}}}, instances |-> {{{instances}}}, voters |-> {{{}}}]",
+        ballot.round,
+        plan.removed_voter(),
+        node_set(plan.cut().signers()),
+        node_set(signers),
+    );
 }
 
 #[test]

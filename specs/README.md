@@ -39,6 +39,20 @@ of that cut as one installation action per voter. The
 decision and the [unanimous seal case](PlaitMembershipFenceUnanimous.cfg)
 fails to activate.
 
+The [handoff choice model](PlaitHandoffChoice.cfg) checks competing
+successors and cuts across two ballots. A later proposer carries forward
+the plan reported at the highest accepted ballot. TLC exhausted 13,338
+states with delayed prepares and votes and one identity that can retire.
+[Ignoring the highest accepted plan](PlaitHandoffChoiceUnsafe.cfg)
+produces two chosen plans. The model checks agreement over candidate
+plans. The Rust ordering tests exercise the seal and both overlapping
+majorities through the replica API. The [trace check](PlaitHandoffTrace.tla)
+checks cut and vote receipts emitted by that test, including stale-ballot
+and mixed-ballot rejection. Recovery of the selected cut and activation by
+the new majority still require integration with the control node.
+[Paxos Made Simple](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf) ·
+[Ordering tests](../crates/plait-consensus/tests/ordering.rs)
+
 The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
 layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered
 slot lists with equivalence classes over worker coordinates. The four

@@ -5,10 +5,14 @@
 //! ballot, which any node may raise.
 
 pub mod execution;
+mod handoff;
 pub mod replica;
 pub mod types;
 
 pub use execution::{EdgeKinds, ExecutionGraph};
+pub use handoff::{
+    HandoffCut, HandoffError, HandoffPlan, HandoffPromise, HandoffVote, PreparedHandoff, SealReport,
+};
 pub use replica::{Replica, StateMachine};
 pub use types::{
     AcceptorState, Attrs, Ballot, InitialVote, InstanceId, Message, Options, Outbound, Phase,

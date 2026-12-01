@@ -269,6 +269,7 @@ impl Default for Options {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProposeError {
     NotVoter(NodeId),
+    EpochSealed(u64),
     Config(ConfigError),
     CounterOverflow(NodeId),
 }
@@ -277,6 +278,9 @@ impl std::fmt::Display for ProposeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotVoter(node) => write!(f, "{node} is not a voter in the current configuration"),
+            Self::EpochSealed(version) => {
+                write!(f, "configuration {version} is sealed for handoff")
+            }
             Self::Config(error) => write!(f, "{error}"),
             Self::CounterOverflow(node) => write!(f, "instance counter overflow for {node}"),
         }
