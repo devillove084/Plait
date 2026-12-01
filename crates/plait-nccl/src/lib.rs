@@ -490,7 +490,7 @@ impl Comm {
 
     pub fn peers_failed(&self) -> Option<bool> {
         match &self.transport {
-            Transport::Peers(group) => Some(group.is_failed()),
+            Transport::Peers(group) => Some(group.poll_failure()),
             Transport::Star { .. } => None,
         }
     }

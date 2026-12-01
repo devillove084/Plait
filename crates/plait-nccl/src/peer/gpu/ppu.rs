@@ -426,8 +426,7 @@ impl Backend for Ppu {
             )
         };
         self.context
-            .execution("launch peer sum", result, buffers.stream)?;
-        self.context.wait(buffers.stream)
+            .execution("launch peer sum", result, buffers.stream)
     }
 }
 

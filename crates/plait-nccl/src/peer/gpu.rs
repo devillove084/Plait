@@ -102,6 +102,15 @@ trait Backend: Send + Sync {
     fn import(&self, fd: OwnedFd, bytes: usize) -> io::Result<Box<dyn Mapping>>;
     fn copy(&self, target: u64, input: u64, bytes: usize, stream: u64) -> Result<(), BackendError>;
     fn wait(&self, stream: u64) -> Result<(), BackendError>;
+    fn finish_output(&self, stream: u64) -> Result<(), BackendError> {
+        self.wait(stream)
+    }
+    fn drain_output(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn poll_output(&self) -> Result<(), BackendError> {
+        Ok(())
+    }
     fn reduce(
         &self,
         dtype: PeerSumType,
@@ -286,7 +295,8 @@ impl Lane {
         count: i32,
         buffers: Buffers,
     ) -> Result<(), BackendError> {
-        self.reduce(bank, dtype, count, 0, buffers)
+        self.reduce(bank, dtype, count, 0, buffers)?;
+        self.backend.finish_output(buffers.stream)
     }
 
     pub(super) fn reduce_shard(
@@ -300,7 +310,8 @@ impl Lane {
         // Each lane writes just its assigned shard, and that output aliases
         // its own input at the same element. The other lanes read other shards.
         buffers.output = self.address(self.slot, bank, shard.start);
-        self.reduce(bank, dtype, count, shard.start, buffers)
+        self.reduce(bank, dtype, count, shard.start, buffers)?;
+        self.backend.wait(buffers.stream)
     }
 
     fn reduce(
@@ -350,8 +361,28 @@ impl Lane {
                     )
                 })
         });
-        let completed = self.backend.wait(buffers.stream);
-        copied.and(completed)
+        match copied {
+            Ok(()) => self.backend.finish_output(buffers.stream),
+            Err(error) => {
+                let _ = self.backend.wait(buffers.stream);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn drain_output(&self) -> Result<(), BackendError> {
+        self.backend.drain_output()
+    }
+
+    pub(super) fn poll_output(&self) -> Result<(), BackendError> {
+        self.backend.poll_output()
+    }
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        // A recorded output operation still reads the imported mappings.
+        let _ = self.drain_output();
     }
 }
 

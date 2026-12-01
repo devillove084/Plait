@@ -1,8 +1,8 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use cudarc::driver::{CudaContext, DriverError, sys};
+use cudarc::driver::{CudaContext, CudaEvent, DriverError, sys};
 use plait_collective::ipc::{PeerSumKernel, PeerSumType, VmmRegion};
 
 use super::{Backend, Buffers, Mapping, Mode};
@@ -12,15 +12,31 @@ pub(super) struct Cuda {
     device: usize,
     context: Arc<CudaContext>,
     kernel: PeerSumKernel,
+    output: Option<OutputFence>,
+}
+
+struct OutputFence {
+    event: CudaEvent,
+    pending: Mutex<bool>,
 }
 
 impl Cuda {
     pub(super) fn new(device: usize, context: Arc<CudaContext>) -> io::Result<Self> {
         let kernel = PeerSumKernel::current(context.clone()).map_err(io::Error::other)?;
+        let output =
+            if std::env::var_os("PLAIT_NCCL_CUDA_DEFER_OUTPUT").is_some_and(|value| value == "1") {
+                context.new_event(None).ok().map(|event| OutputFence {
+                    event,
+                    pending: Mutex::new(false),
+                })
+            } else {
+                None
+            };
         Ok(Self {
             device,
             context,
             kernel,
+            output,
         })
     }
 }
@@ -62,6 +78,57 @@ impl Backend for Cuda {
         synchronize(stream as sys::CUstream)
     }
 
+    fn finish_output(&self, stream: u64) -> Result<(), BackendError> {
+        let Some(output) = &self.output else {
+            return self.wait(stream);
+        };
+        let mut pending = output.pending.lock().unwrap();
+        debug_assert!(!*pending);
+        let stream = stream as sys::CUstream;
+        if let Err(error) = check("record CUDA output completion", unsafe {
+            sys::cuEventRecord(output.event.cu_event(), stream)
+        }) {
+            let _ = synchronize(stream);
+            return Err(error);
+        }
+        *pending = true;
+        Ok(())
+    }
+
+    fn drain_output(&self) -> Result<(), BackendError> {
+        let Some(output) = &self.output else {
+            return Ok(());
+        };
+        let mut pending = output.pending.lock().unwrap();
+        if *pending {
+            output.event.synchronize().map_err(|DriverError(status)| {
+                device_error("wait for CUDA output completion", status)
+            })?;
+            *pending = false;
+        }
+        Ok(())
+    }
+
+    fn poll_output(&self) -> Result<(), BackendError> {
+        let Some(output) = &self.output else {
+            return Ok(());
+        };
+        let Ok(mut pending) = output.pending.try_lock() else {
+            return Ok(());
+        };
+        if *pending {
+            self.context
+                .bind_to_thread()
+                .map_err(|error| device_error("bind CUDA context", error.0))?;
+            let status = unsafe { sys::cuEventQuery(output.event.cu_event()) };
+            if status != sys::CUresult::CUDA_ERROR_NOT_READY {
+                check("poll CUDA output completion", status)?;
+                *pending = false;
+            }
+        }
+        Ok(())
+    }
+
     fn reduce(
         &self,
         dtype: PeerSumType,
@@ -75,8 +142,7 @@ impl Backend for Cuda {
             self.kernel
                 .launch(dtype, inputs, buffers.output, count, stream)
         }
-        .map_err(|DriverError(status)| device_error("launch CUDA peer sum", status))?;
-        synchronize(stream)
+        .map_err(|DriverError(status)| device_error("launch CUDA peer sum", status))
     }
 }
 

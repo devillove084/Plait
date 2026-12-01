@@ -2731,6 +2731,13 @@ can be posted before either receive. The caller's stream is synchronized
 before device input is read. The blocking NCCL-compatible calls return after
 the host exchange and output copy.
 
+Set `PLAIT_NCCL_CUDA_DEFER_OUTPUT=1` before creating a CUDA peer
+communicator to let its local VMM AllReduce return after recording the
+result on the caller's stream. Read the result on that stream or wait for
+it before reading on another stream. The communicator waits for its
+recorded output before entering the next collective or unmapping the
+device banks. This mode applies when the CUDA event can be created.
+
 A failed TCP lane closes the affected communicator's sockets. Independent
 communicators retain their own sockets, sequence counters, and send queues.
 Each group holds two sockets per peer. This transport uses a fixed group

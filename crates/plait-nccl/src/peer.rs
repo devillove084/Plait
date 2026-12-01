@@ -682,6 +682,20 @@ impl PeerGroup {
         self.failed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn poll_failure(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if !self.is_failed()
+            && let Some(lane) = &self.device_lane
+            && let Err(error) = lane.poll_output()
+        {
+            match error {
+                crate::BackendError::WorkerUnavailable(_) => self.fail_unavailable_worker(),
+                crate::BackendError::Operation(_) => self.fail(GroupFault::Device),
+            }
+        }
+        self.is_failed()
+    }
+
     pub(crate) fn slot(&self) -> usize {
         self.slot
     }
@@ -889,7 +903,17 @@ impl PeerGroup {
             .unwrap();
         self.live()?;
         drop(order);
-        let result = execute();
+        let result = (|| {
+            // Entering another collective can let a peer reuse the older
+            // bank. Drain the previous device reads even if this call uses
+            // another stream or a different transport route.
+            #[cfg(target_os = "linux")]
+            if let Some(lane) = &self.device_lane {
+                lane.drain_output().map_err(io::Error::other)?;
+                self.live()?;
+            }
+            execute()
+        })();
         match &result {
             Ok(_) => {
                 self.order.lock().unwrap().completed += 1;
