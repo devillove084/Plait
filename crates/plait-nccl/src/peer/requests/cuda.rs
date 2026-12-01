@@ -162,7 +162,12 @@ impl Staged {
         self.bytes
     }
 
-    pub(crate) fn deliver(&self, target: u64, stream: u64) -> Result<(), BackendError> {
+    pub(crate) fn deliver(
+        &mut self,
+        target: u64,
+        stream: u64,
+        wait: bool,
+    ) -> Result<(), BackendError> {
         let stream = stream as sys::CUstream;
         self.streams
             .context
@@ -171,9 +176,27 @@ impl Staged {
         check("copy collective result", unsafe {
             sys::cuMemcpyDtoDAsync_v2(target, self.pointer, self.bytes, stream)
         })?;
-        check("wait for collective result copy", unsafe {
-            sys::cuStreamSynchronize(stream)
-        })
+        if wait {
+            return check("wait for collective result copy", unsafe {
+                sys::cuStreamSynchronize(stream)
+            });
+        }
+
+        // The worker has finished using the input event and the staged bytes.
+        // Re-record the event so the cleanup stream follows the consumer copy.
+        let recorded = check("record collective result copy", unsafe {
+            sys::cuEventRecord(self.ready.cu_event(), stream)
+        });
+        if recorded.is_err() {
+            // The consumer copy was queued. Order reclamation on that stream
+            // when the event could not carry the dependency to cleanup.
+            free(
+                self.pointer,
+                stream,
+                self.reservation.take().expect("live device staging"),
+            );
+        }
+        recorded
     }
 }
 
@@ -192,16 +215,15 @@ pub(crate) fn stream_supported(context: &CudaContext, stream: u64) -> Result<boo
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        let Some(reservation) = self.reservation.take() else {
+            return;
+        };
         // Accepted jobs hold the allocation through output production. A
         // rejected job can still have a copy in flight on the producer stream.
         // Cleanup has its own stream so rejected jobs cannot stall execution.
         let cleanup = &self.streams.cleanup;
         if cleanup.wait(&self.ready).is_ok() {
-            free(
-                self.pointer,
-                cleanup.cu_stream(),
-                self.reservation.take().expect("live device staging"),
-            );
+            free(self.pointer, cleanup.cu_stream(), reservation);
         }
     }
 }

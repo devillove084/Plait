@@ -99,8 +99,8 @@ int32_t plaitPeerCollectiveSubmit(const struct ncclComm *comm,
 /* Queue input staging on a CUDA producer stream outside graph capture. This
    entry point supports nonempty FP16, BF16 and FP32 SUM on a local CUDA VMM
    group with stream-ordered allocation support. Keep the input readable on
-   the producer stream through its staging copy. Use the ordinary request
-   test, wait and destroy functions. BUSY leaves the sequence unassigned. */
+   the producer stream through its staging copy. BUSY leaves the sequence
+   unassigned. */
 int32_t plaitPeerDeviceCollectiveSubmit(const struct ncclComm *comm,
                                        const PlaitPeerCollective *operation, const void *send,
                                        void *producer_stream, PlaitPeerRequest **request);
@@ -113,6 +113,13 @@ int32_t plaitPeerDeviceCollectiveSubmit(const struct ncclComm *comm,
 int32_t plaitPeerRequestTest(PlaitPeerRequest *request, int32_t *ready);
 int32_t plaitPeerRequestWait(const struct ncclComm *comm, PlaitPeerRequest **request,
                             void *recv, size_t recv_bytes, void *consumer_stream);
+
+/* Queue a ready CUDA result on the consumer stream and consume the request.
+   BUSY leaves an incomplete request live. Host-staged requests and capturing
+   streams return UNSUPPORTED and leave the request live. Keep the destination
+   valid through the copy and order its use on the consumer stream. */
+int32_t plaitPeerRequestEnqueue(const struct ncclComm *comm, PlaitPeerRequest **request,
+                               void *recv, size_t recv_bytes, void *consumer_stream);
 
 /* Abandon the result. An accepted operation still occupies its wire sequence.
    Use plaitPeerCancel to interrupt the group's network operations. */

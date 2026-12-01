@@ -3016,19 +3016,49 @@ impl PyPeerRequest {
         bytes: usize,
         stream: u64,
     ) -> PyResult<()> {
-        let status = py.allow_threads(|| {
+        self.deliver_to(py, owner, target, bytes, stream, native::Delivery::Wait)
+            .map_err(peer_request_error)
+    }
+
+    fn try_enqueue(
+        &self,
+        py: Python<'_>,
+        owner: &CommHandle,
+        target: u64,
+        bytes: usize,
+        stream: u64,
+    ) -> PyResult<bool> {
+        match self.deliver_to(py, owner, target, bytes, stream, native::Delivery::Enqueue) {
+            Ok(()) => Ok(true),
+            Err(native::PLAIT_PEER_BUSY) => Ok(false),
+            Err(status) => Err(peer_request_error(status)),
+        }
+    }
+}
+
+#[cfg(feature = "python")]
+impl PyPeerRequest {
+    fn deliver_to(
+        &self,
+        py: Python<'_>,
+        owner: &CommHandle,
+        target: u64,
+        bytes: usize,
+        stream: u64,
+        delivery: native::Delivery,
+    ) -> Result<(), NcclResult> {
+        py.allow_threads(|| {
             let comm = unsafe { &*owner.pointer() };
             let (request, group) = {
                 let mut slot = self.0.lock().unwrap();
                 let group = slot
-                    .as_ref()
+                    .as_mut()
                     .ok_or(NCCL_INVALID_USAGE)?
-                    .destination(comm, target, bytes, stream)?;
+                    .prepare_delivery(comm, target, bytes, stream, delivery)?;
                 (slot.take().expect("validated peer request"), group)
             };
-            request.deliver(comm, group, target, stream)
-        });
-        status.map_err(peer_request_error)
+            request.deliver(comm, group, target, stream, delivery)
+        })
     }
 }
 

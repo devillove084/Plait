@@ -53,6 +53,14 @@ class PeerRequest:
     def wait(self, target: int, size_bytes: int, stream: int) -> None:
         self._request.wait(self._owner, target, size_bytes, stream)
 
+    def try_enqueue(self, target: int, size_bytes: int, stream: int) -> bool:
+        """Queue a ready CUDA result on the consumer stream.
+
+        Return False while the request is pending. On success, keep the target
+        allocation alive through the copy and order its use on that stream.
+        """
+        return self._request.try_enqueue(self._owner, target, size_bytes, stream)
+
 
 class CommHandle:
     """Thin Python view over the Rust communicator."""

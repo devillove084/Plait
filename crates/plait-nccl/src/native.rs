@@ -91,6 +91,12 @@ pub struct PlaitPeerRequest {
     device: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Wait,
+    Enqueue,
+}
+
 #[cfg(target_os = "linux")]
 fn validate_request_stream(
     comm: &Comm,
@@ -204,12 +210,13 @@ impl PlaitPeerRequest {
         self.completion.ready()
     }
 
-    pub(crate) fn destination<'a>(
-        &self,
+    pub(crate) fn prepare_delivery<'a>(
+        &mut self,
         comm: &'a Comm,
         recv: u64,
         recv_bytes: usize,
         stream: u64,
+        delivery: Delivery,
     ) -> Result<&'a PeerGroup, NcclResult> {
         let Transport::Peers(group) = &comm.transport else {
             return Err(PLAIT_PEER_UNSUPPORTED);
@@ -221,12 +228,22 @@ impl PlaitPeerRequest {
             return Err(PLAIT_PEER_INVALID_ARGUMENT);
         }
         #[cfg(target_os = "linux")]
-        if self.device {
+        let device = self.device;
+        #[cfg(not(target_os = "linux"))]
+        let device = false;
+        if delivery == Delivery::Enqueue && !device {
+            return Err(PLAIT_PEER_UNSUPPORTED);
+        }
+        #[cfg(target_os = "linux")]
+        if device {
             let context = comm.runtime.cuda_context().ok_or(PLAIT_PEER_UNSUPPORTED)?;
             validate_request_stream(comm, &context, stream)?;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = stream;
+        if delivery == Delivery::Enqueue && !self.ready() {
+            return Err(PLAIT_PEER_BUSY);
+        }
         Ok(group)
     }
 
@@ -236,8 +253,9 @@ impl PlaitPeerRequest {
         group: &PeerGroup,
         recv: u64,
         stream: u64,
+        delivery: Delivery,
     ) -> Result<(), NcclResult> {
-        let output = self
+        let mut output = self
             .completion
             .wait()
             .map_err(|error| set_error(error.to_string()))?;
@@ -248,7 +266,9 @@ impl PlaitPeerRequest {
             ));
         }
         group.live().map_err(|error| set_error(error.to_string()))?;
-        match &output.payload {
+        #[cfg(not(target_os = "linux"))]
+        let _ = delivery;
+        match &mut output.payload {
             Payload::Host(bytes) if bytes.is_empty() => Ok(()),
             Payload::Host(bytes) => {
                 synchronize_stream(comm, stream as *mut c_void).map_err(peer_status)?;
@@ -259,7 +279,7 @@ impl PlaitPeerRequest {
             }
             #[cfg(target_os = "linux")]
             Payload::Cuda(staged) => staged
-                .deliver(recv, stream)
+                .deliver(recv, stream, delivery == Delivery::Wait)
                 .map_err(|error| comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR)),
         }
     }
@@ -630,19 +650,45 @@ pub unsafe extern "C" fn plaitPeerRequestWait(
     recv_bytes: usize,
     stream: *mut c_void,
 ) -> NcclResult {
+    unsafe { deliver_peer_request(comm, request, recv, recv_bytes, stream, Delivery::Wait) }
+}
+
+/// # Safety
+/// As for `plaitPeerRequestWait`, but the output allocation must stay valid
+/// until the enqueued copy has completed on the consumer stream.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn plaitPeerRequestEnqueue(
+    comm: *const Comm,
+    request: *mut *mut PlaitPeerRequest,
+    recv: *mut c_void,
+    recv_bytes: usize,
+    stream: *mut c_void,
+) -> NcclResult {
+    unsafe { deliver_peer_request(comm, request, recv, recv_bytes, stream, Delivery::Enqueue) }
+}
+
+unsafe fn deliver_peer_request(
+    comm: *const Comm,
+    request: *mut *mut PlaitPeerRequest,
+    recv: *mut c_void,
+    recv_bytes: usize,
+    stream: *mut c_void,
+    delivery: Delivery,
+) -> NcclResult {
     let (Some(comm), Some(request)) = (unsafe { (comm.as_ref(), request.as_mut()) }) else {
         return PLAIT_PEER_INVALID_ARGUMENT;
     };
-    let Some(pending) = (unsafe { request.as_ref() }) else {
+    let Some(pending) = (unsafe { request.as_mut() }) else {
         return PLAIT_PEER_INVALID_ARGUMENT;
     };
-    let group = match pending.destination(comm, recv as u64, recv_bytes, stream as u64) {
-        Ok(group) => group,
-        Err(error) => return error,
-    };
+    let group =
+        match pending.prepare_delivery(comm, recv as u64, recv_bytes, stream as u64, delivery) {
+            Ok(group) => group,
+            Err(error) => return error,
+        };
     let request_value = unsafe { *Box::from_raw(std::mem::replace(request, ptr::null_mut())) };
     request_value
-        .deliver(comm, group, recv as u64, stream as u64)
+        .deliver(comm, group, recv as u64, stream as u64, delivery)
         .map_or_else(|error| error, |_| NCCL_SUCCESS)
 }
 

@@ -6,7 +6,8 @@ use crate::backend::BackendError;
 use crate::compatibility::{ncclRedOpCreatePreMulSum, ncclRedOpDestroy};
 use crate::native::{
     PLAIT_PEER_BUSY, PLAIT_PEER_INVALID_ARGUMENT, PlaitPeerCollective, PlaitPeerRequest,
-    plaitPeerCollectiveSubmit, plaitPeerRequestDestroy, plaitPeerRequestTest, plaitPeerRequestWait,
+    plaitPeerCollectiveSubmit, plaitPeerRequestDestroy, plaitPeerRequestEnqueue,
+    plaitPeerRequestTest, plaitPeerRequestWait,
 };
 use crate::{
     Comm, DeviceRuntime, NCCL_INVALID_USAGE, NCCL_REMOTE_ERROR, NCCL_SUCCESS, RanklessComm,
@@ -1552,6 +1553,20 @@ fn unavailable_device_request_leaves_the_collective_sequence_available() {
         .collect();
     for (comm, request) in peers.iter().zip(&mut accepted) {
         let mut result = [0];
+        let original = *request;
+        assert_eq!(
+            unsafe {
+                plaitPeerRequestEnqueue(
+                    comm.as_ptr(),
+                    request,
+                    result.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&result),
+                    std::ptr::null_mut(),
+                )
+            },
+            crate::native::PLAIT_PEER_UNSUPPORTED,
+        );
+        assert_eq!(*request, original);
         assert_eq!(wait_i32(comm, request, &mut result), NCCL_SUCCESS);
         assert_eq!(result, [2]);
     }
