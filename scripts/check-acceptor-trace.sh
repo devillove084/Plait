@@ -58,3 +58,5 @@ check_trace PlaitHandoffTrace "TraceOrder StableHandoff BallotsFenced" \
     -p plait-consensus --test ordering overlapping_majorities_choose_one_handoff_plan
 check_trace PlaitHandoffRecoveryTrace "TraceOrder CertifiedCut OnlyCertifiedRecovery" \
     -p plait-consensus --test ordering chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes
+check_trace PlaitHandoffLookupTrace "TraceOrder ReadOnlyDiscovery DependencyDecision" \
+    -p plait-consensus --test ordering handoff_recovers_a_dependency_missing_at_the_new_proposer

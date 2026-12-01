@@ -46,10 +46,8 @@ pub trait StateMachine: Send + Sync {
 
 #[derive(Clone, Debug)]
 struct Active {
-    command: Command,
     quorum: QuorumPolicy,
     config_version: u64,
-    initial_attrs: Attrs,
     ballot: Ballot,
     phase: ActivePhase,
     deadline_ms: u64,
@@ -59,6 +57,7 @@ struct Active {
 #[derive(Clone, Debug)]
 enum ActivePhase {
     PreAccept {
+        value: Value,
         replies: BTreeMap<NodeId, Attrs>,
     },
     Accept {
@@ -356,12 +355,13 @@ impl<S: StateMachine> Replica<S> {
         self.active.insert(
             id,
             Active {
-                command: command.clone(),
                 quorum: quorum.clone(),
                 config_version: self.config.version(),
-                initial_attrs: attrs.clone(),
                 ballot,
-                phase: ActivePhase::PreAccept { replies },
+                phase: ActivePhase::PreAccept {
+                    value: value.clone(),
+                    replies,
+                },
                 deadline_ms: now_ms + self.options.fast_timeout_ms,
                 attempts: 0,
             },
@@ -380,6 +380,7 @@ impl<S: StateMachine> Replica<S> {
                 }
                 *message
             }
+            Message::HandoffLookup { .. } | Message::HandoffHint { .. } => return,
             message if self.epoch_sealed() => match message {
                 Message::Commit { .. } | Message::RecoverReply { .. } => message,
                 Message::Recover { ballot, .. } if ballot == Ballot::zero(from) => message,
@@ -502,6 +503,17 @@ impl<S: StateMachine> Replica<S> {
                 conflicts,
                 config_version,
             } => self.on_recovery_validation(from, id, ballot, conflicts, config_version, now_ms),
+            Message::HandoffLookup { id, config_version } => {
+                self.on_handoff_lookup(from, id, config_version);
+            }
+            Message::HandoffHint {
+                id,
+                command,
+                ballot,
+                config_version,
+            } => {
+                self.on_handoff_hint(id, &command, ballot, config_version, now_ms);
+            }
             Message::HandoffRecovery(_) => unreachable!("nested envelopes are rejected"),
         }
     }
@@ -581,27 +593,33 @@ impl<S: StateMachine> Replica<S> {
         if now_ms < self.next_dependency_fetch_ms {
             return;
         }
-        let missing: BTreeSet<_> = self
+        let cut = self.installed_handoff().map(|plan| plan.cut().instances());
+        let missing: BTreeMap<_, _> = self
             .execution
             .unresolved_dependencies()
-            .filter(|id| !self.records.contains_key(id))
+            .chain(cut.into_iter().flatten().copied())
+            .filter(|id| !self.records.contains_key(id) && !self.executed.contains(id))
+            .map(|id| (id, cut.is_some_and(|cut| cut.contains(&id))))
             .collect();
         if missing.is_empty() {
             return;
         }
         self.next_dependency_fetch_ms = now_ms.saturating_add(self.options.retry_ms);
         let voters = self.config.voters().clone();
-        for id in missing {
+        for (id, in_cut) in missing {
+            let config_version = self.config.version();
+            let message = if in_cut {
+                Message::HandoffLookup { id, config_version }
+            } else {
+                Message::Recover {
+                    id,
+                    ballot: Ballot::zero(self.id),
+                    config_version,
+                }
+            };
             for &voter in &voters {
                 if voter != self.id {
-                    self.send(
-                        voter,
-                        Message::Recover {
-                            id,
-                            ballot: Ballot::zero(self.id),
-                            config_version: self.config.version(),
-                        },
-                    );
+                    self.send(voter, message.clone());
                 }
             }
         }
@@ -1101,7 +1119,7 @@ impl<S: StateMachine> Replica<S> {
         if ballot != active.ballot {
             return;
         }
-        let ActivePhase::PreAccept { replies } = &mut self
+        let ActivePhase::PreAccept { replies, .. } = &mut self
             .active
             .get_mut(&id)
             .expect("active checked above")
@@ -1120,7 +1138,7 @@ impl<S: StateMachine> Replica<S> {
         if self.superseding_promise(id, active.ballot).is_some() {
             return;
         }
-        let ActivePhase::PreAccept { replies } = &active.phase else {
+        let ActivePhase::PreAccept { value, replies } = &active.phase else {
             return;
         };
         let count = replies
@@ -1130,14 +1148,9 @@ impl<S: StateMachine> Replica<S> {
         if count < active.quorum.fast_acks {
             return;
         }
-        let all_equal = replies.values().all(|attrs| attrs == &active.initial_attrs);
+        let all_equal = replies.values().all(|attrs| attrs == &value.attrs);
         if all_equal {
-            let value = Value {
-                command: active.command.clone(),
-                attrs: active.initial_attrs.clone(),
-                ballot: active.ballot,
-            };
-            self.commit_value(id, value, now_ms);
+            self.commit_value(id, value.clone(), now_ms);
         } else {
             let mut merged = Attrs {
                 seq: 1,
@@ -1146,8 +1159,8 @@ impl<S: StateMachine> Replica<S> {
             for attrs in replies.values() {
                 merged.merge(attrs);
             }
-            let merged = self.merge_attrs(merged, &active.command, id);
-            self.begin_accept(id, active.command.clone(), merged, active.ballot, now_ms);
+            let merged = self.merge_attrs(merged, &value.command, id);
+            self.begin_accept(id, value.command.clone(), merged, active.ballot, now_ms);
         }
     }
 
@@ -1672,7 +1685,7 @@ impl<S: StateMachine> Replica<S> {
         let Some(active) = self.active.get(&id).cloned() else {
             return;
         };
-        let ActivePhase::PreAccept { replies } = &active.phase else {
+        let ActivePhase::PreAccept { value, replies } = &active.phase else {
             return;
         };
         for voter in &active.quorum.voters {
@@ -1686,8 +1699,8 @@ impl<S: StateMachine> Replica<S> {
                 *voter,
                 Message::PreAccept {
                     id,
-                    command: active.command.clone(),
-                    attrs: active.initial_attrs.clone(),
+                    command: value.command.clone(),
+                    attrs: value.attrs.clone(),
                     ballot: active.ballot,
                     quorum: active.quorum.clone(),
                     config_version: active.config_version,

@@ -54,8 +54,14 @@ dependency IDs. The
 [recovery trace](PlaitHandoffRecoveryTrace.tla) follows a pending instance
 known to one surviving voter. The original proposer crashes, the first
 recovery prepare is dropped, and both survivors execute the instance on
-retry. The test exercises the replica API. New-majority activation and
-control-node orchestration remain separate integration work.
+retry. The [lookup trace](PlaitHandoffLookupTrace.tla) starts with a
+committed command whose dependency is missing on the recovering replica.
+The first lookup is dropped. A surviving voter supplies a command and
+ballot hint on retry. The recovering replica derives the quorum from the
+hint. Recovery votes select the original value, and the replicas execute
+the dependency before the committed command. These
+tests exercise the replica API. New-majority activation and control-node
+orchestration remain integration work.
 [Paxos Made Simple](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf) ·
 [Ordering tests](../crates/plait-consensus/tests/ordering.rs)
 

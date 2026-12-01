@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use plait_core::{NodeId, QuorumPolicy};
+use plait_core::{Command, NodeId, QuorumPolicy};
 
 use crate::types::{
     Attrs, Ballot, InstanceId, Message, Phase, Record, RecoveryReport, ValidationConflicts, Value,
@@ -85,35 +85,89 @@ impl<S: StateMachine> Replica<S> {
     }
 
     pub(super) fn start_recovery(&mut self, id: InstanceId, now_ms: u64) {
-        let Some(record) = self.records.get(&id).cloned() else {
-            return;
-        };
-        if matches!(record.phase, Phase::Committed | Phase::Executed) {
+        let record = self.records.get(&id);
+        if record.is_some_and(|record| matches!(record.phase, Phase::Committed | Phase::Executed)) {
             return;
         }
-        if let Some(active) = self.active.get(&id) {
-            if matches!(active.phase, ActivePhase::Recover { .. }) {
-                return;
-            }
-        }
-        let (quorum, config_version, prior_ballot) = match self.active.get(&id) {
-            Some(active) => {
+        let (quorum, config_version, prior_ballot) = match (self.active.get(&id), record) {
+            (Some(active), _) => {
                 let floor = match active.phase {
+                    ActivePhase::Recover { .. } => return,
                     ActivePhase::RecoveryBackoff { floor } => active.ballot.max(floor),
                     _ => active.ballot,
                 };
                 (active.quorum.clone(), active.config_version, floor)
             }
-            None => (
+            (None, Some(record)) => (
                 record.quorum.clone(),
                 record.config_version,
                 record.value.ballot,
             ),
+            (None, None) => return,
         };
+        let floor = record.map_or(prior_ballot, |record| prior_ballot.max(record.value.ballot));
+        self.begin_recovery(id, quorum, config_version, floor, now_ms);
+    }
+
+    pub(super) fn on_handoff_lookup(&mut self, from: NodeId, id: InstanceId, version: u64) {
+        let Some(record) = self.records.get(&id) else {
+            return;
+        };
+        if matches!(record.phase, Phase::Committed | Phase::Executed) {
+            self.send(
+                from,
+                Message::RecoverReply {
+                    id,
+                    state: self.reply_state(id),
+                    config_version: version,
+                },
+            );
+        } else if record.config_version == version {
+            self.send(
+                from,
+                Message::HandoffHint {
+                    id,
+                    command: record.value.command.clone(),
+                    ballot: record.value.ballot,
+                    config_version: version,
+                },
+            );
+        }
+    }
+
+    pub(super) fn on_handoff_hint(
+        &mut self,
+        id: InstanceId,
+        command: &Command,
+        floor: Ballot,
+        config_version: u64,
+        now_ms: u64,
+    ) {
+        if self.records.contains_key(&id)
+            || self.active.contains_key(&id)
+            || self.executed.contains(&id)
+        {
+            return;
+        }
+        let Ok(quorum) = self.config.quorum_for(command) else {
+            return;
+        };
+        // The hint supplies the quorum and starting round but no local value.
+        // Only the prepare replies can supply a value to the recovery ballot.
+        self.begin_recovery(id, quorum, config_version, floor, now_ms);
+    }
+
+    fn begin_recovery(
+        &mut self,
+        id: InstanceId,
+        quorum: QuorumPolicy,
+        config_version: u64,
+        floor: Ballot,
+        now_ms: u64,
+    ) {
         if config_version != self.config.version() || !self.config.is_voter(self.id) {
             return;
         }
-        let floor = prior_ballot.max(record.value.ballot);
         let ballot = self
             .superseding_promise(id, floor)
             .unwrap_or(floor)
@@ -126,10 +180,8 @@ impl<S: StateMachine> Replica<S> {
         self.active.insert(
             id,
             Active {
-                command: record.value.command.clone(),
                 quorum: quorum.clone(),
                 config_version,
-                initial_attrs: record.value.attrs.clone(),
                 ballot,
                 phase: ActivePhase::Recover {
                     retry_floor: ballot,
@@ -511,6 +563,9 @@ impl<S: StateMachine> Replica<S> {
 
     pub(super) fn needs_decision(&self, id: InstanceId) -> bool {
         self.active.contains_key(&id) || self.execution.is_unresolved(id)
+            || (!self.executed.contains(&id) && self.installed_handoff().is_some_and(|plan|
+                plan.cut().instances().contains(&id)
+            ))
             || self.active.values().any(|active| {
                 matches!(&active.phase, ActivePhase::Validate { replies, .. } if replies.values().any(|conflicts|
                     conflicts.pending.contains_key(&id) || conflicts.committed.contains(&id)

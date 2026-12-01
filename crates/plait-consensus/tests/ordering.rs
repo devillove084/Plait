@@ -93,6 +93,8 @@ impl Sim {
                         Message::TryPreAccept { .. } => "TryPreAccept",
                         Message::TryPreAcceptReply { .. } => "TryPreAcceptReply",
                         Message::HandoffRecovery(_) => "HandoffRecovery",
+                        Message::HandoffLookup { .. } => "HandoffLookup",
+                        Message::HandoffHint { .. } => "HandoffHint",
                     });
                     self.queue.push_back((from, outbound.to, outbound.message));
                 }
@@ -745,6 +747,247 @@ fn chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes() {
             "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"cut_executed\", id |-> \"{pending:?}\", voters |-> {{{}}}, version |-> {}]",
             trace_nodes(&finished),
             sim.nodes[&first].config().version(),
+        );
+    }
+}
+
+#[test]
+fn handoff_recovers_a_dependency_missing_at_the_new_proposer() {
+    let trace = std::env::var_os("PLAIT_TLC_ACCEPTOR_TRACE").is_some();
+    let [target, witness, proposer] = [
+        node("missing-owner"),
+        node("missing-witness"),
+        node("missing-proposer"),
+    ];
+    let mut sim = Sim::new(&[target, witness, proposer]);
+    let intent = sim.propose(
+        witness,
+        Command::Membership(MembershipChange::StageRemove { node: target }),
+    );
+    sim.pump();
+
+    let dependency = sim.propose(target, publish(7));
+    sim.deliver_where(|from, to, message| {
+        *from == target
+            && *to == witness
+            && matches!(message, Message::PreAccept { id, .. } if *id == dependency)
+    });
+    sim.queue.clear();
+    let dependent = sim.propose(target, publish(9));
+    sim.deliver_where(|from, to, message| match message {
+        Message::PreAccept { id, .. } => *from == target && *to == proposer && *id == dependent,
+        Message::PreAcceptReply { id, .. } => {
+            *from == proposer && *to == target && *id == dependent
+        }
+        _ => false,
+    });
+    let late_decision = sim
+        .queue
+        .iter()
+        .find_map(|(_, _, message)| {
+            matches!(message, Message::Commit { id, .. } if *id == dependent)
+                .then(|| message.clone())
+        })
+        .expect("the dependent instance was decided by the old quorum");
+    let Message::Commit { value, .. } = &late_decision else {
+        unreachable!()
+    };
+    assert!(value.attrs.deps.contains(&dependency));
+    sim.deliver(target, proposer, late_decision.clone());
+    sim.queue.clear();
+    sim.nodes.remove(&target);
+    assert_eq!(sim.book(proposer).order, [intent]);
+    assert!(
+        !sim.nodes[&proposer]
+            .snapshot()
+            .records
+            .iter()
+            .any(|(id, _)| *id == dependency)
+    );
+
+    let reports = [witness, proposer].map(|node| {
+        sim.nodes
+            .get_mut(&node)
+            .unwrap()
+            .seal_volatile_epoch(0)
+            .unwrap()
+    });
+    assert!(
+        reports[1].instances.contains(&dependency),
+        "the missing dependency is in the seal"
+    );
+    let config = sim.nodes[&proposer].config();
+    let plan = HandoffPlan::new(
+        config,
+        target,
+        HandoffCut::from_reports(config, reports).unwrap(),
+    )
+    .unwrap();
+    let ballot = Ballot::new(1, proposer);
+    let promises = [witness, proposer].map(|node| {
+        sim.nodes
+            .get_mut(&node)
+            .unwrap()
+            .prepare_handoff(0, ballot)
+            .unwrap()
+    });
+    let prepared = sim
+        .nodes
+        .get_mut(&proposer)
+        .unwrap()
+        .select_handoff(ballot, plan, promises)
+        .unwrap();
+    let votes = [witness, proposer].map(|node| {
+        sim.nodes
+            .get_mut(&node)
+            .unwrap()
+            .accept_handoff(&prepared)
+            .unwrap()
+    });
+    let chosen = prepared.certify(votes).unwrap();
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"missing_at_seal\", dependency |-> \"{dependency:?}\", dependent |-> \"{dependent:?}\", cut |-> {{{}}}, deps |-> {{{}}}]",
+            trace_instances(chosen.plan().cut().instances()),
+            trace_instances(&value.attrs.deps),
+        );
+    }
+    for node in [witness, proposer] {
+        sim.nodes
+            .get_mut(&node)
+            .unwrap()
+            .install_handoff(chosen.clone())
+            .unwrap();
+    }
+
+    // Only the replica missing the command runs its watchdog.
+    sim.now += 500;
+    sim.nodes.get_mut(&proposer).unwrap().tick(sim.now);
+    sim.drain_outbox();
+    let is_lookup = |from: &NodeId, to: &NodeId, message: &Message| {
+        *from == proposer
+            && *to == witness
+            && matches!(message,
+                Message::HandoffRecovery(inner)
+                    if matches!(inner.as_ref(), Message::HandoffLookup { id, .. } if *id == dependency))
+    };
+    let dropped = sim
+        .queue
+        .iter()
+        .filter(|(from, to, msg)| is_lookup(from, to, msg))
+        .count();
+    assert_eq!(dropped, 1);
+    sim.queue.clear();
+    sim.now += sim.options.retry_ms;
+    sim.nodes.get_mut(&proposer).unwrap().tick(sim.now);
+    sim.drain_outbox();
+    let before = sim.nodes[&witness].durable_snapshot().1;
+    sim.deliver_where(is_lookup);
+    let after = sim.nodes[&witness].durable_snapshot().1;
+    assert_eq!(before.promises, after.promises);
+    assert_eq!(before.initial_votes, after.initial_votes);
+    let hint = sim
+        .queue
+        .iter()
+        .find_map(|(from, to, message)| match message {
+            Message::HandoffRecovery(inner) if *from == witness && *to == proposer => {
+                matches!(inner.as_ref(), Message::HandoffHint { id, .. } if *id == dependency)
+                    .then(|| inner.as_ref().clone())
+            }
+            _ => None,
+        })
+        .expect("the witness replied without voting");
+    sim.queue.clear();
+    sim.deliver(witness, proposer, hint.clone());
+    assert!(
+        sim.nodes
+            .get_mut(&proposer)
+            .unwrap()
+            .take_outbox()
+            .is_empty()
+    );
+
+    // A hint with the same quorum but a different payload must never become
+    // a proposal. The original command is selected from recovery votes.
+    let Message::HandoffHint {
+        id,
+        ballot,
+        command: Command::Publish {
+            version: original_version,
+            ..
+        },
+        ..
+    } = hint
+    else {
+        unreachable!()
+    };
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"read_only_hint\", id |-> \"{id:?}\", dropped |-> {dropped}, original_value |-> {original_version}, new_promises |-> {}]",
+            after.promises.len() - before.promises.len(),
+        );
+    }
+    let hinted_version = 999;
+    let hint = Message::HandoffHint {
+        id,
+        command: publish(hinted_version as i64),
+        ballot,
+        config_version: 0,
+    };
+    sim.deliver(witness, proposer, Message::HandoffRecovery(Box::new(hint)));
+    let (snapshot, acceptor) = sim.nodes[&proposer].durable_snapshot();
+    assert!(acceptor.promises.contains_key(&dependency));
+    assert!(!snapshot.records.iter().any(|(id, _)| *id == dependency));
+    assert_eq!(sim.book(proposer).order, [intent]);
+    sim.drain_outbox();
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"recovery_promised\", id |-> \"{dependency:?}\", ballot_round |-> {}, hint_value |-> {hinted_version}, local_records |-> {}]",
+            acceptor.promises[&dependency].round,
+            snapshot
+                .records
+                .iter()
+                .filter(|(id, _)| *id == dependency)
+                .count(),
+        );
+    }
+    sim.pump();
+    assert_eq!(sim.book(proposer).order, [intent, dependency, dependent]);
+    assert_eq!(sim.book(proposer).value, 9);
+    sim.deliver(proposer, witness, late_decision);
+    sim.drain_outbox();
+    sim.pump();
+    let mut chosen_values = BTreeSet::new();
+    for voter in [witness, proposer] {
+        let (snapshot, _) = sim.nodes[&voter].durable_snapshot();
+        let (_, record) = snapshot
+            .records
+            .iter()
+            .find(|(id, _)| *id == dependency)
+            .unwrap();
+        assert_eq!(record.value.command, publish(7));
+        if let Command::Publish { version, .. } = record.value.command {
+            chosen_values.insert(version);
+        }
+        assert_eq!(sim.nodes[&voter].handoff_remaining(), Ok(BTreeSet::new()));
+    }
+    sim.assert_consistent(3);
+    if trace {
+        let order = sim
+            .book(proposer)
+            .order
+            .iter()
+            .skip(1)
+            .map(|id| format!("\"{id:?}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let values = chosen_values
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!(
+            "PLAIT_TLC_ACCEPTOR_TRACE [event |-> \"dependent_executed\", order |-> <<{order}>>, chosen_values |-> {{{values}}}]",
         );
     }
 }

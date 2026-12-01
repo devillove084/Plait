@@ -217,6 +217,17 @@ pub enum Message {
     },
     /// Voting after the seal is allowed only for the installed handoff cut.
     HandoffRecovery(Box<Message>),
+    HandoffLookup {
+        id: InstanceId,
+        config_version: u64,
+    },
+    /// Locate the original quorum without counting the sender's record as a vote.
+    HandoffHint {
+        id: InstanceId,
+        command: Command,
+        ballot: Ballot,
+        config_version: u64,
+    },
 }
 
 impl Message {
@@ -255,6 +266,10 @@ impl Message {
                 id, config_version, ..
             }
             | Self::RecoveryValidation {
+                id, config_version, ..
+            }
+            | Self::HandoffLookup { id, config_version }
+            | Self::HandoffHint {
                 id, config_version, ..
             } => Some((*id, *config_version)),
             _ => None,
