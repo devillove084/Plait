@@ -26,7 +26,7 @@ mod frame;
 #[cfg(target_os = "linux")]
 mod gpu;
 #[cfg(target_os = "linux")]
-pub(crate) use gpu::Buffers as CudaBuffers;
+pub(crate) use gpu::Buffers as DeviceBuffers;
 #[cfg(target_os = "linux")]
 mod local;
 mod rankless;
@@ -51,7 +51,7 @@ pub struct Listener {
     local_shm: bool,
     local_ipc: bool,
     #[cfg(target_os = "linux")]
-    cuda: Option<(usize, Arc<cudarc::driver::CudaContext>)>,
+    device: Option<gpu::Device>,
 }
 
 #[derive(Default)]
@@ -61,7 +61,7 @@ struct LocalOptions {
     #[cfg(target_os = "linux")]
     ipc: bool,
     #[cfg(target_os = "linux")]
-    cuda: Option<(usize, Arc<cudarc::driver::CudaContext>)>,
+    device: Option<gpu::Device>,
 }
 
 impl Listener {
@@ -110,7 +110,7 @@ impl Listener {
             local_ipc: cfg!(target_os = "linux")
                 && std::env::var("PLAIT_NCCL_LOCAL_IPC").as_deref() == Ok("1"),
             #[cfg(target_os = "linux")]
-            cuda: None,
+            device: None,
         })
     }
 
@@ -175,7 +175,14 @@ impl Listener {
     ) {
         #[cfg(target_os = "linux")]
         if self.local_ipc {
-            self.cuda = _runtime.cuda_context().map(|context| (_device, context));
+            self.device = _runtime
+                .cuda_context()
+                .map(|context| gpu::Device::Cuda(_device, context))
+                .or_else(|| {
+                    _runtime
+                        .has_native_hggc_context()
+                        .then_some(gpu::Device::Ppu(_device))
+                });
         }
     }
 
@@ -191,7 +198,7 @@ impl Listener {
                 return LocalOptions {
                     shm: self.local_shm,
                     ipc: self.local_ipc,
-                    cuda: self.cuda.clone(),
+                    device: self.device.clone(),
                 };
             }
         }
@@ -201,7 +208,12 @@ impl Listener {
     fn wire_digest(&self, mut manifest: [u8; 32]) -> [u8; 32] {
         if self.local_shm || self.local_ipc {
             let mut digest = Sha256::new();
-            digest.update(b"plait-peer-local-v2");
+            let version = if self.local_ipc {
+                b"plait-peer-local-v3"
+            } else {
+                b"plait-peer-local-v2"
+            };
+            digest.update(version);
             digest.update([u8::from(self.local_shm), u8::from(self.local_ipc)]);
             digest.update(manifest);
             manifest = digest.finalize().into();
@@ -529,7 +541,7 @@ pub(crate) struct PeerGroup {
     #[cfg(target_os = "linux")]
     local_shm: bool,
     #[cfg(target_os = "linux")]
-    cuda: Option<gpu::Lane>,
+    device_lane: Option<gpu::Lane>,
     #[cfg(feature = "control")]
     grant_watch: std::sync::OnceLock<Arc<crate::control::GrantReporter>>,
 }
@@ -550,26 +562,25 @@ impl PeerGroup {
         replicated_egress_bytes: Option<u64>,
         requests: requests::Dispatcher,
         binding: Option<GrantBinding>,
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-        use_local: LocalOptions,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] use_local: LocalOptions,
     ) -> io::Result<Arc<Self>> {
         #[cfg(target_os = "linux")]
-        let (local, cuda) = {
+        let (local, device_lane) = {
             let arena = if use_local.shm || use_local.ipc {
                 local::Arena::negotiate(slot, &links, timeout, &requests, use_local.shm)?
             } else {
                 None
             };
-            let cuda = if use_local.ipc && arena.is_some() {
-                gpu::Lane::negotiate(slot, &links, timeout, use_local.cuda)?
+            let device_lane = if use_local.ipc && arena.is_some() {
+                gpu::Lane::negotiate(slot, &links, timeout, use_local.device)?
             } else {
                 None
             };
             if slot == 0 {
-                if cuda.is_some() {
+                if let Some(lane) = &device_lane {
                     eprintln!(
-                        "plait-nccl: local CUDA VMM lane enabled for {} peers",
+                        "plait-nccl: local {} lane enabled for {} peers",
+                        lane.mode().description(),
                         links.len()
                     );
                 }
@@ -580,8 +591,8 @@ impl PeerGroup {
                     );
                 }
             }
-            let arena = arena.filter(|_| use_local.shm || cuda.is_some());
-            (arena, cuda)
+            let arena = arena.filter(|_| use_local.shm || device_lane.is_some());
+            (arena, device_lane)
         };
         Ok(Arc::new(Self {
             slot,
@@ -599,7 +610,7 @@ impl PeerGroup {
             #[cfg(target_os = "linux")]
             local_shm: use_local.shm,
             #[cfg(target_os = "linux")]
-            cuda,
+            device_lane,
             #[cfg(feature = "control")]
             grant_watch: std::sync::OnceLock::new(),
         }))
@@ -875,14 +886,14 @@ impl PeerGroup {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn cuda_sum(
+    pub(crate) fn device_sum(
         &self,
         collective: Collective,
         bytes: usize,
     ) -> Option<plait_collective::ipc::PeerSumType> {
         use DataType::{Bfloat16, Float16, Float32};
         use plait_collective::ipc::PeerSumType;
-        if !self.cuda.as_ref()?.supports(bytes) {
+        if !self.device_lane.as_ref()?.supports(bytes) {
             return None;
         }
         match collective {
@@ -894,20 +905,20 @@ impl PeerGroup {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn execute_cuda_timed(
+    pub(crate) fn execute_device_timed(
         &self,
         collective: Collective,
         dtype: plait_collective::ipc::PeerSumType,
-        buffers: CudaBuffers,
+        buffers: DeviceBuffers,
         runtime: &dyn crate::DeviceRuntime,
         phases: &mut crate::profile::Phases,
     ) -> io::Result<()> {
         let sequence = self.reserve(Ok)?;
-        let lane = self.cuda.as_ref().expect("negotiated CUDA lane");
+        let lane = self.device_lane.as_ref().expect("negotiated device lane");
         let arena = self
             .local
             .as_ref()
-            .expect("CUDA lane needs local rendezvous");
+            .expect("device lane needs local rendezvous");
         let bytes = buffers.bytes;
         let (_, scalar, _, _) = collective.wire();
         self.execute_in_order(sequence, || {
@@ -922,12 +933,12 @@ impl PeerGroup {
                     self,
                     sequence,
                     header,
-                    local::Route::Cuda,
+                    local::Route::Device,
                     None,
                     &mut phases.wire,
                 )?;
                 self.live()?;
-                if route == local::Route::Cuda {
+                if route == local::Route::Device {
                     let count = (bytes / scalar.bytes()) as i32;
                     phases
                         .fold

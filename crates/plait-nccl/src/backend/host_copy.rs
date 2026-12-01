@@ -139,6 +139,10 @@ impl HostCopyRuntime {
 }
 
 impl DeviceRuntime for HostCopyRuntime {
+    fn has_native_hggc_context(&self) -> bool {
+        self.name == "HGGC"
+    }
+
     fn copy_host_to_device(&self, target: u64, source: &[u8]) -> Result<(), BackendError> {
         if source.is_empty() {
             return Ok(());

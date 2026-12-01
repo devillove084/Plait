@@ -702,7 +702,7 @@ fn execute_peer_collective(
     let log = profile::log();
     let mut phases = profile::Phases::new(log.is_some());
     #[cfg(target_os = "linux")]
-    if let Some(dtype) = group.cuda_sum(op, bytes) {
+    if let Some(dtype) = group.device_sum(op, bytes) {
         if comm
             .compatibility
             .finalized
@@ -710,14 +710,14 @@ fn execute_peer_collective(
         {
             return NCCL_INVALID_USAGE;
         }
-        let buffers = peer::CudaBuffers {
+        let buffers = peer::DeviceBuffers {
             input: send as u64,
             output: recv as u64,
             bytes,
             stream: stream as u64,
         };
         if let Err(error) =
-            group.execute_cuda_timed(op, dtype, buffers, comm.runtime.as_ref(), &mut phases)
+            group.execute_device_timed(op, dtype, buffers, comm.runtime.as_ref(), &mut phases)
         {
             let device_error = error
                 .get_ref()

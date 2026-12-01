@@ -1,4 +1,4 @@
-//! A version-scoped CUDA VMM lane for same-host AllReduce.
+//! Version-scoped POSIX VMM transport for same-host AllReduce.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -7,8 +7,8 @@ use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cudarc::driver::{CudaContext, DriverError, sys};
-use plait_collective::ipc::{PeerSumKernel, PeerSumType, VmmRegion};
+use cudarc::driver::CudaContext;
+use plait_collective::ipc::PeerSumType;
 use plait_core::NodeId;
 
 use super::{Link, local};
@@ -18,12 +18,64 @@ const BANK_BYTES: usize = 256 * 1024;
 const REGION_BYTES: usize = 2 * BANK_BYTES;
 const MAX_PEERS: usize = 8;
 const TOKEN_BYTES: usize = 16;
-const OFFER_BYTES: usize = 2 * TOKEN_BYTES;
+const MODE_OFFSET: usize = 2 * TOKEN_BYTES;
+const OFFER_BYTES: usize = MODE_OFFSET + 1;
+
+mod cuda;
+mod ppu;
+
+#[derive(Clone)]
+pub(super) enum Device {
+    Cuda(usize, Arc<CudaContext>),
+    Ppu(usize),
+}
+
+impl Device {
+    fn open(self) -> io::Result<Box<dyn Backend>> {
+        match self {
+            Self::Cuda(device, context) => Ok(Box::new(cuda::Cuda::new(device, context)?)),
+            Self::Ppu(device) => Ok(Box::new(ppu::Ppu::new(device)?)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum Mode {
+    CudaReadOnly = 1,
+    PpuReadWrite = 2,
+}
+
+impl Mode {
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::CudaReadOnly => "CUDA VMM",
+            Self::PpuReadWrite => "PPU VMM (read/write)",
+        }
+    }
+}
+
+trait Mapping: Send + Sync {
+    fn address(&self) -> u64;
+}
+
+trait Backend: Send + Sync {
+    fn mode(&self) -> Mode;
+    fn allocate(&self, bytes: usize) -> io::Result<(Box<dyn Mapping>, OwnedFd)>;
+    fn import(&self, fd: OwnedFd, bytes: usize) -> io::Result<Box<dyn Mapping>>;
+    fn stage(&self, target: u64, buffers: Buffers) -> Result<(), BackendError>;
+    fn reduce(
+        &self,
+        dtype: PeerSumType,
+        count: i32,
+        inputs: &[u64],
+        buffers: Buffers,
+    ) -> Result<(), BackendError>;
+}
 
 pub(super) struct Lane {
-    context: Arc<CudaContext>,
-    kernel: PeerSumKernel,
-    regions: Vec<VmmRegion>,
+    backend: Box<dyn Backend>,
+    regions: Vec<Box<dyn Mapping>>,
     slot: usize,
 }
 
@@ -40,35 +92,33 @@ struct Offer {
     token: [u8; TOKEN_BYTES],
     socket: UnixDatagram,
     handle: OwnedFd,
-    region: VmmRegion,
-    kernel: PeerSumKernel,
+    region: Box<dyn Mapping>,
+    backend: Box<dyn Backend>,
 }
 
 impl Offer {
-    fn new(device: usize, context: Arc<CudaContext>, timeout: Duration) -> io::Result<Self> {
+    fn new(device: Device, timeout: Duration) -> io::Result<Self> {
         let address = *NodeId::random().as_bytes();
         let token = *NodeId::random().as_bytes();
         let socket = UnixDatagram::bind_addr(&socket_address(&address)?)?;
         socket.set_read_timeout(Some(timeout))?;
-        let region = VmmRegion::alloc(device, REGION_BYTES).map_err(io::Error::other)?;
-        let kernel = PeerSumKernel::current(context).map_err(io::Error::other)?;
-        let fd = region.export_fd().map_err(io::Error::other)?;
-        // SAFETY: a successful export returns an owned POSIX descriptor.
-        let handle = unsafe { OwnedFd::from_raw_fd(fd) };
+        let backend = device.open()?;
+        let (region, handle) = backend.allocate(REGION_BYTES)?;
         Ok(Self {
             address,
             token,
             socket,
             handle,
             region,
-            kernel,
+            backend,
         })
     }
 
     fn encoded(&self) -> [u8; OFFER_BYTES] {
         let mut encoded = [0; OFFER_BYTES];
         encoded[..TOKEN_BYTES].copy_from_slice(&self.address);
-        encoded[TOKEN_BYTES..].copy_from_slice(&self.token);
+        encoded[TOKEN_BYTES..MODE_OFFSET].copy_from_slice(&self.token);
+        encoded[MODE_OFFSET] = self.backend.mode() as u8;
         encoded
     }
 }
@@ -78,38 +128,37 @@ impl Lane {
         slot: usize,
         links: &[Option<Link>],
         timeout: Duration,
-        cuda: Option<(usize, Arc<CudaContext>)>,
+        device: Option<Device>,
     ) -> io::Result<Option<Self>> {
         if !(2..=MAX_PEERS).contains(&links.len()) {
             return Ok(None);
         }
-        // The Unix exchange is optional. Its deadline leaves time for every
-        // peer to agree on the result on the authenticated collective links.
+        // The authenticated group selects one handle format and access mode
+        // before any descriptors are transferred outside its TCP links.
         let local_timeout = timeout.min(Duration::from_millis(500));
-        let own = cuda
-            .as_ref()
-            .and_then(|(device, context)| Offer::new(*device, context.clone(), local_timeout).ok());
+        let own = device.and_then(|device| Offer::new(device, local_timeout).ok());
         let offers = local::exchange(
             links,
             &own.as_ref().map_or([0; OFFER_BYTES], Offer::encoded),
-            *b"PLAIT-PEER-CUDA-OFFER--1",
+            *b"PLAIT-PEER-DEV-OFFER---1",
             timeout,
         )?;
-        if own.is_none()
-            || offers
-                .iter()
-                .enumerate()
-                .any(|(index, offer)| index != slot && *offer == [0; OFFER_BYTES])
+        let Some(own) = own else {
+            return Ok(None);
+        };
+        let mode = own.backend.mode() as u8;
+        if offers
+            .iter()
+            .enumerate()
+            .any(|(peer, entry)| peer != slot && entry[MODE_OFFSET] != mode)
         {
             return Ok(None);
         }
-        let lane = cuda.zip(own).and_then(|((device, context), own)| {
-            Self::open(slot, device, context, own, &offers, local_timeout).ok()
-        });
+        let lane = Self::open(slot, own, &offers, local_timeout).ok();
         let confirmations = local::exchange(
             links,
             &[u8::from(lane.is_some())],
-            *b"PLAIT-PEER-CUDA-READY--1",
+            *b"PLAIT-PEER-DEV-READY---1",
             timeout,
         )?;
         if confirmations
@@ -124,8 +173,6 @@ impl Lane {
 
     fn open(
         slot: usize,
-        device: usize,
-        context: Arc<CudaContext>,
         own: Offer,
         offers: &[[u8; OFFER_BYTES]],
         timeout: Duration,
@@ -138,7 +185,7 @@ impl Lane {
                 send_handle(&sender, &own.token, &own.handle)?;
             }
         }
-        let mut regions: Vec<Option<VmmRegion>> = (0..offers.len()).map(|_| None).collect();
+        let mut regions: Vec<Option<Box<dyn Mapping>>> = (0..offers.len()).map(|_| None).collect();
         regions[slot] = Some(own.region);
         let deadline = Instant::now() + timeout;
         for _ in 1..offers.len() {
@@ -146,26 +193,23 @@ impl Lane {
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "CUDA peer handle exchange",
+                    "device peer handle exchange",
                 ));
             }
             own.socket.set_read_timeout(Some(remaining))?;
             let (token, handle) = receive_handle(&own.socket)?;
             let peer = offers
                 .iter()
-                .position(|offer| offer[TOKEN_BYTES..] == token)
+                .position(|offer| offer[TOKEN_BYTES..MODE_OFFSET] == token)
                 .filter(|&peer| regions[peer].is_none())
-                .ok_or_else(|| io::Error::other("unexpected CUDA peer handle"))?;
-            let region = VmmRegion::import_read_only(handle.as_raw_fd(), device, REGION_BYTES)
-                .map_err(io::Error::other)?;
-            regions[peer] = Some(region);
+                .ok_or_else(|| io::Error::other("unexpected device peer handle"))?;
+            regions[peer] = Some(own.backend.import(handle, REGION_BYTES)?);
         }
         Ok(Self {
-            context,
-            kernel: own.kernel,
+            backend: own.backend,
             regions: regions
                 .into_iter()
-                .map(|region| region.expect("complete CUDA offer"))
+                .map(|region| region.expect("complete device offer"))
                 .collect(),
             slot,
         })
@@ -175,16 +219,13 @@ impl Lane {
         (1..=BANK_BYTES).contains(&bytes)
     }
 
+    pub(super) fn mode(&self) -> Mode {
+        self.backend.mode()
+    }
+
     pub(super) fn publish(&self, bank: usize, buffers: Buffers) -> Result<(), BackendError> {
-        self.context
-            .bind_to_thread()
-            .map_err(|error| device_error("bind CUDA context", error.0))?;
-        let target = self.regions[self.slot].device_address() + (bank * BANK_BYTES) as u64;
-        let stream = buffers.stream as sys::CUstream;
-        let copied =
-            unsafe { sys::cuMemcpyDtoDAsync_v2(target, buffers.input, buffers.bytes, stream) };
-        check("stage CUDA peer input", copied)?;
-        synchronize(stream)
+        let target = self.regions[self.slot].address() + (bank * BANK_BYTES) as u64;
+        self.backend.stage(target, buffers)
     }
 
     pub(super) fn fold(
@@ -196,47 +237,12 @@ impl Lane {
     ) -> Result<(), BackendError> {
         let mut inputs = [0u64; MAX_PEERS];
         for (input, region) in inputs.iter_mut().zip(&self.regions) {
-            *input = region.device_address() + (bank * BANK_BYTES) as u64;
+            *input = region.address() + (bank * BANK_BYTES) as u64;
         }
-        let stream = buffers.stream as sys::CUstream;
-        // SAFETY: the lane owns all mappings, publication means the inputs are
-        // ready, and the caller keeps its output and stream live until return.
-        unsafe {
-            self.kernel.launch(
-                dtype,
-                &inputs[..self.regions.len()],
-                buffers.output,
-                count,
-                stream,
-            )
-        }
-        .map_err(|DriverError(status)| device_error("launch CUDA peer sum", status))?;
-        // A bank can only be published again after all peers reach the next
-        // sequence. Completing the kernel here puts GPU reads before that point.
-        synchronize(stream)
-    }
-}
-
-fn synchronize(stream: sys::CUstream) -> Result<(), BackendError> {
-    check("wait for CUDA peer stream", unsafe {
-        sys::cuStreamSynchronize(stream)
-    })
-}
-
-fn check(operation: &str, status: sys::CUresult) -> Result<(), BackendError> {
-    if status == sys::CUresult::CUDA_SUCCESS {
-        Ok(())
-    } else {
-        Err(device_error(operation, status))
-    }
-}
-
-fn device_error(operation: &str, status: sys::CUresult) -> BackendError {
-    let message = format!("{operation}: {status:?}");
-    if status == sys::CUresult::CUDA_ERROR_ECC_UNCORRECTABLE {
-        BackendError::WorkerUnavailable(message)
-    } else {
-        BackendError::Operation(message)
+        // The backend completes the caller stream before returning. The next
+        // sequence cannot overwrite a bank still in use by an older reduction.
+        self.backend
+            .reduce(dtype, count, &inputs[..self.regions.len()], buffers)
     }
 }
 

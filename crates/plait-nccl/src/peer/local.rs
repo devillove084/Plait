@@ -38,7 +38,7 @@ struct Proposal {
 pub(super) enum Route {
     Tcp,
     Shared,
-    Cuda,
+    Device,
 }
 
 #[repr(C, align(64))]

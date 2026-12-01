@@ -1,0 +1,37 @@
+#include <hggc_bf16.h>
+#include <hggc_fp16.h>
+
+struct PlaitPeerInputs {
+    const void* ptrs[16];
+};
+
+template <typename T>
+__device__ void plait_peer_sum(T* output, PlaitPeerInputs inputs, int peers, int elements) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= elements) {
+        return;
+    }
+    float sum = static_cast<float>(static_cast<const T*>(inputs.ptrs[0])[index]);
+    for (int slot = 1; slot < peers; ++slot) {
+        sum += static_cast<float>(static_cast<const T*>(inputs.ptrs[slot])[index]);
+    }
+    output[index] = static_cast<T>(sum);
+}
+
+extern "C" __global__ void plait_peer_sum_f32(
+    float* output, PlaitPeerInputs inputs, int peers, int elements
+) {
+    plait_peer_sum(output, inputs, peers, elements);
+}
+
+extern "C" __global__ void plait_peer_sum_f16(
+    __half* output, PlaitPeerInputs inputs, int peers, int elements
+) {
+    plait_peer_sum(output, inputs, peers, elements);
+}
+
+extern "C" __global__ void plait_peer_sum_bf16(
+    __ppu_bfloat16* output, PlaitPeerInputs inputs, int peers, int elements
+) {
+    plait_peer_sum(output, inputs, peers, elements);
+}

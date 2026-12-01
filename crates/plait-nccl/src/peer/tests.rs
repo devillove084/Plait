@@ -531,7 +531,7 @@ fn local_negotiation_agrees_to_fallback_when_one_grant_cannot_fit() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cuda_negotiation_falls_back_without_a_local_cuda_runtime() {
+fn device_negotiation_falls_back_without_a_local_device_runtime() {
     let (mut listeners, members) = listeners(3);
     for listener in &mut listeners {
         listener.local_ipc = true;
@@ -540,7 +540,7 @@ fn cuda_negotiation_falls_back_without_a_local_cuda_runtime() {
     assert!(
         groups
             .iter()
-            .all(|group| group.cuda.is_none() && group.local.is_none())
+            .all(|group| group.device_lane.is_none() && group.local.is_none())
     );
     thread::scope(|scope| {
         for group in groups {

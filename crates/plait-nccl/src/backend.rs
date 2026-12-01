@@ -48,6 +48,11 @@ pub trait DeviceRuntime: Send + Sync {
         None
     }
 
+    /// Whether this backend uses the native HGGC runtime and primary contexts.
+    fn has_native_hggc_context(&self) -> bool {
+        false
+    }
+
     fn copy_host_to_device_async(
         &self,
         target: u64,
