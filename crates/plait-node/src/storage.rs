@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use bincode::Options as _;
 use plait_consensus::{
@@ -16,12 +17,16 @@ use sha2::{Digest, Sha256};
 
 use crate::JoinTarget;
 
+mod compaction;
+
 const MAGIC: &[u8] = b"PLAIT-WAL\x01";
 const HEADER_BYTES: u64 = 16;
 const CHECKSUM_BYTES: u64 = 32;
 const COMPACT_GROWTH_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_NAME: &str = "replica.wal";
 const CHECKPOINT_NAME: &str = "replica.wal.next";
+const BACKGROUND_NAME: &str = "replica.wal.background";
+const COMPACTION_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub enum StorageMode {
@@ -83,6 +88,8 @@ pub(crate) struct Journal {
     pending_join: Option<JoinTarget>,
     bytes: u64,
     image_bytes: u64,
+    compaction: Option<compaction::Pending>,
+    retry_compaction_at: Option<Instant>,
 }
 
 impl Journal {
@@ -109,6 +116,8 @@ impl Journal {
             pending_join: None,
             bytes: MAGIC.len() as u64,
             image_bytes: MAGIC.len() as u64,
+            compaction: None,
+            retry_compaction_at: None,
         };
         let image = if initialize {
             journal.file.write_all(MAGIC)?;
@@ -118,16 +127,19 @@ impl Journal {
         } else {
             let saved = journal.replay()?;
             journal.remember_peers(&saved.image);
-            // An interrupted compaction can only leave an unpublished file.
-            journal.remove_unpublished_checkpoint()?;
+            // Interrupted compactions can only leave unpublished files.
+            remove_unpublished(&journal.dir.join(CHECKPOINT_NAME))?;
+            remove_unpublished(&journal.dir.join(BACKGROUND_NAME))?;
             Some(saved)
         };
         Ok((journal, image))
     }
 
     pub fn install(&mut self, image: Image) -> io::Result<()> {
+        self.cancel_compaction();
         self.remember_peers(&image);
-        self.image_bytes = MAGIC.len() as u64 + self.append(&Frame::Image(image))?;
+        self.append(&Frame::Image(image))?;
+        self.image_bytes = self.bytes;
         Ok(())
     }
 
@@ -140,6 +152,7 @@ impl Journal {
         if old_version.checked_add(1) != Some(successor_version) {
             return Err(invalid("invalid retirement epoch"));
         }
+        self.cancel_compaction();
         self.append(&Frame::Retired {
             old_version,
             successor_version,
@@ -156,15 +169,11 @@ impl Journal {
         if matches!(handoff, Some(HandoffUpdate::Checkpoint)) {
             return self.compact(replica);
         }
+        self.poll_compaction()?;
         let delta = replica.take_delta();
         let acceptor = replica.take_acceptor_delta();
         if delta.is_none() && acceptor.is_empty() && handoff.is_none() {
             return Ok(());
-        }
-        // Require at least a checkpoint's worth of new bytes. This keeps
-        // rewriting the full image amortized as the replica state grows.
-        if self.bytes - self.image_bytes >= min_growth.max(self.image_bytes) {
-            return self.compact(replica);
         }
         if let Some(HandoffUpdate::State(handoff)) = handoff {
             self.append(&Frame::HandoffDelta {
@@ -176,6 +185,17 @@ impl Journal {
             self.append(&Frame::RecoveryDelta { delta, acceptor })?;
         } else if let Some(delta) = delta {
             self.append(&Frame::Delta(delta))?;
+        }
+        // Require at least a checkpoint's worth of new bytes. This keeps
+        // rebuilding the image amortized as the replica state grows.
+        if self.compaction.is_none()
+            && self.bytes - self.image_bytes >= min_growth.max(self.image_bytes)
+            && self
+                .retry_compaction_at
+                .is_none_or(|at| Instant::now() >= at)
+            && let Err(error) = self.start_compaction()
+        {
+            self.defer_compaction(error);
         }
         Ok(())
     }
@@ -189,12 +209,16 @@ impl Journal {
         let size = write_frame(&mut self.file, frame)?;
         self.file.sync_all()?;
         self.bytes += size;
+        if let Some(compaction) = &self.compaction {
+            compaction.advance(self.bytes);
+        }
         Ok(size)
     }
 
     fn compact<S: StateMachine>(&mut self, replica: &mut Replica<S>) -> io::Result<()> {
+        self.cancel_compaction();
         let (snapshot, acceptor) = replica.durable_snapshot();
-        let checkpoint = Checkpoint {
+        let frame = checkpoint_frame(Recovered {
             image: Image {
                 id: self.id,
                 snapshot,
@@ -202,14 +226,8 @@ impl Journal {
                 pending_join: self.pending_join.clone(),
             },
             acceptor,
-        };
-        let frame = match replica.handoff_state() {
-            Some(handoff) => Frame::HandoffCheckpoint {
-                checkpoint,
-                handoff: Box::new(handoff),
-            },
-            None => Frame::Checkpoint(checkpoint),
-        };
+            handoff: replica.handoff_state(),
+        });
         let staged = self.dir.join(CHECKPOINT_NAME);
         let mut replacement = OpenOptions::new()
             .read(true)
@@ -219,150 +237,193 @@ impl Journal {
         replacement.write_all(MAGIC)?;
         let size = MAGIC.len() as u64 + write_frame(&mut replacement, &frame)?;
         replacement.sync_all()?;
-        // The writer lock is on a separate file. Publish the new journal only
-        // after its complete frame is durable, then sync the rename.
+        // The writer lock is on a separate file and outlives both descriptors.
         std::fs::rename(staged, self.dir.join(WAL_NAME))?;
-        File::open(&self.dir)?.sync_all()?;
-        self.file = replacement;
-        self.bytes = size;
-        self.image_bytes = size;
+        self.adopt_checkpoint(replacement, size, size)?;
         replica.track_deltas();
         Ok(())
     }
 
-    fn remove_unpublished_checkpoint(&self) -> io::Result<()> {
-        match std::fs::remove_file(self.dir.join(CHECKPOINT_NAME)) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+    fn adopt_checkpoint(
+        &mut self,
+        replacement: File,
+        bytes: u64,
+        image_bytes: u64,
+    ) -> io::Result<()> {
+        self.file = replacement;
+        self.bytes = bytes;
+        self.image_bytes = image_bytes;
+        File::open(&self.dir)?.sync_all()
     }
 
     fn replay(&mut self) -> io::Result<Recovered> {
         let bytes = self.file.metadata()?.len();
-        let mut reader = BufReader::new(&self.file);
-        let mut magic = [0; MAGIC.len()];
-        reader.read_exact(&mut magic)?;
-        if magic != MAGIC {
-            return Err(invalid("unknown replica journal format"));
-        }
-        let mut offset = MAGIC.len() as u64;
-        let mut replay: Option<Replay> = None;
-        while bytes - offset >= HEADER_BYTES {
-            let mut header = [0; HEADER_BYTES as usize];
-            reader.read_exact(&mut header)?;
-            let length = u64::from_le_bytes(header[..8].try_into().unwrap());
-            let inverse = u64::from_le_bytes(header[8..].try_into().unwrap());
-            if length == 0 || length != !inverse {
-                return Err(invalid("invalid journal frame header"));
-            }
-            let available = bytes - offset - HEADER_BYTES;
-            if available < CHECKSUM_BYTES || length > available - CHECKSUM_BYTES {
-                break;
-            }
-            let capacity = usize::try_from(length).map_err(invalid)?;
-            let mut payload = Vec::new();
-            payload
-                .try_reserve_exact(capacity)
-                .map_err(io::Error::other)?;
-            payload.resize(capacity, 0);
-            reader.read_exact(&mut payload)?;
-            let mut checksum = [0; CHECKSUM_BYTES as usize];
-            reader.read_exact(&mut checksum)?;
-            if checksum != <[u8; 32]>::from(Sha256::digest(&payload)) {
-                return Err(invalid("replica journal checksum mismatch"));
-            }
-            match codec()
-                .with_limit(length)
-                .deserialize(&payload)
-                .map_err(invalid)?
-            {
-                Frame::Image(image) => {
-                    let (acceptor, handoff) = replay
-                        .take()
-                        .map(|replica| (replica.acceptor, replica.handoff))
-                        .unwrap_or_default();
-                    replay = Some(Replay::new(image, acceptor, handoff, self.id)?);
-                    self.image_bytes = MAGIC.len() as u64 + HEADER_BYTES + length + CHECKSUM_BYTES;
-                }
-                Frame::Delta(delta) => replay
-                    .as_mut()
-                    .ok_or_else(|| invalid("delta before image"))?
-                    .apply(delta),
-                Frame::RecoveryDelta { delta, acceptor } => {
-                    let replica = replay
-                        .as_mut()
-                        .ok_or_else(|| invalid("promise before image"))?;
-                    if let Some(delta) = delta {
-                        replica.apply(delta);
-                    }
-                    replica.apply_acceptor_delta(acceptor)?;
-                }
-                Frame::Checkpoint(saved) => {
-                    if offset != MAGIC.len() as u64 {
-                        return Err(invalid("checkpoint must be the first journal frame"));
-                    }
-                    replay = Some(Replay::new(saved.image, saved.acceptor, None, self.id)?);
-                    self.image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
-                }
-                Frame::HandoffDelta {
-                    delta,
-                    acceptor,
-                    handoff,
-                } => {
-                    let replica = replay
-                        .as_mut()
-                        .ok_or_else(|| invalid("handoff before image"))?;
-                    if let Some(delta) = delta {
-                        replica.apply(delta);
-                    }
-                    replica.apply_acceptor_delta(acceptor)?;
-                    replica.handoff = Some(*handoff);
-                }
-                Frame::HandoffCheckpoint {
-                    checkpoint,
-                    handoff,
-                } => {
-                    if offset != MAGIC.len() as u64 {
-                        return Err(invalid("checkpoint must be the first journal frame"));
-                    }
-                    replay = Some(Replay::new(
-                        checkpoint.image,
-                        checkpoint.acceptor,
-                        Some(*handoff),
-                        self.id,
-                    )?);
-                    self.image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
-                }
-                Frame::Retired {
-                    old_version,
-                    successor_version,
-                } => {
-                    if replay.as_ref().is_none_or(|state| {
-                        state.image.snapshot.config.version() != old_version
-                            || !state.image.snapshot.config.is_voter(self.id)
-                    }) || old_version.checked_add(1) != Some(successor_version)
-                    {
-                        return Err(invalid("retirement does not match the saved electorate"));
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("voter retired by configuration {successor_version}"),
-                    ));
-                }
-            }
-            offset += HEADER_BYTES + length + CHECKSUM_BYTES;
-        }
-        let saved = replay
-            .ok_or_else(|| invalid("replica journal has no complete initial image"))?
-            .finish();
+        let (saved, offset, image_bytes) = scan(&self.file, self.id, bytes, || false)?;
         if offset < bytes {
             self.file.set_len(offset)?;
             self.file.sync_all()?;
         }
         self.bytes = offset;
+        self.image_bytes = image_bytes;
         Ok(saved)
     }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        self.cancel_compaction();
+    }
+}
+
+fn checkpoint_frame(saved: Recovered) -> Frame {
+    let checkpoint = Checkpoint {
+        image: saved.image,
+        acceptor: saved.acceptor,
+    };
+    match saved.handoff {
+        Some(handoff) => Frame::HandoffCheckpoint {
+            checkpoint,
+            handoff: Box::new(handoff),
+        },
+        None => Frame::Checkpoint(checkpoint),
+    }
+}
+
+fn remove_unpublished(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn scan(
+    file: &File,
+    id: NodeId,
+    bytes: u64,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<(Recovered, u64, u64)> {
+    let mut reader = BufReader::new(file.take(bytes));
+    let mut magic = [0; MAGIC.len()];
+    reader.read_exact(&mut magic)?;
+    if magic != MAGIC {
+        return Err(invalid("unknown replica journal format"));
+    }
+    let mut offset = MAGIC.len() as u64;
+    let mut image_bytes = offset;
+    let mut replay: Option<Replay> = None;
+    while bytes - offset >= HEADER_BYTES {
+        if cancelled() {
+            return Err(io::Error::other("replica checkpoint cancelled"));
+        }
+        let mut header = [0; HEADER_BYTES as usize];
+        reader.read_exact(&mut header)?;
+        let length = u64::from_le_bytes(header[..8].try_into().unwrap());
+        let inverse = u64::from_le_bytes(header[8..].try_into().unwrap());
+        if length == 0 || length != !inverse {
+            return Err(invalid("invalid journal frame header"));
+        }
+        let available = bytes - offset - HEADER_BYTES;
+        if available < CHECKSUM_BYTES || length > available - CHECKSUM_BYTES {
+            break;
+        }
+        let capacity = usize::try_from(length).map_err(invalid)?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(capacity)
+            .map_err(io::Error::other)?;
+        payload.resize(capacity, 0);
+        reader.read_exact(&mut payload)?;
+        let mut checksum = [0; CHECKSUM_BYTES as usize];
+        reader.read_exact(&mut checksum)?;
+        if checksum != <[u8; 32]>::from(Sha256::digest(&payload)) {
+            return Err(invalid("replica journal checksum mismatch"));
+        }
+        match codec()
+            .with_limit(length)
+            .deserialize(&payload)
+            .map_err(invalid)?
+        {
+            Frame::Image(image) => {
+                let (acceptor, handoff) = replay
+                    .take()
+                    .map(|replica| (replica.acceptor, replica.handoff))
+                    .unwrap_or_default();
+                replay = Some(Replay::new(image, acceptor, handoff, id)?);
+                image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
+            }
+            Frame::Delta(delta) => replay
+                .as_mut()
+                .ok_or_else(|| invalid("delta before image"))?
+                .apply(delta),
+            Frame::RecoveryDelta { delta, acceptor } => {
+                let replica = replay
+                    .as_mut()
+                    .ok_or_else(|| invalid("promise before image"))?;
+                if let Some(delta) = delta {
+                    replica.apply(delta);
+                }
+                replica.apply_acceptor_delta(acceptor)?;
+            }
+            Frame::Checkpoint(saved) => {
+                if offset != MAGIC.len() as u64 {
+                    return Err(invalid("checkpoint must be the first journal frame"));
+                }
+                replay = Some(Replay::new(saved.image, saved.acceptor, None, id)?);
+                image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
+            }
+            Frame::HandoffDelta {
+                delta,
+                acceptor,
+                handoff,
+            } => {
+                let replica = replay
+                    .as_mut()
+                    .ok_or_else(|| invalid("handoff before image"))?;
+                if let Some(delta) = delta {
+                    replica.apply(delta);
+                }
+                replica.apply_acceptor_delta(acceptor)?;
+                replica.handoff = Some(*handoff);
+            }
+            Frame::HandoffCheckpoint {
+                checkpoint,
+                handoff,
+            } => {
+                if offset != MAGIC.len() as u64 {
+                    return Err(invalid("checkpoint must be the first journal frame"));
+                }
+                replay = Some(Replay::new(
+                    checkpoint.image,
+                    checkpoint.acceptor,
+                    Some(*handoff),
+                    id,
+                )?);
+                image_bytes = offset + HEADER_BYTES + length + CHECKSUM_BYTES;
+            }
+            Frame::Retired {
+                old_version,
+                successor_version,
+            } => {
+                if replay.as_ref().is_none_or(|state| {
+                    state.image.snapshot.config.version() != old_version
+                        || !state.image.snapshot.config.is_voter(id)
+                }) || old_version.checked_add(1) != Some(successor_version)
+                {
+                    return Err(invalid("retirement does not match the saved electorate"));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("voter retired by configuration {successor_version}"),
+                ));
+            }
+        }
+        offset += HEADER_BYTES + length + CHECKSUM_BYTES;
+    }
+    let saved = replay
+        .ok_or_else(|| invalid("replica journal has no complete initial image"))?
+        .finish();
+    Ok((saved, offset, image_bytes))
 }
 
 struct Replay {
@@ -566,6 +627,21 @@ mod tests {
         }
     }
 
+    fn await_prepared(journal: &Journal) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !journal.compaction.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < until, "checkpoint worker timed out");
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+
+    fn finish_compaction(journal: &mut Journal) {
+        while journal.compaction.is_some() {
+            await_prepared(journal);
+            journal.poll_compaction().unwrap();
+        }
+    }
+
     #[test]
     fn sealed_handoff_keeps_the_ballot_and_freezes_after_restart() {
         let trace = std::env::var_os("PLAIT_TLC_DURABLE_HANDOFF_TRACE").is_some();
@@ -673,7 +749,9 @@ mod tests {
         let certificate = chosen
             .certify_successor([ready.clone(), b.mark_handoff_ready().unwrap()])
             .unwrap();
+        journal.start_compaction().unwrap();
         journal.compact(&mut a).unwrap();
+        assert!(!dir.0.join(BACKGROUND_NAME).exists());
         drop(journal);
 
         let (mut journal, mut a) = dir.reopen(left);
@@ -1013,6 +1091,7 @@ mod tests {
         journal
             .record_with_compaction_threshold(&mut replica, 1)
             .unwrap();
+        finish_compaction(&mut journal);
         assert_eq!(journal.bytes, journal.image_bytes);
         drop(journal);
 
@@ -1143,6 +1222,7 @@ mod tests {
         journal
             .record_with_compaction_threshold(&mut replica, 1)
             .unwrap();
+        finish_compaction(&mut journal);
         assert!(journal.bytes < before);
         assert_eq!(journal.bytes, journal.image_bytes);
         assert_eq!(journal.file.metadata().unwrap().len(), journal.bytes);
@@ -1203,16 +1283,16 @@ mod tests {
         journal.record(&mut replica).unwrap();
         let published = dir.0.join(WAL_NAME);
         let previous = std::fs::read(&published).unwrap();
-        let unpublished = dir.0.join(CHECKPOINT_NAME);
-        std::fs::write(&unpublished, b"incomplete checkpoint").unwrap();
-
-        // A failed replacement must keep the previous durable journal.
+        let synchronous = dir.0.join(CHECKPOINT_NAME);
+        std::fs::write(&synchronous, b"incomplete checkpoint").unwrap();
         replica.propose(Command::Nop, 2).unwrap();
-        assert!(
-            journal
-                .record_with_compaction_threshold(&mut replica, 1)
-                .is_err()
-        );
+        assert!(journal.compact(&mut replica).is_err());
+        let unpublished = dir.0.join(BACKGROUND_NAME);
+        journal.start_compaction().unwrap();
+        await_prepared(&journal);
+
+        // A process loss can leave the staged file complete but unpublished.
+        drop(journal.compaction.take());
         assert_eq!(std::fs::read(&published).unwrap(), previous);
         drop(journal);
 
@@ -1223,6 +1303,102 @@ mod tests {
         );
         assert_eq!(std::fs::read(published).unwrap(), previous);
         assert!(!unpublished.exists());
+        assert!(!synchronous.exists());
+    }
+
+    #[test]
+    fn background_checkpoint_catches_up_large_batches_before_publishing_a_small_tail() {
+        use plait_core::{ShardId, TensorId, TensorKey};
+
+        let id = NodeId::derive("checkpoint-catchup");
+        let mut replica = Replica::new(
+            id,
+            ClusterConfig::bootstrap([id]),
+            Runtime::new(),
+            Options::default(),
+        );
+        let dir = TestDirectory::new();
+        let mut journal = dir.initialize(&replica);
+        replica.track_deltas();
+        replica.propose(Command::Nop, 1).unwrap();
+        journal.record(&mut replica).unwrap();
+        journal.start_compaction().unwrap();
+        await_prepared(&journal);
+        let cut = journal.bytes;
+        replica
+            .propose(
+                Command::Publish {
+                    key: TensorKey::new(TensorId(7), ShardId(0)),
+                    version: 1,
+                    values: vec![4.0; 64 * 1024],
+                },
+                2,
+            )
+            .unwrap();
+        journal
+            .append(&Frame::Delta(replica.take_delta().unwrap()))
+            .unwrap();
+        assert!(journal.bytes - cut > compaction::MAX_PUBLISH_TAIL);
+        journal.poll_compaction().unwrap();
+        assert!(
+            journal.compaction.is_some(),
+            "the large tail must stay off the writer"
+        );
+        await_prepared(&journal);
+
+        let missing = InstanceId {
+            proposer: id,
+            counter: 100,
+        };
+        let promised = Ballot::new(12, id);
+        journal
+            .append(&Frame::RecoveryDelta {
+                delta: None,
+                acceptor: AcceptorState {
+                    promises: BTreeMap::from([(missing, promised)]),
+                    ..AcceptorState::default()
+                },
+            })
+            .unwrap();
+        journal.poll_compaction().unwrap();
+        assert!(journal.compaction.is_none());
+        assert!(!dir.0.join(BACKGROUND_NAME).exists());
+        drop(journal);
+
+        let (_, saved) = Journal::open(dir.resume(), id).unwrap();
+        let saved = saved.unwrap();
+        assert_eq!(saved.acceptor.promises.get(&missing), Some(&promised));
+        assert_eq!(
+            codec().serialize(&saved.image.snapshot).unwrap(),
+            codec().serialize(&replica.snapshot()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn retirement_cancels_a_prepared_background_checkpoint() {
+        let id = NodeId::derive("checkpoint-retired-voter");
+        let replica = Replica::new(
+            id,
+            ClusterConfig::bootstrap([id]),
+            Runtime::new(),
+            Options::default(),
+        );
+        let dir = TestDirectory::new();
+        let mut journal = dir.initialize(&replica);
+        journal.start_compaction().unwrap();
+        await_prepared(&journal);
+        journal.retire(0, 1).unwrap();
+        journal.poll_compaction().unwrap();
+        assert!(!dir.0.join(BACKGROUND_NAME).exists());
+        drop(journal);
+
+        let error = Journal::open(dir.resume(), id).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error
+                .to_string()
+                .contains("voter retired by configuration 1")
+        );
     }
 
     #[test]

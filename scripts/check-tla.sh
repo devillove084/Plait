@@ -12,6 +12,7 @@ tlc -deadlock -config specs/PlaitOrderingNetwork.cfg specs/PlaitOrderingNetwork.
 tlc -deadlock -config specs/PlaitFastRecovery.cfg specs/PlaitFastRecovery.tla
 tlc -deadlock -config specs/PlaitPeerLocalBanks.cfg specs/PlaitPeerLocalBanks.tla
 tlc -deadlock -config specs/PlaitPeerDeferredOutput.cfg specs/PlaitPeerDeferredOutput.tla
+tlc -deadlock -config specs/PlaitWalCheckpoint.cfg specs/PlaitWalCheckpoint.tla
 tlc -deadlock -config specs/PlaitMembershipFence.cfg specs/PlaitMembershipFence.tla
 tlc -deadlock -config specs/PlaitMembershipFenceLearner.cfg specs/PlaitMembershipFence.tla
 tlc -deadlock -config specs/PlaitHandoffChoice.cfg specs/PlaitHandoffChoice.tla
