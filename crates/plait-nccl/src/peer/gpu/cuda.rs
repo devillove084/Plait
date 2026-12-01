@@ -5,14 +5,17 @@ use std::sync::{Arc, Mutex};
 use cudarc::driver::{CudaContext, CudaEvent, DriverError, sys};
 use plait_collective::ipc::{PeerSumKernel, PeerSumType, VmmRegion};
 
-use super::{Backend, Buffers, Mapping, Mode};
+use super::{Backend, Buffers, MAX_PEERS, Mapping, Mode, SHARD_ALIGNMENT};
 use crate::BackendError;
+
+const MIN_STAGED_SHARD_BYTES: usize = 256 * 1024;
 
 pub(super) struct Cuda {
     device: usize,
     context: Arc<CudaContext>,
     kernel: PeerSumKernel,
     output: Option<OutputFence>,
+    reduce_scratch: Option<VmmRegion>,
 }
 
 struct OutputFence {
@@ -21,7 +24,11 @@ struct OutputFence {
 }
 
 impl Cuda {
-    pub(super) fn new(device: usize, context: Arc<CudaContext>) -> io::Result<Self> {
+    pub(super) fn new(
+        device: usize,
+        context: Arc<CudaContext>,
+        bank_bytes: usize,
+    ) -> io::Result<Self> {
         let kernel = PeerSumKernel::current(context.clone()).map_err(io::Error::other)?;
         let output =
             if std::env::var_os("PLAIT_NCCL_CUDA_DEFER_OUTPUT").is_some_and(|value| value == "1") {
@@ -32,12 +39,45 @@ impl Cuda {
             } else {
                 None
             };
+        let reduce_scratch = if bank_bytes >= 2 * MIN_STAGED_SHARD_BYTES
+            && std::env::var_os("PLAIT_NCCL_CUDA_COPY_REDUCE").is_some_and(|value| value == "1")
+        {
+            VmmRegion::alloc(device, bank_bytes).ok()
+        } else {
+            None
+        };
         Ok(Self {
             device,
             context,
             kernel,
             output,
+            reduce_scratch,
         })
+    }
+
+    fn copy_reduce_inputs(
+        &self,
+        scratch: &VmmRegion,
+        inputs: &[u64],
+        owner: usize,
+        bytes: usize,
+        buffers: Buffers,
+        addresses: &mut [u64],
+    ) -> Result<(), BackendError> {
+        let stride = bytes.next_multiple_of(SHARD_ALIGNMENT);
+        // Start at different sources across owners. Keep pointers in slot
+        // order so staging preserves the original FP32 addition order.
+        addresses[owner] = inputs[owner];
+        for step in 1..inputs.len() {
+            let peer = (owner + step) % inputs.len();
+            let target = scratch.device_address() + ((step - 1) * stride) as u64;
+            if let Err(error) = self.copy(target, inputs[peer], bytes, buffers.stream) {
+                let _ = self.wait(buffers.stream);
+                return Err(error);
+            }
+            addresses[peer] = target;
+        }
+        Ok(())
     }
 }
 
@@ -137,12 +177,40 @@ impl Backend for Cuda {
         buffers: Buffers,
     ) -> Result<(), BackendError> {
         let stream = buffers.stream as sys::CUstream;
+        let mut addresses = [0u64; MAX_PEERS];
+        let scalar_bytes = if matches!(dtype, PeerSumType::Float32) {
+            4
+        } else {
+            2
+        };
+        let bytes = count as usize * scalar_bytes;
+        let staged = if let Some(scratch) = &self.reduce_scratch
+            && bytes >= MIN_STAGED_SHARD_BYTES
+            && bytes.next_multiple_of(SHARD_ALIGNMENT) * (inputs.len() - 1) <= scratch.bytes()
+            && let Some(owner) = inputs.iter().position(|address| *address == buffers.output)
+        {
+            self.copy_reduce_inputs(scratch, inputs, owner, bytes, buffers, &mut addresses)?;
+            true
+        } else {
+            false
+        };
+        let inputs = if staged {
+            &addresses[..inputs.len()]
+        } else {
+            inputs
+        };
         // SAFETY: the lane keeps the mappings live through stream completion.
-        unsafe {
+        // An in-place shard waits for the scratch reads before advertising
+        // completion to peers or admitting the next operation.
+        let result = unsafe {
             self.kernel
                 .launch(dtype, inputs, buffers.output, count, stream)
         }
-        .map_err(|DriverError(status)| device_error("launch CUDA peer sum", status))
+        .map_err(|DriverError(status)| device_error("launch CUDA peer sum", status));
+        if staged && result.is_err() {
+            let _ = self.wait(buffers.stream);
+        }
+        result
     }
 }
 

@@ -68,9 +68,11 @@ pub(super) enum Device {
 }
 
 impl Device {
-    fn open(self) -> io::Result<Box<dyn Backend>> {
+    fn open(self, bank_bytes: usize) -> io::Result<Box<dyn Backend>> {
         match self {
-            Self::Cuda(device, context) => Ok(Box::new(cuda::Cuda::new(device, context)?)),
+            Self::Cuda(device, context) => {
+                Ok(Box::new(cuda::Cuda::new(device, context, bank_bytes)?))
+            }
             Self::Ppu(device) => Ok(Box::new(ppu::Ppu::new(device)?)),
         }
     }
@@ -150,7 +152,7 @@ impl Offer {
         let token = *NodeId::random().as_bytes();
         let socket = UnixDatagram::bind_addr(&socket_address(&address)?)?;
         socket.set_read_timeout(Some(timeout))?;
-        let backend = device.open()?;
+        let backend = device.open(region_bytes / 2)?;
         let (region, handle) = backend.allocate(region_bytes)?;
         Ok(Self {
             address,

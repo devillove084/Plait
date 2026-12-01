@@ -2740,6 +2740,15 @@ reading. The communicator drains the earlier result before advertising
 its next arrival to peers or unmapping the banks. This mode applies when
 the CUDA event can be created.
 
+Set `PLAIT_NCCL_CUDA_COPY_REDUCE=1` before creating a CUDA peer
+communicator to stage remote inputs for sharded AllReduce. For a shard
+of at least 256 KiB, the copy engine can fetch its remote inputs into
+private device memory before the reduction kernel reads them. The kernel
+keeps the same addition order. Each enabled lane allocates one scratch
+buffer sized to its VMM bank for banks of at least 512 KiB. The lane uses
+direct peer reads if the scratch allocation fails or the inputs exceed
+its capacity.
+
 A failed TCP lane closes the affected communicator's sockets. Independent
 communicators retain their own sockets, sequence counters, and send queues.
 Each group holds two sockets per peer. This transport uses a fixed group
