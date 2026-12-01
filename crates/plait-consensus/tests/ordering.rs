@@ -381,6 +381,46 @@ fn membership_remove_excludes_node_from_quorum() {
 }
 
 #[test]
+fn restart_rebuilds_a_pending_cycle_that_depends_on_executed_history() {
+    let [local, sender] = [node("snapshot-local"), node("snapshot-sender")];
+    let config = ClusterConfig::bootstrap([local, sender]);
+    let options = Options::default();
+    let mut replica = Replica::new(local, config, Book::default(), options.clone());
+    let instance = |counter| InstanceId {
+        proposer: sender,
+        counter,
+    };
+    let [first, second, third] = [instance(1), instance(2), instance(3)];
+    let commit = |id, value, deps| Message::Commit {
+        id,
+        value: Value {
+            command: publish(value),
+            attrs: Attrs::new(id.counter, deps),
+            ballot: Ballot::zero(sender),
+        },
+    };
+    replica.handle(sender, commit(first, 10, BTreeSet::new()), 1);
+    replica.handle(
+        sender,
+        commit(second, 20, BTreeSet::from([first, third])),
+        2,
+    );
+    assert_eq!(replica.machine().order, [first]);
+
+    let mut restored = Replica::<Book>::from_snapshot(local, replica.snapshot(), options);
+    assert_eq!(restored.machine().order, [first]);
+
+    let close_cycle = commit(third, 30, BTreeSet::from([first, second]));
+    replica.handle(sender, close_cycle.clone(), 3);
+    restored.handle(sender, close_cycle, 3);
+
+    assert_eq!(restored.machine().order, [first, second, third]);
+    assert_eq!(restored.machine().order, replica.machine().order);
+    assert_eq!(restored.machine().value, 30);
+    assert!(restored.violations().is_empty());
+}
+
+#[test]
 fn dependency_lookup_learns_a_decision_from_a_surviving_voter_in_the_previous_epoch() {
     let [requester, survivor, removed] = [node("requester"), node("survivor"), node("removed")];
     let old = ClusterConfig::bootstrap([requester, survivor, removed]);

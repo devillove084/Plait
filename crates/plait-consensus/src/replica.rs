@@ -1694,16 +1694,6 @@ impl<S: StateMachine + Default> Replica<S> {
         }
         replica.executed = snapshot.executed_order.iter().copied().collect();
         replica.executed_order = snapshot.executed_order;
-        for (instance, record) in replica.records.clone() {
-            if matches!(record.phase, Phase::Committed | Phase::Executed) {
-                replica.execution.commit(
-                    instance,
-                    record.value.command.clone(),
-                    record.value.attrs.seq,
-                    &record.value.attrs.deps,
-                );
-            }
-        }
         for instance in replica.executed_order.clone() {
             replica.execution.mark_executed(instance);
             let Some(record) = replica.records.get(&instance) else {
@@ -1717,6 +1707,21 @@ impl<S: StateMachine + Default> Replica<S> {
             replica.index_applied_accesses(instance, &command);
             if let Some(record) = replica.records.get_mut(&instance) {
                 record.phase = Phase::Executed;
+            }
+        }
+        // Seed the executed set before building the pending graph. Rebuilding
+        // the history as live SCCs and then removing it repeatedly scans edges
+        // that cannot participate in another decision.
+        for (&instance, record) in &replica.records {
+            if !replica.executed.contains(&instance)
+                && matches!(record.phase, Phase::Committed | Phase::Executed)
+            {
+                replica.execution.commit(
+                    instance,
+                    record.value.command.clone(),
+                    record.value.attrs.seq,
+                    &record.value.attrs.deps,
+                );
             }
         }
         replica
