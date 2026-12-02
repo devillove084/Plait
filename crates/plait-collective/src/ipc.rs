@@ -391,6 +391,7 @@ pub struct PeerSumKernel {
     functions: [sys::CUfunction; 3],
     bf16_packed: sys::CUfunction,
     bf16_four: sys::CUfunction,
+    replay_functions: [sys::CUfunction; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -398,6 +399,31 @@ pub enum PeerSumType {
     Float32,
     Float16,
     Bfloat16,
+}
+
+impl PeerSumType {
+    fn index(self) -> usize {
+        match self {
+            Self::Float32 => 0,
+            Self::Float16 => 1,
+            Self::Bfloat16 => 2,
+        }
+    }
+}
+
+/// The replay window contains a cleared control page followed by payload.
+pub const PEER_REPLAY_CONTROL_BYTES: usize = 64 * 1024;
+pub const PEER_REPLAY_MAX_BYTES: usize = 256 * 1024;
+
+pub struct PeerReplayLaunch<'a> {
+    pub regions: &'a [u64],
+    pub slot: i32,
+    pub output: u64,
+    pub input: u64,
+    pub count: i32,
+    pub status: u64,
+    pub timeout_ns: u64,
+    pub stream: sys::CUstream,
 }
 
 // SAFETY: CUDA module handles are thread-independent and own their context.
@@ -427,6 +453,7 @@ impl PeerSumKernel {
                 functions: [std::ptr::null_mut(); 3],
                 bf16_packed: std::ptr::null_mut(),
                 bf16_four: std::ptr::null_mut(),
+                replay_functions: [std::ptr::null_mut(); 3],
             };
             let names = [
                 c"plait_peer_sum_f32",
@@ -459,6 +486,17 @@ impl PeerSumKernel {
                 },
                 "cuModuleGetFunction four-peer BF16 sum",
             )?;
+            let names = [
+                c"plait_peer_replay_f32",
+                c"plait_peer_replay_f16",
+                c"plait_peer_replay_bf16",
+            ];
+            for (function, name) in kernel.replay_functions.iter_mut().zip(names) {
+                check(
+                    unsafe { sys::cuModuleGetFunction(function, module, name.as_ptr()) },
+                    "cuModuleGetFunction replay sum",
+                )?;
+            }
             Ok(kernel)
         }
     }
@@ -487,11 +525,7 @@ impl PeerSumKernel {
             std::ptr::from_mut(&mut peers).cast::<c_void>(),
             std::ptr::from_mut(&mut count).cast::<c_void>(),
         ];
-        let index = match dtype {
-            PeerSumType::Float32 => 0,
-            PeerSumType::Float16 => 1,
-            PeerSumType::Bfloat16 => 2,
-        };
+        let index = dtype.index();
         let alignment_bits = inputs
             .iter()
             .copied()
@@ -519,6 +553,72 @@ impl PeerSumKernel {
                 1,
                 0,
                 stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if result != sys::CUresult::CUDA_SUCCESS {
+            return Err(DriverError(result));
+        }
+        Ok(())
+    }
+
+    /// Enqueue the GPU synchronization and reduction as one capturable kernel.
+    ///
+    /// # Safety
+    /// The input, output, status and initialized peer windows must be mapped
+    /// for this context until all executions finish. Each peer must submit
+    /// the same operations in order.
+    pub unsafe fn launch_replay(
+        &self,
+        dtype: PeerSumType,
+        launch: PeerReplayLaunch<'_>,
+    ) -> std::result::Result<(), DriverError> {
+        let mut regions = [0u64; 16];
+        let mut peers = launch.regions.len() as i32;
+        let mut slot = launch.slot;
+        let mut count = launch.count;
+        let scalar_bytes = if matches!(dtype, PeerSumType::Float32) {
+            4
+        } else {
+            2
+        };
+        if !(2..=regions.len() as i32).contains(&peers)
+            || !(0..peers).contains(&slot)
+            || !(1..=(PEER_REPLAY_MAX_BYTES / scalar_bytes) as i32).contains(&count)
+        {
+            return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
+        regions[..launch.regions.len()].copy_from_slice(launch.regions);
+        let mut input = launch.input;
+        let mut output = launch.output;
+        let mut status = launch.status;
+        let mut timeout = launch.timeout_ns;
+        let blocks = (count as u32 * scalar_bytes as u32)
+            .div_ceil(16 * 128)
+            .min(16);
+        self.context.bind_to_thread()?;
+        let mut args = [
+            std::ptr::from_mut(&mut output).cast(),
+            std::ptr::from_mut(&mut input).cast(),
+            std::ptr::from_mut(&mut regions).cast(),
+            std::ptr::from_mut(&mut slot).cast(),
+            std::ptr::from_mut(&mut peers).cast(),
+            std::ptr::from_mut(&mut count).cast(),
+            std::ptr::from_mut(&mut status).cast(),
+            std::ptr::from_mut(&mut timeout).cast(),
+        ];
+        let result = unsafe {
+            sys::cuLaunchKernel(
+                self.replay_functions[dtype.index()],
+                blocks,
+                1,
+                1,
+                128,
+                1,
+                1,
+                0,
+                launch.stream,
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             )

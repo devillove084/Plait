@@ -1,6 +1,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cudarc::driver::{CudaContext, CudaEvent, DriverError, sys};
 use plait_collective::ipc::{PeerSumKernel, PeerSumType, VmmRegion};
@@ -10,12 +11,16 @@ use crate::BackendError;
 
 const MIN_STAGED_SHARD_BYTES: usize = 256 * 1024;
 
+mod replay;
+pub(super) use replay::{Replay, WINDOW_BYTES as REPLAY_WINDOW_BYTES};
+
 pub(super) struct Cuda {
     device: usize,
     context: Arc<CudaContext>,
-    kernel: PeerSumKernel,
+    kernel: Arc<PeerSumKernel>,
     output: Option<OutputFence>,
     copy_reduce: CopyReduce,
+    replay: bool,
 }
 
 enum CopyReduce {
@@ -37,7 +42,11 @@ struct OutputFence {
 
 impl Cuda {
     pub(super) fn new(device: usize, context: Arc<CudaContext>) -> io::Result<Self> {
-        let kernel = PeerSumKernel::current(context.clone()).map_err(io::Error::other)?;
+        let kernel = Arc::new(PeerSumKernel::current(context.clone()).map_err(io::Error::other)?);
+        let replay = std::env::var_os("PLAIT_NCCL_CUDA_GRAPH").is_some_and(|value| value == "1")
+            && context
+                .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+                .is_ok_and(|sms| sms >= 16);
         let output =
             if std::env::var_os("PLAIT_NCCL_CUDA_DEFER_OUTPUT").is_some_and(|value| value == "1") {
                 context.new_event(None).ok().map(|event| OutputFence {
@@ -68,6 +77,7 @@ impl Cuda {
             kernel,
             output,
             copy_reduce,
+            replay,
         })
     }
 
@@ -105,11 +115,23 @@ impl Mapping for VmmRegion {
 
 impl Backend for Cuda {
     fn mode(&self) -> Mode {
-        Mode::CudaReadOnly
+        if self.replay {
+            Mode::CudaReadOnlyReplay
+        } else {
+            Mode::CudaReadOnly
+        }
     }
 
     fn allocate(&self, bytes: usize) -> io::Result<(Box<dyn Mapping>, OwnedFd)> {
         let region = VmmRegion::alloc(self.device, bytes).map_err(io::Error::other)?;
+        if self.replay {
+            let control = region.device_address() + (bytes - REPLAY_WINDOW_BYTES) as u64;
+            check("clear CUDA replay control window", unsafe {
+                sys::cuMemsetD8_v2(control, 0, plait_collective::ipc::PEER_REPLAY_CONTROL_BYTES)
+            })
+            .map_err(io::Error::other)?;
+            self.wait(0).map_err(io::Error::other)?;
+        }
         let fd = region.export_fd().map_err(io::Error::other)?;
         // SAFETY: a successful export returns an owned POSIX descriptor.
         Ok((Box::new(region), unsafe { OwnedFd::from_raw_fd(fd) }))
@@ -119,6 +141,27 @@ impl Backend for Cuda {
         VmmRegion::import_read_only(fd.as_raw_fd(), self.device, bytes)
             .map(|region| Box::new(region) as Box<dyn Mapping>)
             .map_err(io::Error::other)
+    }
+
+    fn init_replay(
+        &self,
+        regions: Arc<[Box<dyn Mapping>]>,
+        slot: usize,
+        legacy_bytes: usize,
+        timeout: Duration,
+    ) -> io::Result<Option<Replay>> {
+        self.replay
+            .then(|| {
+                Replay::new(
+                    self.context.clone(),
+                    self.kernel.clone(),
+                    regions,
+                    slot,
+                    legacy_bytes,
+                    timeout,
+                )
+            })
+            .transpose()
     }
 
     fn copy(&self, target: u64, input: u64, bytes: usize, stream: u64) -> Result<(), BackendError> {

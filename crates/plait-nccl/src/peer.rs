@@ -752,6 +752,10 @@ impl PeerGroup {
 
     fn disconnect(&self, _fault: Option<GroupFault>) {
         #[cfg(target_os = "linux")]
+        if let Some(lane) = &self.device_lane {
+            lane.cancel_replay();
+        }
+        #[cfg(target_os = "linux")]
         if let Some(arena) = &self.local {
             arena.abort();
         }
@@ -1003,6 +1007,17 @@ impl PeerGroup {
             Collective::AllReduce(Bfloat16, ReduceOp::Sum) => Some(PeerSumType::Bfloat16),
             _ => None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_replay(
+        &self,
+        dtype: Option<plait_collective::ipc::PeerSumType>,
+        buffers: DeviceBuffers,
+    ) -> Result<bool, crate::BackendError> {
+        self.device_lane
+            .as_ref()
+            .map_or(Ok(false), |lane| lane.capture_replay(dtype, buffers))
     }
 
     #[cfg(target_os = "linux")]

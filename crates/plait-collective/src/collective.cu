@@ -358,6 +358,215 @@ extern "C" __global__ void plait_peer_sum_bf16(
     plait_peer_sum(output, inputs, peers, elements);
 }
 
+// Each block owns a strided slice and a separate ready/consumed sequence.
+// Consumed is published only after every thread has stopped reading peers.
+struct alignas(128) PlaitReplaySlot {
+    unsigned long long ready[2];
+    unsigned long long consumed;
+    unsigned int busy;
+};
+
+__device__ __forceinline__ unsigned int plait_sum_bf16_pair(
+    unsigned int a, unsigned int b, unsigned int c, unsigned int d);
+
+__device__ static unsigned long long replay_load(const unsigned long long* address)
+{
+    unsigned long long value;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(value) : "l"(address) : "memory");
+    return value;
+}
+
+__device__ static unsigned int replay_load_word(const unsigned int* address)
+{
+    unsigned int value;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(value) : "l"(address) : "memory");
+    return value;
+}
+
+__device__ static void replay_publish(unsigned long long* address, unsigned long long value)
+{
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(address), "l"(value) : "memory");
+}
+
+__device__ static unsigned long long replay_now()
+{
+    unsigned long long ticks;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ticks));
+    return ticks;
+}
+
+__device__ static bool replay_stopped(const unsigned int* status)
+{
+    unsigned long long value;
+    // Keep the host cancellation and device failure latches in one
+    // naturally aligned system-memory read.
+    asm volatile("ld.global.cv.u64 %0, [%1];" : "=l"(value) : "l"(status) : "memory");
+    return value != 0;
+}
+
+__device__ static bool replay_wait(
+    const unsigned long long* address, unsigned long long sequence,
+    const unsigned int* status, unsigned long long deadline, unsigned long long& observed)
+{
+    unsigned int polls = 0;
+    for (;;) {
+        asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(observed) : "l"(address) : "memory");
+        if (observed >= sequence) {
+            observed = replay_load(address);
+            return observed >= sequence;
+        }
+        if (++polls % 16 == 0 && (replay_stopped(status) || replay_now() >= deadline))
+            return false;
+        __nanosleep(64);
+    }
+}
+
+__device__ static void replay_failed(unsigned int* status, PlaitReplaySlot* owned)
+{
+    if (replay_load_word(status) == 0) {
+        unsigned int failed = 1;
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(status + 1), "r"(failed) : "memory");
+    }
+    if (owned != nullptr)
+        atomicExch(&owned->busy, 0);
+}
+
+template <typename T, unsigned int type>
+__device__ void plait_peer_replay(
+    T* output, const T* input, PlaitPeerInputs regions, int slot, int peers, int elements,
+    unsigned int* status, unsigned long long timeout)
+{
+    constexpr int staging_offset = 64 * 1024;
+    constexpr int staging_bytes = 256 * 1024;
+    constexpr int descriptor_bits = 20;
+    auto own_region = const_cast<char*>(static_cast<const char*>(regions.ptrs[slot]));
+    auto own = reinterpret_cast<PlaitReplaySlot*>(own_region) + blockIdx.x;
+    __shared__ bool proceed;
+    __shared__ unsigned long long sequence;
+    __shared__ unsigned long long deadline;
+    const unsigned int descriptor = (static_cast<unsigned int>(elements) << 2) | type;
+
+    if (threadIdx.x == 0) {
+        proceed = false;
+        if (!replay_stopped(status)) {
+            if (atomicCAS(&own->busy, 0, 1) == 0) {
+                deadline = replay_now() + timeout;
+                sequence = replay_load(&own->consumed) + 1;
+                proceed = sequence < (1ULL << (64 - descriptor_bits));
+                for (int peer = 0; proceed && sequence > 2 && peer < peers; ++peer) {
+                    if (peer == slot)
+                        continue;
+                    auto remote = static_cast<const PlaitReplaySlot*>(regions.ptrs[peer]) + blockIdx.x;
+                    unsigned long long observed;
+                    proceed = replay_wait(&remote->consumed, sequence - 2, status, deadline, observed);
+                }
+                if (!proceed)
+                    replay_failed(status, own);
+            } else {
+                // The caller must order its replays across streams.
+                replay_failed(status, nullptr);
+            }
+        }
+    }
+    __syncthreads();
+    if (!proceed)
+        return;
+
+    const int bank = (sequence - 1) % 2;
+    const int offset = staging_offset + bank * staging_bytes;
+    T* staged = reinterpret_cast<T*>(own_region + offset);
+    const auto signal = (sequence << descriptor_bits) | descriptor;
+    constexpr int elements_per_pack = 16 / sizeof(T);
+    const int first_pack = blockIdx.x * blockDim.x + threadIdx.x;
+    const int pack_stride = 16 * blockDim.x;
+    // A byte pack always belongs to the same block, even across shapes and
+    // dtypes. A previous replay may still be reading another block's packs.
+    for (int pack = first_pack; pack * elements_per_pack < elements; pack += pack_stride) {
+        const int begin = pack * elements_per_pack;
+        if (elements - begin >= elements_per_pack && reinterpret_cast<size_t>(input) % 16 == 0) {
+            reinterpret_cast<uint4*>(staged)[pack] = reinterpret_cast<const uint4*>(input)[pack];
+        } else {
+            for (int i = begin; i < min(elements, begin + elements_per_pack); ++i)
+                staged[i] = input[i];
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        replay_publish(&own->ready[bank], signal);
+        for (int peer = 0; proceed && peer < peers; ++peer) {
+            if (peer == slot)
+                continue;
+            auto remote = static_cast<const PlaitReplaySlot*>(regions.ptrs[peer]) + blockIdx.x;
+            unsigned long long observed;
+            proceed = replay_wait(&remote->ready[bank], sequence << descriptor_bits, status, deadline, observed)
+                && observed == signal;
+        }
+        proceed = proceed && !replay_stopped(status);
+        if (!proceed)
+            replay_failed(status, own);
+    }
+    __syncthreads();
+    if (!proceed)
+        return;
+
+    for (int pack = first_pack; pack * elements_per_pack < elements; pack += pack_stride) {
+        const int begin = pack * elements_per_pack;
+        if (type == 2 && peers == 4 && elements - begin >= elements_per_pack
+            && reinterpret_cast<size_t>(output) % 16 == 0) {
+            auto a_region = static_cast<const char*>(regions.ptrs[0]) + offset;
+            auto b_region = static_cast<const char*>(regions.ptrs[1]) + offset;
+            auto c_region = static_cast<const char*>(regions.ptrs[2]) + offset;
+            auto d_region = static_cast<const char*>(regions.ptrs[3]) + offset;
+            uint4 a = __ldcg(reinterpret_cast<const uint4*>(a_region) + pack);
+            uint4 b = __ldcg(reinterpret_cast<const uint4*>(b_region) + pack);
+            uint4 c = __ldcg(reinterpret_cast<const uint4*>(c_region) + pack);
+            uint4 d = __ldcg(reinterpret_cast<const uint4*>(d_region) + pack);
+            reinterpret_cast<uint4*>(output)[pack] = make_uint4(
+                plait_sum_bf16_pair(a.x, b.x, c.x, d.x),
+                plait_sum_bf16_pair(a.y, b.y, c.y, d.y),
+                plait_sum_bf16_pair(a.z, b.z, c.z, d.z),
+                plait_sum_bf16_pair(a.w, b.w, c.w, d.w));
+        } else {
+            for (int i = begin; i < min(elements, begin + elements_per_pack); ++i) {
+                auto first = static_cast<const char*>(regions.ptrs[0]) + offset;
+                float value = plait_read(__ldcg(reinterpret_cast<const T*>(first) + i));
+                for (int peer = 1; peer < peers; ++peer) {
+                    auto region = static_cast<const char*>(regions.ptrs[peer]) + offset;
+                    value += plait_read(__ldcg(reinterpret_cast<const T*>(region) + i));
+                }
+                output[i] = static_cast<T>(value);
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        replay_publish(&own->consumed, sequence);
+        atomicExch(&own->busy, 0);
+    }
+}
+
+extern "C" __global__ void plait_peer_replay_f32(
+    float* output, const float* input, PlaitPeerInputs regions, int slot, int peers,
+    int elements, unsigned int* status, unsigned long long timeout)
+{
+    plait_peer_replay<float, 0>(output, input, regions, slot, peers, elements, status, timeout);
+}
+
+extern "C" __global__ void plait_peer_replay_f16(
+    __half* output, const __half* input, PlaitPeerInputs regions, int slot, int peers,
+    int elements, unsigned int* status, unsigned long long timeout)
+{
+    plait_peer_replay<__half, 1>(output, input, regions, slot, peers, elements, status, timeout);
+}
+
+extern "C" __global__ void plait_peer_replay_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, PlaitPeerInputs regions, int slot, int peers,
+    int elements, unsigned int* status, unsigned long long timeout)
+{
+    plait_peer_replay<__nv_bfloat16, 2>(output, input, regions, slot, peers, elements, status, timeout);
+}
+
 __device__ inline float plait_unpack_bf16(unsigned int bits) {
     return __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(bits)));
 }

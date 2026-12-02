@@ -702,7 +702,7 @@ fn execute_peer_collective(
     let log = profile::log();
     let mut phases = profile::Phases::new(log.is_some());
     #[cfg(target_os = "linux")]
-    if let Some(dtype) = group.device_sum(op, bytes) {
+    {
         if comm
             .compatibility
             .finalized
@@ -717,23 +717,34 @@ fn execute_peer_collective(
             stream: stream as u64,
             wait_for_output: false,
         };
-        if let Err(error) =
-            group.execute_device_timed(op, dtype, buffers, comm.runtime.as_ref(), &mut phases)
-        {
-            let device_error = error
-                .get_ref()
-                .is_some_and(|source| source.is::<BackendError>());
-            let result = set_error(error.to_string());
-            return if device_error {
-                NCCL_UNHANDLED_CUDA_ERROR
-            } else {
-                result
-            };
+        let dtype = group.device_sum(op, bytes);
+        match group.capture_replay(dtype, buffers) {
+            Ok(true) => return NCCL_SUCCESS,
+            Ok(false) => {}
+            Err(error) => {
+                set_error(error.to_string());
+                return NCCL_INVALID_USAGE;
+            }
         }
-        if let Some(log) = log {
-            phases.record(log, comm.rank, comm.world, op, bytes);
+        if let Some(dtype) = dtype {
+            if let Err(error) =
+                group.execute_device_timed(op, dtype, buffers, comm.runtime.as_ref(), &mut phases)
+            {
+                let device_error = error
+                    .get_ref()
+                    .is_some_and(|source| source.is::<BackendError>());
+                let result = set_error(error.to_string());
+                return if device_error {
+                    NCCL_UNHANDLED_CUDA_ERROR
+                } else {
+                    result
+                };
+            }
+            if let Some(log) = log {
+                phases.record(log, comm.rank, comm.world, op, bytes);
+            }
+            return NCCL_SUCCESS;
         }
-        return NCCL_SUCCESS;
     }
     let input = match stage_peer_input(comm, group, op, send, bytes, stream, &mut phases) {
         Ok(input) => input,

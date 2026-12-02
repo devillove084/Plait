@@ -81,13 +81,22 @@ impl Device {
 pub(super) enum Mode {
     CudaReadOnly = 1,
     PpuReadWrite = 2,
+    CudaReadOnlyReplay = 3,
 }
 
 impl Mode {
     pub(super) fn description(self) -> &'static str {
         match self {
-            Self::CudaReadOnly => "CUDA VMM",
+            Self::CudaReadOnly | Self::CudaReadOnlyReplay => "CUDA VMM",
             Self::PpuReadWrite => "PPU VMM (read/write)",
+        }
+    }
+
+    fn allocation_bytes(self, legacy_bytes: usize) -> usize {
+        if matches!(self, Self::CudaReadOnlyReplay) {
+            legacy_bytes + cuda::REPLAY_WINDOW_BYTES
+        } else {
+            legacy_bytes
         }
     }
 }
@@ -100,6 +109,15 @@ trait Backend: Send + Sync {
     fn mode(&self) -> Mode;
     fn allocate(&self, bytes: usize) -> io::Result<(Box<dyn Mapping>, OwnedFd)>;
     fn import(&self, fd: OwnedFd, bytes: usize) -> io::Result<Box<dyn Mapping>>;
+    fn init_replay(
+        &self,
+        _regions: Arc<[Box<dyn Mapping>]>,
+        _slot: usize,
+        _legacy_bytes: usize,
+        _timeout: Duration,
+    ) -> io::Result<Option<cuda::Replay>> {
+        Ok(None)
+    }
     fn copy(&self, target: u64, input: u64, bytes: usize, stream: u64) -> Result<(), BackendError>;
     fn wait(&self, stream: u64) -> Result<(), BackendError>;
     fn finish_output(&self, stream: u64) -> Result<(), BackendError> {
@@ -128,7 +146,8 @@ struct Scratch {
 
 pub(super) struct Lane {
     backend: Box<dyn Backend>,
-    regions: Vec<Box<dyn Mapping>>,
+    regions: Arc<[Box<dyn Mapping>]>,
+    replay: Option<cuda::Replay>,
     slot: usize,
     bank_bytes: usize,
     gather_when_ready: bool,
@@ -159,7 +178,7 @@ impl Offer {
         let socket = UnixDatagram::bind_addr(&socket_address(&address)?)?;
         socket.set_read_timeout(Some(timeout))?;
         let backend = device.open()?;
-        let (region, handle) = backend.allocate(region_bytes)?;
+        let (region, handle) = backend.allocate(backend.mode().allocation_bytes(region_bytes))?;
         Ok(Self {
             address,
             token,
@@ -211,7 +230,7 @@ impl Lane {
         {
             return Ok(None);
         }
-        let lane = Self::open(slot, own, &offers, local_timeout, bank_bytes).ok();
+        let lane = Self::open(slot, own, &offers, local_timeout, bank_bytes, timeout).ok();
         let confirmations = local::exchange(
             links,
             &[u8::from(lane.is_some())],
@@ -234,6 +253,7 @@ impl Lane {
         offers: &[[u8; OFFER_BYTES]],
         timeout: Duration,
         bank_bytes: usize,
+        group_timeout: Duration,
     ) -> io::Result<Self> {
         let sender = UnixDatagram::unbound()?;
         sender.set_nonblocking(true)?;
@@ -261,16 +281,25 @@ impl Lane {
                 .position(|offer| offer[TOKEN_BYTES..MODE_OFFSET] == token)
                 .filter(|&peer| regions[peer].is_none())
                 .ok_or_else(|| io::Error::other("unexpected device peer handle"))?;
-            regions[peer] = Some(own.backend.import(handle, 2 * bank_bytes)?);
+            let bytes = own.backend.mode().allocation_bytes(2 * bank_bytes);
+            regions[peer] = Some(own.backend.import(handle, bytes)?);
         }
-        let gather_when_ready = matches!(own.backend.mode(), Mode::CudaReadOnly)
-            && std::env::var_os("PLAIT_NCCL_CUDA_READY_GATHER").is_some_and(|value| value == "1");
+        let gather_when_ready = matches!(
+            own.backend.mode(),
+            Mode::CudaReadOnly | Mode::CudaReadOnlyReplay
+        ) && std::env::var_os("PLAIT_NCCL_CUDA_READY_GATHER")
+            .is_some_and(|value| value == "1");
+        let regions: Arc<[_]> = regions
+            .into_iter()
+            .map(|region| region.expect("complete device offer"))
+            .collect();
+        let replay =
+            own.backend
+                .init_replay(regions.clone(), slot, 2 * bank_bytes, group_timeout)?;
         Ok(Self {
             backend: own.backend,
-            regions: regions
-                .into_iter()
-                .map(|region| region.expect("complete device offer"))
-                .collect(),
+            regions,
+            replay,
             slot,
             bank_bytes,
             gather_when_ready,
@@ -283,6 +312,22 @@ impl Lane {
 
     pub(super) fn mode(&self) -> Mode {
         self.backend.mode()
+    }
+
+    pub(super) fn capture_replay(
+        &self,
+        dtype: Option<PeerSumType>,
+        buffers: Buffers,
+    ) -> Result<bool, BackendError> {
+        self.replay
+            .as_ref()
+            .map_or(Ok(false), |replay| replay.capture(dtype, buffers))
+    }
+
+    pub(super) fn cancel_replay(&self) {
+        if let Some(replay) = &self.replay {
+            replay.cancel();
+        }
     }
 
     pub(super) fn publish(&self, bank: usize, buffers: Buffers) -> Result<(), BackendError> {
@@ -366,7 +411,7 @@ impl Lane {
         // Start each CUDA lane at a different remote source to distribute
         // copy-engine traffic across all peers rather than one source at a time.
         let first = match self.mode() {
-            Mode::CudaReadOnly => (self.slot + 1) % shards.len(),
+            Mode::CudaReadOnly | Mode::CudaReadOnlyReplay => (self.slot + 1) % shards.len(),
             Mode::PpuReadWrite => 0,
         };
         let mut attempted_copy = false;
@@ -415,6 +460,11 @@ impl Lane {
     }
 
     pub(super) fn poll_output(&self) -> Result<(), BackendError> {
+        if self.replay.as_ref().is_some_and(cuda::Replay::failed) {
+            return Err(BackendError::Operation(
+                "CUDA replay collective did not complete".into(),
+            ));
+        }
         self.backend.poll_output()
     }
 }

@@ -2755,6 +2755,26 @@ Each group holds two sockets per peer. This transport uses a fixed group
 for its lifetime. Changing membership also requires a new vLLM tensor
 layout and activation of a new application group.
 
+### Capture a local CUDA AllReduce
+
+Set `PLAIT_NCCL_CUDA_GRAPH=1` and `PLAIT_NCCL_LOCAL_IPC=1` on every
+worker before connecting a local CUDA VMM group. This experimental
+path captures FP16, BF16, and FP32 SUM AllReduce through `ncclAllReduce`
+for inputs up to 256 KiB per worker. Submit the same sequence on all
+workers and order launches of graphs that share a communicator.
+
+Each captured kernel publishes the input and reads the peer inputs in
+slot order. Two device buffers keep an input accessible until all peers
+have finished reading it. Graph executable references retain the peer
+mappings through replay. Retire the graph with its group version and
+capture a new graph for the successor.
+
+Use `ncclCommGetAsyncError` after device completion to check the
+communicator before publishing graph output. Stream completion can also
+mean that the kernel stopped on a peer timeout or cancellation. A
+captured collective outside the supported set returns
+`ncclInvalidUsage`.
+
 ### Submit peer collectives and collect their results
 
 The native peer C API exposes requests for AllReduce, AllGather,
