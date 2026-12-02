@@ -1213,9 +1213,24 @@ partition. Set its device backend and mask locally.
 Pipeline stages send device tensors through Plait's point-to-point links.
 The receiver allocates them on its own device and reconstructs any TP
 slices within its stage. Gloo carries tensor descriptors and CPU data.
-The peer transport stages sends through host memory before the source
-tensor can be reused. The receiving stage waits for its activation copy
-before forwarding. This path requires eager execution.
+The default send path waits for the host copy. The receiving stage waits
+for its activation copy before forwarding. Keep cross-stage send and
+receive calls outside vendor graph capture.
+
+On a Linux CUDA producer, set `PLAIT_NCCL_CUDA_ASYNC_SEND=1` before
+connecting a peer group to queue small ungrouped `ncclSend` operations
+on the caller's stream. Keep the source allocation live through the
+stream-ordered staging copy. The next graph replay on that stream can
+reuse the source after the copy. The writer waits for the copy event,
+reads its device snapshot into host memory on a separate nonblocking
+stream, and sends it in the same FIFO as blocking messages. The caller
+can use the CUDA default stream outside capture. Query
+`ncclCommGetAsyncError` to check for later device or transport failures.
+
+The staged path accepts up to 256 KiB per send and uses the communicator's
+existing staging budget and request depth. Larger sends or sends without
+staging credit use the blocking path. Retire the graph and its pending
+device work with the communicator's group version.
 
 ### Start a committed group on several hosts
 

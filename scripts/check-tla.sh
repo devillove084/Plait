@@ -89,6 +89,7 @@ tlc -deadlock -config specs/PlaitGroupReplan.cfg specs/PlaitGroupReplan.tla
 tlc -deadlock -config specs/PlaitReplanLinkWindows.cfg specs/PlaitReplanLinkWindows.tla
 tlc -deadlock -config specs/PlaitGraphReplay.cfg specs/PlaitGraphReplay.tla
 tlc -deadlock -config specs/PlaitGraphReplayFour.cfg specs/PlaitGraphReplay.tla
+tlc -deadlock -config specs/PlaitGraphSendSnapshot.cfg specs/PlaitGraphSendSnapshot.tla
 tlc -deadlock -config specs/PlaitGroupRecipe.cfg specs/PlaitGroupRecipe.tla
 tlc -deadlock -config specs/PlaitNativeTpRecipeBudget.cfg specs/PlaitNativeTpRecipeBudget.tla
 tlc -deadlock -config specs/PlaitGroupPrepareSet.cfg specs/PlaitGroupPrepareSet.tla

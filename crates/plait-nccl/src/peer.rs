@@ -496,7 +496,13 @@ struct Link {
 
 struct DirectMessage {
     dtype: DataType,
-    payload: Vec<u8>,
+    payload: DirectPayload,
+}
+
+enum DirectPayload {
+    Host(Vec<u8>),
+    #[cfg(target_os = "linux")]
+    Cuda(requests::cuda::Staged, requests::Admission),
 }
 
 #[derive(Clone, Copy)]
@@ -581,6 +587,8 @@ pub(crate) struct PeerGroup {
     local_shm: bool,
     #[cfg(target_os = "linux")]
     device_lane: Option<gpu::Lane>,
+    #[cfg(target_os = "linux")]
+    pub(crate) cuda_async_send: bool,
     #[cfg(feature = "control")]
     grant_watch: std::sync::OnceLock<Arc<crate::control::GrantReporter>>,
 }
@@ -662,6 +670,9 @@ impl PeerGroup {
             local_shm: use_local.shm,
             #[cfg(target_os = "linux")]
             device_lane,
+            #[cfg(target_os = "linux")]
+            cuda_async_send: std::env::var_os("PLAIT_NCCL_CUDA_ASYNC_SEND")
+                .is_some_and(|value| value == "1"),
             #[cfg(feature = "control")]
             grant_watch: std::sync::OnceLock::new(),
         }))
@@ -1393,6 +1404,26 @@ impl PeerGroup {
     }
 
     pub fn send(self: &Arc<Self>, peer: usize, dtype: DataType, input: Vec<u8>) -> io::Result<()> {
+        self.enqueue_direct(peer, dtype, DirectPayload::Host(input))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn send_cuda(
+        self: &Arc<Self>,
+        peer: usize,
+        dtype: DataType,
+        input: requests::cuda::Staged,
+        admission: requests::Admission,
+    ) -> io::Result<()> {
+        self.enqueue_direct(peer, dtype, DirectPayload::Cuda(input, admission))
+    }
+
+    fn enqueue_direct(
+        self: &Arc<Self>,
+        peer: usize,
+        dtype: DataType,
+        payload: DirectPayload,
+    ) -> io::Result<()> {
         self.live()?;
         let link = self.link(peer);
         let mut queue = link.direct_write.lock().unwrap();
@@ -1411,6 +1442,17 @@ impl PeerGroup {
                 .name("plait-peer-send".to_owned())
                 .spawn(move || {
                     while let Ok(DirectMessage { dtype, payload }) = recv.recv() {
+                        let payload = match payload {
+                            DirectPayload::Host(bytes) => bytes,
+                            #[cfg(target_os = "linux")]
+                            DirectPayload::Cuda(staged, _admission) => {
+                                let Some(group) = group.upgrade() else { break };
+                                match staged.readback(&group, peer) {
+                                    Ok(bytes) => bytes,
+                                    Err(_) => break,
+                                }
+                            }
+                        };
                         let header = direct_header(dtype, payload.len());
                         #[cfg(target_os = "linux")]
                         let written =
@@ -1428,10 +1470,7 @@ impl PeerGroup {
             *queue = Some(send);
         }
         let sender = queue.as_ref().unwrap();
-        let message = DirectMessage {
-            dtype,
-            payload: input,
-        };
+        let message = DirectMessage { dtype, payload };
         // A full queue means the peer is applying backpressure. The writer
         // releases credit on progress, or closes the queue on socket failure.
         let result = sender

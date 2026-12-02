@@ -1336,7 +1336,7 @@ fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
     let (send, receive) = sync_channel(1);
     send.send(DirectMessage {
         dtype: DataType::Uint8,
-        payload: vec![1],
+        payload: DirectPayload::Host(vec![1]),
     })
     .unwrap();
     *link.direct_write.lock().unwrap() = Some(send);
@@ -1353,9 +1353,13 @@ fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
         }
         assert!(group.live().is_ok());
         assert!(!waiting.is_finished());
-        assert_eq!(receive.recv().unwrap().payload, [1]);
+        assert!(
+            matches!(receive.recv().unwrap().payload, DirectPayload::Host(bytes) if bytes == [1])
+        );
         waiting.join().unwrap().unwrap();
-        assert_eq!(receive.recv().unwrap().payload, [2]);
+        assert!(
+            matches!(receive.recv().unwrap().payload, DirectPayload::Host(bytes) if bytes == [2])
+        );
         assert!(group.live().is_ok());
     });
 }

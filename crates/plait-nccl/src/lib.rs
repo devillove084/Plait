@@ -2544,12 +2544,31 @@ pub extern "C" fn ncclSend(
     if dest < 0 || dest as usize >= comm.world || dest as usize == comm.rank {
         return NCCL_INVALID_ARGUMENT;
     }
-    if let Err(error) = synchronize_stream(comm, stream) {
-        return error;
-    }
     let Some(bytes) = count.checked_mul(dtype.bytes()) else {
         return NCCL_INVALID_ARGUMENT;
     };
+    #[cfg(target_os = "linux")]
+    if let Transport::Peers(group) = &comm.transport
+        && group.cuda_async_send
+        && (1..=256 * 1024).contains(&bytes)
+    {
+        match try_cuda_peer_send(
+            comm,
+            group,
+            dest as usize,
+            dtype,
+            sendbuff as u64,
+            bytes,
+            stream as u64,
+        ) {
+            Ok(true) => return NCCL_SUCCESS,
+            Ok(false) => {}
+            Err(status) => return status,
+        }
+    }
+    if let Err(error) = synchronize_stream(comm, stream) {
+        return error;
+    }
     let mut host = vec![0u8; bytes];
     if let Err(error) = comm.runtime.copy_device_to_host(sendbuff as u64, &mut host) {
         return comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR);
@@ -2568,6 +2587,40 @@ pub extern "C" fn ncclSend(
         |error| set_error(format!("p2p send: {error}")),
         |()| NCCL_SUCCESS,
     )
+}
+
+#[cfg(target_os = "linux")]
+fn try_cuda_peer_send(
+    comm: &Comm,
+    group: &Arc<PeerGroup>,
+    peer: usize,
+    dtype: DataType,
+    source: u64,
+    bytes: usize,
+    stream: u64,
+) -> Result<bool, NcclResult> {
+    use peer::requests::cuda::{Staged, stream_supported};
+
+    check_comm_live(comm)?;
+    let Some(context) = comm.runtime.cuda_context() else {
+        return Ok(false);
+    };
+    let device_error = |error| comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR);
+    if !stream_supported(&context, stream).map_err(device_error)? {
+        return Ok(false);
+    }
+    let Some(mut admission) = group.requests.admit(bytes) else {
+        return Ok(false);
+    };
+    let Some(streams) = group.requests.cuda_streams(context).map_err(device_error)? else {
+        return Ok(false);
+    };
+    let staged = Staged::new(streams, source, bytes, stream, admission.take_staging())
+        .map_err(device_error)?;
+    group
+        .send_cuda(peer, dtype, staged, admission)
+        .map_err(|error| set_error(format!("p2p send: {error}")))?;
+    Ok(true)
 }
 
 #[unsafe(no_mangle)]
