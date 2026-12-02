@@ -32,6 +32,64 @@ fn groups(world: usize) -> Vec<Arc<PeerGroup>> {
 }
 
 #[test]
+fn direct_metadata_and_tensors_share_the_same_fifo() {
+    let peers = groups(2);
+    assert!(
+        peers[0]
+            .send_metadata(1, vec![0; DIRECT_METADATA_LIMIT + 1])
+            .is_err()
+    );
+    let metadata = vec![7; DIRECT_METADATA_LIMIT];
+    peers[0].send_metadata(1, metadata.clone()).unwrap();
+    peers[0].send(1, DataType::Uint8, vec![1, 2]).unwrap();
+    peers[0].send_metadata(1, Vec::new()).unwrap();
+    assert_eq!(peers[1].recv_metadata(0).unwrap(), metadata);
+    assert_eq!(peers[1].recv(0, DataType::Uint8, 2).unwrap(), [1, 2]);
+    assert!(peers[1].recv_metadata(0).unwrap().is_empty());
+}
+
+#[test]
+fn direct_metadata_rejects_an_oversized_frame_before_reading_its_body() {
+    let peers = groups(2);
+    (&peers[0].link(1).direct)
+        .write_all(&direct_header(
+            DIRECT_METADATA_TAG,
+            DIRECT_METADATA_LIMIT + 1,
+        ))
+        .unwrap();
+    assert!(
+        peers[1]
+            .recv_metadata(0)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid point-to-point length")
+    );
+    assert!(peers[1].live().is_err());
+}
+
+#[test]
+fn direct_tensor_receive_rejects_a_metadata_frame_of_the_same_size() {
+    let peers = groups(2);
+    peers[0].send_metadata(1, vec![9, 8]).unwrap();
+    assert!(peers[1].recv(0, DataType::Uint8, 2).is_err());
+    assert!(peers[1].live().is_err());
+}
+
+#[test]
+fn peer_metadata_must_agree_during_bootstrap() {
+    let (mut listeners, members) = listeners(2);
+    listeners[0].peer_metadata = true;
+    listeners[1].peer_metadata = false;
+    let timeout = Duration::from_millis(300);
+    thread::scope(|scope| {
+        for (rank, listener) in listeners.into_iter().enumerate() {
+            let members = members.clone();
+            scope.spawn(move || assert!(listener.connect(rank, members, timeout).is_err()));
+        }
+    });
+}
+
+#[test]
 fn mismatched_group_epochs_cannot_connect_with_the_same_endpoint_manifest() {
     let group = GroupId(NodeId::derive("peer epoch"));
     let old = GroupVersion { group, epoch: 1 };
@@ -1355,7 +1413,7 @@ fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
     let link = group.link(1);
     let (send, receive) = sync_channel(1);
     send.send(DirectMessage {
-        dtype: DataType::Uint8,
+        kind: DirectKind::Tensor(DataType::Uint8),
         payload: DirectPayload::Host(vec![1]),
         queued_at: None,
     })

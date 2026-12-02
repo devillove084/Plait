@@ -2770,7 +2770,7 @@ pub extern "C" fn ncclRecv(
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 #[cfg(feature = "python")]
-use pyo3::types::PyModule;
+use pyo3::types::{PyBytes, PyModule};
 
 #[cfg(feature = "python")]
 fn unique_id_for_port(port: u16) -> NcclUniqueId {
@@ -2795,6 +2795,32 @@ unsafe impl Sync for CommHandle {}
 impl CommHandle {
     fn pointer(&self) -> *mut Comm {
         self.ptr
+    }
+
+    fn metadata_peer(&self, peer: usize) -> PyResult<&Arc<PeerGroup>> {
+        let comm = unsafe { &*self.ptr };
+        if peer >= comm.world || peer == comm.rank {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "invalid metadata peer",
+            ));
+        }
+        let Transport::Peers(group) = &comm.transport else {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "metadata requires a peer communicator",
+            ));
+        };
+        if !group.peer_metadata {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "metadata is disabled on the peer communicator",
+            ));
+        }
+        check_comm_live(comm).map_err(|status| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "metadata communicator unavailable ({status}): {}",
+                take_last_error()
+            ))
+        })?;
+        Ok(group)
     }
 
     fn call(
@@ -2880,6 +2906,37 @@ impl CommHandle {
         if let Transport::Peers(group) = &unsafe { &*self.ptr }.transport {
             group.fail(GroupFault::Device);
         }
+    }
+
+    #[getter]
+    fn peer_metadata_limit(&self) -> usize {
+        match &unsafe { &*self.ptr }.transport {
+            Transport::Peers(group) if group.peer_metadata => peer::DIRECT_METADATA_LIMIT,
+            _ => 0,
+        }
+    }
+
+    fn send_peer_metadata(&self, py: Python<'_>, peer: usize, payload: &[u8]) -> PyResult<()> {
+        if payload.len() > peer::DIRECT_METADATA_LIMIT {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "peer metadata exceeds limit",
+            ));
+        }
+        let group = self.metadata_peer(peer)?;
+        let payload = payload.to_vec();
+        py.allow_threads(|| group.send_metadata(peer, payload))
+            .map_err(Into::into)
+    }
+
+    fn recv_peer_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        peer: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let group = self.metadata_peer(peer)?;
+        let payload = py.allow_threads(|| group.recv_metadata(peer))?;
+        self.metadata_peer(peer)?;
+        Ok(PyBytes::new(py, &payload))
     }
 
     fn submit_all_gather(

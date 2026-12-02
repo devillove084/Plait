@@ -167,6 +167,18 @@ class CommHandle:
     def recv(self, ptr: int, count: int, dtype: int, src: int, stream: int = 0) -> int:
         return self._handle.recv(ptr, count, dtype, src, stream)
 
+    @property
+    def peer_metadata_limit(self) -> int:
+        return getattr(self._handle, "peer_metadata_limit", 0)
+
+    def send_peer_metadata(self, peer: int, payload: bytes) -> None:
+        """Queue host metadata before its tensor frames on the same peer link."""
+        self._handle.send_peer_metadata(peer, payload)
+
+    def recv_peer_metadata(self, peer: int) -> bytes:
+        """Read the next bounded metadata frame from a peer."""
+        return self._handle.recv_peer_metadata(peer)
+
 
 def _port() -> int:
     return int(os.environ.get("PLAIT_NCCL_PORT", 25000 + os.getpid() % 2000))

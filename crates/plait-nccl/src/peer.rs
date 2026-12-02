@@ -57,6 +57,7 @@ pub struct Listener {
     version: Option<GroupVersion>,
     staging_ceiling: usize,
     replicated_egress_bytes: Option<u64>,
+    peer_metadata: bool,
     local_shm: bool,
     local_ipc: bool,
     #[cfg(all(target_os = "linux", feature = "rdma"))]
@@ -69,6 +70,8 @@ pub struct Listener {
 
 #[derive(Default)]
 struct LocalOptions {
+    #[cfg(feature = "python")]
+    peer_metadata: bool,
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     rdma: Option<rdma::Options>,
     #[cfg(target_os = "linux")]
@@ -131,6 +134,8 @@ impl Listener {
             version,
             staging_ceiling: usize::MAX,
             replicated_egress_bytes: None,
+            peer_metadata: cfg!(feature = "python")
+                && std::env::var("PLAIT_NCCL_PP_METADATA").as_deref() == Ok("1"),
             local_shm: cfg!(target_os = "linux")
                 && std::env::var("PLAIT_NCCL_LOCAL_SHM").as_deref() == Ok("1"),
             local_ipc,
@@ -216,7 +221,11 @@ impl Listener {
     }
 
     fn local_scope(&self, _addresses: impl Iterator<Item = SocketAddr>) -> LocalOptions {
-        let mut options = LocalOptions::default();
+        let mut options = LocalOptions {
+            #[cfg(feature = "python")]
+            peer_metadata: self.peer_metadata,
+            ..Default::default()
+        };
         #[cfg(all(target_os = "linux", feature = "rdma"))]
         {
             options.rdma = self.rdma.clone();
@@ -239,6 +248,12 @@ impl Listener {
     }
 
     fn wire_digest(&self, mut manifest: [u8; 32]) -> [u8; 32] {
+        if self.peer_metadata {
+            let mut digest = Sha256::new();
+            digest.update(b"plait-peer-metadata-v1");
+            digest.update(manifest);
+            manifest = digest.finalize().into();
+        }
         #[cfg(all(target_os = "linux", feature = "rdma"))]
         if self.rdma.is_some() {
             let mut digest = Sha256::new();
@@ -502,9 +517,29 @@ struct Link {
 }
 
 struct DirectMessage {
-    dtype: DataType,
+    kind: DirectKind,
     payload: DirectPayload,
     queued_at: Option<Instant>,
+}
+
+const DIRECT_METADATA_TAG: u8 = u8::MAX;
+#[cfg(any(feature = "python", test))]
+pub(crate) const DIRECT_METADATA_LIMIT: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+enum DirectKind {
+    Tensor(DataType),
+    #[cfg_attr(not(any(feature = "python", test)), allow(dead_code))]
+    Metadata,
+}
+
+impl DirectKind {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Tensor(dtype) => dtype as u8,
+            Self::Metadata => DIRECT_METADATA_TAG,
+        }
+    }
 }
 
 enum DirectPayload {
@@ -584,6 +619,8 @@ pub(crate) struct PeerGroup {
     profile_group: u128,
     timeout: Duration,
     replicated_egress_bytes: Option<u64>,
+    #[cfg(feature = "python")]
+    pub(crate) peer_metadata: bool,
     order: Mutex<CollectiveOrder>,
     turn: Condvar,
     pub(crate) requests: requests::Dispatcher,
@@ -669,6 +706,8 @@ impl PeerGroup {
             profile_group: u128::from_le_bytes(manifest[..16].try_into().unwrap()),
             timeout,
             replicated_egress_bytes,
+            #[cfg(feature = "python")]
+            peer_metadata: use_local.peer_metadata,
             order: Mutex::new(CollectiveOrder::default()),
             turn: Condvar::new(),
             requests,
@@ -1484,7 +1523,18 @@ impl PeerGroup {
     }
 
     pub fn send(self: &Arc<Self>, peer: usize, dtype: DataType, input: Vec<u8>) -> io::Result<()> {
-        self.enqueue_direct(peer, dtype, DirectPayload::Host(input))
+        self.enqueue_direct(peer, DirectKind::Tensor(dtype), DirectPayload::Host(input))
+    }
+
+    #[cfg(any(feature = "python", test))]
+    pub(crate) fn send_metadata(self: &Arc<Self>, peer: usize, input: Vec<u8>) -> io::Result<()> {
+        if input.len() > DIRECT_METADATA_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "peer metadata exceeds limit",
+            ));
+        }
+        self.enqueue_direct(peer, DirectKind::Metadata, DirectPayload::Host(input))
     }
 
     #[cfg(target_os = "linux")]
@@ -1495,13 +1545,17 @@ impl PeerGroup {
         input: requests::cuda::Snapshot,
         admission: requests::Admission,
     ) -> io::Result<()> {
-        self.enqueue_direct(peer, dtype, DirectPayload::Cuda(input, admission))
+        self.enqueue_direct(
+            peer,
+            DirectKind::Tensor(dtype),
+            DirectPayload::Cuda(input, admission),
+        )
     }
 
     fn enqueue_direct(
         self: &Arc<Self>,
         peer: usize,
-        dtype: DataType,
+        kind: DirectKind,
         payload: DirectPayload,
     ) -> io::Result<()> {
         self.live()?;
@@ -1524,7 +1578,7 @@ impl PeerGroup {
                 .name("plait-peer-send".to_owned())
                 .spawn(move || {
                     while let Ok(DirectMessage {
-                        dtype,
+                        kind,
                         payload,
                         queued_at,
                     }) = recv.recv()
@@ -1535,14 +1589,19 @@ impl PeerGroup {
                         let payload = staging.measure(|| match payload {
                             DirectPayload::Host(bytes) => Some(bytes),
                             #[cfg(target_os = "linux")]
-                            DirectPayload::Cuda(staged, _admission) => group
-                                .upgrade()
-                                .and_then(|group| staged.readback(&group, peer, dtype).ok()),
+                            DirectPayload::Cuda(staged, _admission) => {
+                                group.upgrade().and_then(|group| {
+                                    let DirectKind::Tensor(dtype) = kind else {
+                                        unreachable!("a CUDA snapshot is a tensor");
+                                    };
+                                    staged.readback(&group, peer, dtype).ok()
+                                })
+                            }
                         });
                         let Some(payload) = payload else {
                             break;
                         };
-                        let header = direct_header(dtype, payload.len());
+                        let header = direct_header(kind.tag(), payload.len());
                         let mut wire = Timer::new(log.is_some());
                         #[cfg(target_os = "linux")]
                         let written = wire.measure(|| {
@@ -1556,7 +1615,9 @@ impl PeerGroup {
                             }
                             break;
                         }
-                        if let Some(log) = log {
+                        if let Some(log) = log
+                            && let DirectKind::Tensor(dtype) = kind
+                        {
                             profile::record_direct(
                                 log,
                                 endpoint,
@@ -1572,7 +1633,7 @@ impl PeerGroup {
         }
         let sender = queue.as_ref().unwrap();
         let message = DirectMessage {
-            dtype,
+            kind,
             payload,
             queued_at: log.map(|_| Instant::now()),
         };
@@ -1588,6 +1649,22 @@ impl PeerGroup {
     }
 
     pub fn recv(&self, peer: usize, dtype: DataType, bytes: usize) -> io::Result<Vec<u8>> {
+        self.recv_direct(peer, DirectKind::Tensor(dtype), bytes..=bytes)
+    }
+
+    #[cfg(any(feature = "python", test))]
+    pub(crate) fn recv_metadata(&self, peer: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.recv_direct(peer, DirectKind::Metadata, 0..=DIRECT_METADATA_LIMIT)?;
+        self.live()?;
+        Ok(bytes)
+    }
+
+    fn recv_direct(
+        &self,
+        peer: usize,
+        kind: DirectKind,
+        allowed_bytes: std::ops::RangeInclusive<usize>,
+    ) -> io::Result<Vec<u8>> {
         self.live()?;
         let link = self.link(peer);
         let _reading = link.direct_read.lock().unwrap();
@@ -1595,7 +1672,13 @@ impl PeerGroup {
         let result = (|| {
             let mut header = [0; 9];
             stream.read_exact(&mut header)?;
-            if header != direct_header(dtype, bytes) {
+            let bytes = usize::try_from(u64::from_le_bytes(header[1..].try_into().unwrap())).ok();
+            let Some(bytes) = bytes.filter(|size| allowed_bytes.contains(size)) else {
+                return Err(io::Error::other(
+                    "peer sent an invalid point-to-point length",
+                ));
+            };
+            if header[0] != kind.tag() {
                 return Err(io::Error::other(
                     "peer sent a different point-to-point descriptor",
                 ));
@@ -1617,9 +1700,9 @@ impl Drop for PeerGroup {
     }
 }
 
-fn direct_header(dtype: DataType, bytes: usize) -> [u8; 9] {
+fn direct_header(tag: u8, bytes: usize) -> [u8; 9] {
     let mut header = [0; 9];
-    header[0] = dtype as u8;
+    header[0] = tag;
     header[1..].copy_from_slice(&(bytes as u64).to_le_bytes());
     header
 }

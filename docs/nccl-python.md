@@ -113,11 +113,29 @@ pid  group_fingerprint  slot  peer  phase  dtype  bytes  first_ns  second_ns  th
 | `readback` | Wait for the CUDA snapshot event | Device-to-host copy and completion | Zero |
 | `recv` | Destination stream wait | Wait and read from the peer | Upload to the destination device |
 
-The trace covers successful individual peer calls and direct writer
+The trace covers successful individual tensor calls and direct tensor writer
 activity. For deferred CUDA sends, `readback` splits the writer's
 payload preparation interval.
 The enqueue latency can overlap the writer's submission-to-pickup
 interval when the queue is full. Compare each phase separately.
+
+### Send pipeline metadata on the peer connection
+
+Set `PLAIT_NCCL_PP_METADATA=1` before creating the peer communicator on every
+participating worker. The handshake checks the frame protocol. Each worker
+can read `comm.peer_metadata_limit` to get the negotiated payload limit of
+64 KiB. A value of zero indicates that the metadata protocol is disabled.
+
+Use `comm.send_peer_metadata(peer, payload)` with a `bytes` payload, followed
+by the tensor sends to that peer. The receiver consumes the metadata with
+`comm.recv_peer_metadata(peer)` before receiving those tensors. Both kinds
+of frame share the same ordered connection. The runtime owns a copy of the
+metadata when the send returns. A descriptor mismatch or an oversized
+incoming frame fails the peer group before any payload is allocated.
+
+The Plait vLLM fork uses this path for PP tensor dictionaries. It sends an
+empty metadata frame to select the existing Gloo exchange for an object
+that exceeds the limit.
 
 ## Legacy NCCL bootstrap
 
