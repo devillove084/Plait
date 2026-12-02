@@ -368,6 +368,8 @@ struct alignas(128) PlaitReplaySlot {
 
 __device__ __forceinline__ unsigned int plait_sum_bf16_pair(
     unsigned int a, unsigned int b, unsigned int c, unsigned int d);
+__device__ inline float plait_unpack_bf16(unsigned int bits);
+__device__ inline unsigned int plait_pack_bf16(float low, float high);
 
 __device__ static unsigned long long replay_load(const unsigned long long* address)
 {
@@ -431,7 +433,27 @@ __device__ static void replay_failed(unsigned int* status, PlaitReplaySlot* owne
         atomicExch(&owned->busy, 0);
 }
 
-template <typename T, unsigned int type>
+__device__ __forceinline__ uint4 replay_bf16_pack(PlaitPeerInputs regions, int peers, int offset, int pack)
+{
+    float sums[8] = {};
+    for (int peer = 0; peer < peers; ++peer) {
+        auto base = static_cast<const char*>(regions.ptrs[peer]) + offset;
+        const uint4 values = __ldcg(reinterpret_cast<const uint4*>(base) + pack);
+        const unsigned int words[4] = {values.x, values.y, values.z, values.w};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float lo = plait_unpack_bf16(words[i]);
+            const float hi = plait_unpack_bf16(words[i] >> 16);
+            sums[2 * i] = peer == 0 ? lo : sums[2 * i] + lo;
+            sums[2 * i + 1] = peer == 0 ? hi : sums[2 * i + 1] + hi;
+        }
+    }
+    return make_uint4(
+        plait_pack_bf16(sums[0], sums[1]), plait_pack_bf16(sums[2], sums[3]),
+        plait_pack_bf16(sums[4], sums[5]), plait_pack_bf16(sums[6], sums[7]));
+}
+
+template <typename T, unsigned int type, bool generic_bf16 = false>
 __device__ void plait_peer_replay(
     T* output, const T* input, PlaitPeerInputs regions, int slot, int peers, int elements,
     unsigned int* status, unsigned long long timeout)
@@ -530,21 +552,27 @@ __device__ void plait_peer_replay(
 
     for (int pack = first_pack; pack * elements_per_pack < elements; pack += pack_stride) {
         const int begin = pack * elements_per_pack;
-        if (type == 2 && peers == 4 && elements - begin >= elements_per_pack
-            && reinterpret_cast<size_t>(output) % 16 == 0) {
-            auto a_region = static_cast<const char*>(regions.ptrs[0]) + offset;
-            auto b_region = static_cast<const char*>(regions.ptrs[1]) + offset;
-            auto c_region = static_cast<const char*>(regions.ptrs[2]) + offset;
-            auto d_region = static_cast<const char*>(regions.ptrs[3]) + offset;
-            uint4 a = __ldcg(reinterpret_cast<const uint4*>(a_region) + pack);
-            uint4 b = __ldcg(reinterpret_cast<const uint4*>(b_region) + pack);
-            uint4 c = __ldcg(reinterpret_cast<const uint4*>(c_region) + pack);
-            uint4 d = __ldcg(reinterpret_cast<const uint4*>(d_region) + pack);
-            reinterpret_cast<uint4*>(output)[pack] = make_uint4(
-                plait_sum_bf16_pair(a.x, b.x, c.x, d.x),
-                plait_sum_bf16_pair(a.y, b.y, c.y, d.y),
-                plait_sum_bf16_pair(a.z, b.z, c.z, d.z),
-                plait_sum_bf16_pair(a.w, b.w, c.w, d.w));
+        const bool packed = type == 2 && (generic_bf16 || peers == 4)
+            && elements - begin >= elements_per_pack
+            && reinterpret_cast<size_t>(output) % 16 == 0;
+        if (packed) {
+            if (generic_bf16) {
+                reinterpret_cast<uint4*>(output)[pack] = replay_bf16_pack(regions, peers, offset, pack);
+            } else {
+                auto a_region = static_cast<const char*>(regions.ptrs[0]) + offset;
+                auto b_region = static_cast<const char*>(regions.ptrs[1]) + offset;
+                auto c_region = static_cast<const char*>(regions.ptrs[2]) + offset;
+                auto d_region = static_cast<const char*>(regions.ptrs[3]) + offset;
+                uint4 a = __ldcg(reinterpret_cast<const uint4*>(a_region) + pack);
+                uint4 b = __ldcg(reinterpret_cast<const uint4*>(b_region) + pack);
+                uint4 c = __ldcg(reinterpret_cast<const uint4*>(c_region) + pack);
+                uint4 d = __ldcg(reinterpret_cast<const uint4*>(d_region) + pack);
+                reinterpret_cast<uint4*>(output)[pack] = make_uint4(
+                    plait_sum_bf16_pair(a.x, b.x, c.x, d.x),
+                    plait_sum_bf16_pair(a.y, b.y, c.y, d.y),
+                    plait_sum_bf16_pair(a.z, b.z, c.z, d.z),
+                    plait_sum_bf16_pair(a.w, b.w, c.w, d.w));
+            }
         } else {
             for (int i = begin; i < min(elements, begin + elements_per_pack); ++i) {
                 auto first = static_cast<const char*>(regions.ptrs[0]) + offset;
@@ -583,6 +611,13 @@ extern "C" __global__ void plait_peer_replay_bf16(
     int elements, unsigned int* status, unsigned long long timeout)
 {
     plait_peer_replay<__nv_bfloat16, 2>(output, input, regions, slot, peers, elements, status, timeout);
+}
+
+extern "C" __global__ void plait_peer_replay_bf16_packed(
+    __nv_bfloat16* output, const __nv_bfloat16* input, PlaitPeerInputs regions, int slot, int peers,
+    int elements, unsigned int* status, unsigned long long timeout)
+{
+    plait_peer_replay<__nv_bfloat16, 2, true>(output, input, regions, slot, peers, elements, status, timeout);
 }
 
 __device__ inline float plait_unpack_bf16(unsigned int bits) {

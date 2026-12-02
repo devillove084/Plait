@@ -392,6 +392,7 @@ pub struct PeerSumKernel {
     bf16_packed: sys::CUfunction,
     bf16_four: sys::CUfunction,
     replay_functions: [sys::CUfunction; 3],
+    replay_bf16_packed: sys::CUfunction,
 }
 
 #[derive(Clone, Copy)]
@@ -454,6 +455,7 @@ impl PeerSumKernel {
                 bf16_packed: std::ptr::null_mut(),
                 bf16_four: std::ptr::null_mut(),
                 replay_functions: [std::ptr::null_mut(); 3],
+                replay_bf16_packed: std::ptr::null_mut(),
             };
             let names = [
                 c"plait_peer_sum_f32",
@@ -497,6 +499,16 @@ impl PeerSumKernel {
                     "cuModuleGetFunction replay sum",
                 )?;
             }
+            check(
+                unsafe {
+                    sys::cuModuleGetFunction(
+                        &mut kernel.replay_bf16_packed,
+                        module,
+                        c"plait_peer_replay_bf16_packed".as_ptr(),
+                    )
+                },
+                "cuModuleGetFunction packed replay sum",
+            )?;
             Ok(kernel)
         }
     }
@@ -608,9 +620,14 @@ impl PeerSumKernel {
             std::ptr::from_mut(&mut status).cast(),
             std::ptr::from_mut(&mut timeout).cast(),
         ];
+        let function = if matches!(dtype, PeerSumType::Bfloat16) && peers != 4 {
+            self.replay_bf16_packed
+        } else {
+            self.replay_functions[dtype.index()]
+        };
         let result = unsafe {
             sys::cuLaunchKernel(
-                self.replay_functions[dtype.index()],
+                function,
                 blocks,
                 1,
                 1,
