@@ -1329,6 +1329,38 @@ fn cancel_wakes_an_active_peer_call_and_rejects_reuse() {
 }
 
 #[test]
+fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
+    let peers = groups(2);
+    let group = &peers[0];
+    let link = group.link(1);
+    let (send, receive) = sync_channel(1);
+    send.send(DirectMessage {
+        dtype: DataType::Uint8,
+        payload: vec![1],
+    })
+    .unwrap();
+    *link.direct_write.lock().unwrap() = Some(send);
+
+    thread::scope(move |scope| {
+        let waiting = scope.spawn(|| group.send(1, DataType::Uint8, vec![2]));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !waiting.is_finished() && link.direct_write.try_lock().is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "sender did not reach the full queue"
+            );
+            thread::yield_now();
+        }
+        assert!(group.live().is_ok());
+        assert!(!waiting.is_finished());
+        assert_eq!(receive.recv().unwrap().payload, [1]);
+        waiting.join().unwrap().unwrap();
+        assert_eq!(receive.recv().unwrap().payload, [2]);
+        assert!(group.live().is_ok());
+    });
+}
+
+#[test]
 fn grouped_point_to_point_transposes_self_and_remote_blocks() {
     let version = GroupVersion {
         group: GroupId(NodeId::derive("grouped host exchange")),

@@ -543,7 +543,7 @@ fn transfer(
                         .send(peer as u32, &data.payload)
                         .map_err(|error| error.to_string())?,
                     Transport::Peers(group) => group
-                        .send_grouped(peer, data.dtype, data.payload)
+                        .send(peer, data.dtype, data.payload)
                         .map_err(|error| error.to_string())?,
                 }
             }

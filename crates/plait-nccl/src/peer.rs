@@ -1393,28 +1393,10 @@ impl PeerGroup {
     }
 
     pub fn send(self: &Arc<Self>, peer: usize, dtype: DataType, input: Vec<u8>) -> io::Result<()> {
-        self.send_with_credit(peer, dtype, input, false)
-    }
-
-    pub(crate) fn send_grouped(
-        self: &Arc<Self>,
-        peer: usize,
-        dtype: DataType,
-        input: Vec<u8>,
-    ) -> io::Result<()> {
-        self.send_with_credit(peer, dtype, input, true)
-    }
-
-    fn send_with_credit(
-        self: &Arc<Self>,
-        peer: usize,
-        dtype: DataType,
-        input: Vec<u8>,
-        wait: bool,
-    ) -> io::Result<()> {
         self.live()?;
         let link = self.link(peer);
         let mut queue = link.direct_write.lock().unwrap();
+        self.live()?;
         if queue.is_none() {
             let stream = link.direct.try_clone()?;
             let group = Arc::downgrade(self);
@@ -1442,15 +1424,11 @@ impl PeerGroup {
             dtype,
             payload: input,
         };
-        let result = if wait {
-            sender
-                .send(message)
-                .map_err(|error| io::Error::other(format!("peer send queue: {error}")))
-        } else {
-            sender
-                .try_send(message)
-                .map_err(|error| io::Error::other(format!("peer send queue: {error}")))
-        };
+        // A full queue means the peer is applying backpressure. The writer
+        // releases credit on progress, or closes the queue on socket failure.
+        let result = sender
+            .send(message)
+            .map_err(|error| io::Error::other(format!("peer send queue: {error}")));
         if result.is_err() {
             self.fail(GroupFault::Transport);
         }
