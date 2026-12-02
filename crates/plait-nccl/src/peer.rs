@@ -33,6 +33,7 @@ pub(crate) use gpu::Buffers as DeviceBuffers;
 pub(crate) enum DeviceCollective {
     Sum(plait_collective::ipc::PeerSumType),
     AllGather,
+    PinnedBf16,
 }
 #[cfg(target_os = "linux")]
 mod local;
@@ -80,6 +81,8 @@ pub struct Listener {
     #[cfg(target_os = "linux")]
     local_ipc_bytes: usize,
     #[cfg(target_os = "linux")]
+    cuda_pinned_host: bool,
+    #[cfg(target_os = "linux")]
     local_shm_bytes: usize,
     #[cfg(target_os = "linux")]
     device: Option<gpu::Device>,
@@ -99,6 +102,8 @@ struct LocalOptions {
     ipc: bool,
     #[cfg(target_os = "linux")]
     ipc_bytes: usize,
+    #[cfg(target_os = "linux")]
+    cuda_pinned_host: bool,
     #[cfg(target_os = "linux")]
     device: Option<gpu::Device>,
 }
@@ -179,6 +184,9 @@ impl Listener {
             rdma: rdma::Options::from_env()?,
             #[cfg(target_os = "linux")]
             local_ipc_bytes: gpu::bank_bytes(local_ipc)?,
+            #[cfg(target_os = "linux")]
+            cuda_pinned_host: local_ipc
+                && std::env::var_os("PLAIT_NCCL_CUDA_PINNED_HOST").is_some_and(|v| v == "1"),
             #[cfg(target_os = "linux")]
             local_shm_bytes: local::slot_bytes(local_shm)?,
             #[cfg(target_os = "linux")]
@@ -285,6 +293,7 @@ impl Listener {
                 options.shm_bytes = self.local_shm_bytes;
                 options.ipc = self.local_ipc;
                 options.ipc_bytes = self.local_ipc_bytes;
+                options.cuda_pinned_host = self.cuda_pinned_host;
                 options.device = self.device.clone();
             }
         }
@@ -320,6 +329,9 @@ impl Listener {
             if self.local_ipc {
                 digest.update((self.local_ipc_bytes as u64).to_le_bytes());
                 digest.update(b"aligned-device-shards-v1");
+                if self.cuda_pinned_host {
+                    digest.update(b"cuda-pinned-host-v1");
+                }
             }
             #[cfg(target_os = "linux")]
             if self.local_shm && self.local_shm_bytes != local::SLOT_BYTES {
@@ -759,30 +771,51 @@ impl PeerGroup {
     ) -> io::Result<Arc<Self>> {
         #[cfg(target_os = "linux")]
         let (local, device_lane) = {
-            let arena = if use_local.shm || use_local.ipc {
+            let mut arena = if use_local.shm || use_local.ipc {
                 let slot_bytes = if use_local.shm { local::SLOT_BYTES } else { 0 };
                 local::Arena::negotiate(slot, &links, timeout, &requests, slot_bytes)?
             } else {
                 None
             };
             let device_lane = if use_local.ipc && arena.is_some() {
-                gpu::Lane::negotiate(slot, &links, timeout, use_local.device, use_local.ipc_bytes)?
+                gpu::Lane::negotiate(
+                    slot,
+                    &links,
+                    timeout,
+                    use_local.device.clone(),
+                    use_local.ipc_bytes,
+                )?
             } else {
                 None
             };
-            // Preserve the ordinary arena if the host staging budget cannot
-            // cover the expanded payload on every peer.
-            let arena = if use_local.shm
+            // Device IPC takes precedence. The two-member host path needs
+            // registration and a staging reservation at both participants.
+            if use_local.cuda_pinned_host
                 && links.len() == 2
                 && device_lane.is_none()
                 && arena.is_some()
+                && let Some(pinned) = local::Arena::negotiate_cuda(
+                    slot,
+                    &links,
+                    timeout,
+                    &requests,
+                    use_local.ipc_bytes,
+                    use_local.device.as_ref(),
+                )?
+            {
+                arena = Some(pinned);
+            }
+            // Preserve the ordinary arena if an expanded payload does not fit.
+            if use_local.shm
+                && links.len() == 2
+                && device_lane.is_none()
+                && arena.as_ref().is_some_and(|arena| !arena.has_cuda())
                 && use_local.shm_bytes > local::SLOT_BYTES
             {
-                local::Arena::negotiate(slot, &links, timeout, &requests, use_local.shm_bytes)?
-                    .or(arena)
-            } else {
-                arena
-            };
+                arena =
+                    local::Arena::negotiate(slot, &links, timeout, &requests, use_local.shm_bytes)?
+                        .or(arena);
+            }
             if slot == 0 {
                 if let Some(lane) = &device_lane {
                     eprintln!(
@@ -805,8 +838,12 @@ impl PeerGroup {
                         arena.slot_bytes()
                     );
                 }
+                if arena.as_ref().is_some_and(local::Arena::has_cuda) {
+                    eprintln!("plait-nccl: local CUDA pinned-host lane enabled for 2 peers");
+                }
             }
-            let arena = arena.filter(|_| use_local.shm || device_lane.is_some());
+            let arena =
+                arena.filter(|arena| use_local.shm || device_lane.is_some() || arena.has_cuda());
             (arena, device_lane)
         };
         #[cfg(all(target_os = "linux", feature = "rdma"))]
@@ -1151,6 +1188,13 @@ impl PeerGroup {
         #[cfg(target_os = "linux")]
         if let Some(arena) = &self.local {
             let bytes = input.len();
+            let pinned_sum = matches!(
+                collective,
+                Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum)
+            ) && arena.supports_cuda(bytes);
+            if arena.has_cuda() && !self.local_shm && !pinned_sum {
+                return self.run_transport(collective, sequence, input, wire, fold);
+            }
             let header = collective.header(sequence, bytes, 0);
             let replicated = bytes <= local::SLOT_BYTES
                 && use_replicated_exchange(
@@ -1196,7 +1240,15 @@ impl PeerGroup {
     ) -> Option<DeviceCollective> {
         use DataType::{Bfloat16, Float16, Float32};
         use plait_collective::ipc::PeerSumType;
-        let lane = self.device_lane.as_ref()?;
+        let Some(lane) = self.device_lane.as_ref() else {
+            return (matches!(collective, Collective::AllReduce(Bfloat16, ReduceOp::Sum))
+                && output != 0
+                && self
+                    .local
+                    .as_ref()
+                    .is_some_and(|arena| arena.supports_cuda(bytes)))
+            .then_some(DeviceCollective::PinnedBf16);
+        };
         if !lane.supports(bytes) {
             return None;
         }
@@ -1285,7 +1337,7 @@ impl PeerGroup {
         runtime: &dyn crate::DeviceRuntime,
         phases: &mut crate::profile::Phases,
     ) -> io::Result<()> {
-        let lane = self.device_lane.as_ref().expect("negotiated device lane");
+        let lane = self.device_lane.as_ref();
         let arena = self
             .local
             .as_ref()
@@ -1302,6 +1354,9 @@ impl PeerGroup {
                 phases
                     .sync
                     .measure(|| {
+                        let Some(lane) = lane else {
+                            return arena.stage_cuda(bank, buffers);
+                        };
                         if early {
                             staged = true;
                             lane.publish_gather(bank, sequence + 1, buffers)
@@ -1323,6 +1378,7 @@ impl PeerGroup {
                         arena.arrive(self, sequence, header, proposal, None, &mut phases.wire)?;
                     self.live()?;
                     if route == local::Route::DeviceEarlyInput {
+                        let lane = lane.expect("early input requires a device lane");
                         phases
                             .wire
                             .measure(|| lane.enqueue_gather(bank, sequence + 1, buffers))
@@ -1330,6 +1386,19 @@ impl PeerGroup {
                         return Ok(None);
                     }
                     if route == local::Route::Device {
+                        let Some(lane) = lane else {
+                            phases
+                                .fold
+                                .measure(|| arena.fold_cuda(bank, buffers))
+                                .map_err(io::Error::other)?;
+                            // Other collectives can skip this arena. Confirm
+                            // that both GPU readers retired before the bank
+                            // can be reused at a later eligible sequence.
+                            phases.wire.measure(|| {
+                                arena.collect_reduced(self, sequence, 0, false, |_| Ok(()))
+                            })?;
+                            return Ok(None);
+                        };
                         let dtype = match operation {
                             DeviceCollective::Sum(dtype) => dtype,
                             DeviceCollective::AllGather => {
@@ -1338,6 +1407,9 @@ impl PeerGroup {
                                     .measure(|| lane.all_gather(bank, buffers))
                                     .map_err(io::Error::other)?;
                                 return Ok(None);
+                            }
+                            DeviceCollective::PinnedBf16 => {
+                                unreachable!("host arena owns the route")
                             }
                         };
                         let width = scalar.bytes();
@@ -1372,6 +1444,7 @@ impl PeerGroup {
                     // A host-staged request at the same sequence votes for TCP.
                     // Retain the original input until the route is selected.
                     if early {
+                        let lane = lane.expect("early input requires a device lane");
                         phases
                             .download
                             .measure(|| lane.wait(buffers.stream))
@@ -1407,7 +1480,9 @@ impl PeerGroup {
         if staged && result.is_err() {
             // A failed arrival can leave a producer copy on this stream.
             // Drain it before this call releases its bank and caller input.
-            let _ = lane.wait(buffers.stream);
+            let _ = lane
+                .expect("early input requires a device lane")
+                .wait(buffers.stream);
         }
         result
     }

@@ -96,6 +96,23 @@ of the same host. It uses the device path for BF16 Sum AllReduce with a
 defaults to 256 KiB. The group uses its host path for other operations or
 when device negotiation falls back.
 
+### Enable pinned host AllReduce on CUDA
+
+Set `PLAIT_NCCL_LOCAL_IPC=1` and `PLAIT_NCCL_CUDA_PINNED_HOST=1` consistently
+across the participating workers. When device VMM is unavailable, a
+two-member CUDA group in the same Linux memory namespace can register a
+shared host arena. An eager BF16 Sum AllReduce stages its local input with
+DMA and sums the local device input with the peer's mapped host input.
+Both workers confirm their reads are complete before another operation
+can reuse the bank.
+
+The path covers payloads from 256 KiB through the group's
+`PLAIT_NCCL_LOCAL_IPC_BYTES` limit. The group's staging budget covers two
+payload banks per participant. Both registrations must succeed. The group
+retains its normal host transport for smaller payloads, other collectives,
+and unavailable registrations. CUDA Graph capture requires a replay-capable
+device lane.
+
 ### Reuse host-staged request inputs
 
 Set `PLAIT_NCCL_REUSE_HOST_INPUT=1` before creating a communicator to reuse

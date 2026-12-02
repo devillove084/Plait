@@ -14,6 +14,91 @@ const MIN_STAGED_SHARD_BYTES: usize = 256 * 1024;
 mod replay;
 pub(super) use replay::{Replay, WINDOW_BYTES as REPLAY_WINDOW_BYTES};
 
+pub(in crate::peer) struct PinnedHost {
+    context: Arc<CudaContext>,
+    kernel: PeerSumKernel,
+    host: usize,
+    mapped: u64,
+}
+
+impl PinnedHost {
+    /// The caller retains the shared mapping until this registration drops.
+    pub(in crate::peer) unsafe fn new(
+        context: Arc<CudaContext>,
+        host: usize,
+        bytes: usize,
+    ) -> io::Result<Self> {
+        let kernel = PeerSumKernel::current(context.clone()).map_err(io::Error::other)?;
+        check("register shared CUDA host buffers", unsafe {
+            sys::cuMemHostRegister_v2(host as *mut _, bytes, sys::CU_MEMHOSTREGISTER_DEVICEMAP)
+        })
+        .map_err(io::Error::other)?;
+        let mut pinned = Self {
+            context,
+            kernel,
+            host,
+            mapped: 0,
+        };
+        check("map shared CUDA host buffers", unsafe {
+            sys::cuMemHostGetDevicePointer_v2(&mut pinned.mapped, host as *mut _, 0)
+        })
+        .map_err(io::Error::other)?;
+        Ok(pinned)
+    }
+
+    pub(in crate::peer) fn publish(
+        &self,
+        offset: usize,
+        buffers: Buffers,
+    ) -> Result<(), BackendError> {
+        self.context
+            .bind_to_thread()
+            .map_err(|error| device_error("bind CUDA context", error.0))?;
+        let stream = buffers.stream as sys::CUstream;
+        check("stage CUDA input in shared host memory", unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
+                (self.host + offset) as *mut _,
+                buffers.input,
+                buffers.bytes,
+                stream,
+            )
+        })?;
+        synchronize(stream)
+    }
+
+    pub(in crate::peer) fn fold(
+        &self,
+        offset: usize,
+        slot: usize,
+        buffers: Buffers,
+    ) -> Result<(), BackendError> {
+        let mut inputs = [self.mapped + offset as u64; 2];
+        inputs[slot] = buffers.input;
+        let stream = buffers.stream as sys::CUstream;
+        // The shared mailbox guarantees that both copies completed and that
+        // the peer retains its buffer until the current stream finishes.
+        unsafe {
+            self.kernel.launch(
+                PeerSumType::Bfloat16,
+                &inputs,
+                buffers.output,
+                (buffers.bytes / 2) as i32,
+                stream,
+            )
+        }
+        .map_err(|error| device_error("sum CUDA inputs through shared host memory", error.0))?;
+        synchronize(stream)
+    }
+}
+
+impl Drop for PinnedHost {
+    fn drop(&mut self) {
+        if self.context.bind_to_thread().is_ok() {
+            unsafe { sys::cuMemHostUnregister(self.host as *mut _) };
+        }
+    }
+}
+
 pub(super) struct Cuda {
     device: usize,
     context: Arc<CudaContext>,

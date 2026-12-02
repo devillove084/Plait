@@ -36,6 +36,15 @@ synchronous Ascend device route and a mixed device/host offer that selects
 TCP. TLC checked five sequences and exhausted 812 distinct states. With
 one bank, TLC finds a violation of `ReadBankStaysAtSequence`.
 
+The [pinned CUDA host banks model](PlaitPeerPinnedHostBanks.cfg) includes
+operations that advance the sequence without touching the shared arena.
+Before returning from a mapped read, both peers acknowledge completion.
+This lets a later pinned operation reuse its bank after an intervening
+transport operation. TLC checked two peers across four sequences and
+exhausted 108 distinct states. The
+[configuration that skips reader retirement](PlaitPeerPinnedHostBanksUnsafe.cfg)
+violates `ReuseFollowsBothReaders`.
+
 The [early input publication configuration](PlaitPeerLocalBanksAsyncInput.cfg)
 models the optional CUDA AllGather path. A worker may publish its collective
 descriptor while its GPU copy is queued. Device reads wait for every

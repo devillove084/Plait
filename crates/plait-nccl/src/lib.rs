@@ -746,16 +746,23 @@ fn execute_peer_collective(
             }
         }
         if let Some(device_op) = device_op {
-            // Capture with a replay lane is rejected above. The eager
-            // AllGather also needs to reject capture when replay is disabled,
-            // before reserving a sequence or staging into a shared bank.
-            if matches!(device_op, peer::DeviceCollective::AllGather)
+            // Reject capture before reserving an eager shared bank.
+            let capture_error = match device_op {
+                peer::DeviceCollective::AllGather => {
+                    Some("CUDA AllGather is not supported during stream capture")
+                }
+                peer::DeviceCollective::PinnedBf16 => {
+                    Some("CUDA pinned-host AllReduce is not supported during stream capture")
+                }
+                _ => None,
+            };
+            if let Some(message) = capture_error
                 && let Some(context) = comm.runtime.cuda_context()
             {
                 match peer::requests::cuda::stream_supported(&context, buffers.stream) {
                     Ok(true) => {}
                     Ok(false) => {
-                        set_error("CUDA AllGather is not supported during stream capture");
+                        set_error(message);
                         return NCCL_INVALID_USAGE;
                     }
                     Err(error) => return comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR),

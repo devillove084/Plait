@@ -61,6 +61,7 @@ const OFFER_BYTES: usize = MODE_OFFSET + 1;
 mod ascend;
 mod cuda;
 mod ppu;
+pub(super) use cuda::PinnedHost;
 
 #[derive(Clone)]
 pub(super) enum Device {

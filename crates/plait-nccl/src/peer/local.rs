@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 
 use plait_core::NodeId;
 
-use super::{Link, PeerGroup, frame, requests, try_local_setup};
+use super::{Link, PeerGroup, frame, gpu, requests, try_local_setup};
+use crate::BackendError;
 use crate::profile::Timer;
 
 pub(super) const SLOT_BYTES: usize = 64 * 1024;
+const MIN_CUDA_HOST_BYTES: usize = 256 * 1024;
 const MAX_SLOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PEERS: usize = 16;
 const BANKS: usize = 2;
@@ -76,6 +78,7 @@ pub(super) struct Arena {
     size: usize,
     peers: usize,
     slot: usize,
+    cuda: Option<gpu::PinnedHost>,
     _staging: requests::Reservation,
 }
 
@@ -251,6 +254,7 @@ impl Arena {
             size,
             peers,
             slot,
+            cuda: None,
             _staging: staging,
         })
     }
@@ -261,9 +265,81 @@ impl Arena {
     }
 
     fn payload(&self, bank: usize, slot: usize) -> *mut u8 {
-        let offset = size_of::<Header>() + (bank * self.peers + slot) * self.slot_bytes();
         // SAFETY: both indices are bounded by the negotiated layout.
-        unsafe { self.mapping.as_ptr().cast::<u8>().add(offset) }
+        unsafe {
+            self.mapping
+                .as_ptr()
+                .cast::<u8>()
+                .add(self.payload_offset(bank, slot))
+        }
+    }
+
+    fn payload_offset(&self, bank: usize, slot: usize) -> usize {
+        size_of::<Header>() + (bank * self.peers + slot) * self.slot_bytes()
+    }
+
+    pub(super) fn negotiate_cuda(
+        slot: usize,
+        links: &[Option<Link>],
+        timeout: Duration,
+        dispatcher: &requests::Dispatcher,
+        slot_bytes: usize,
+        device: Option<&gpu::Device>,
+    ) -> io::Result<Option<Self>> {
+        let context = match device {
+            Some(gpu::Device::Cuda(_, context)) => Some(context),
+            _ => None,
+        };
+        let flags = exchange(
+            links,
+            &[u8::from(context.is_some())],
+            *b"PLAIT-PEER-PIN-OFFER---1",
+            timeout,
+        )?;
+        let Some(context) = context.filter(|_| flags[1 - slot] == [1]) else {
+            return Ok(None);
+        };
+        let Some(mut arena) = Self::negotiate(slot, links, timeout, dispatcher, slot_bytes)? else {
+            return Ok(None);
+        };
+        // SAFETY: the registration lives inside arena and drops before munmap.
+        arena.cuda = try_local_setup(slot, "CUDA host registration", unsafe {
+            gpu::PinnedHost::new(context.clone(), arena.mapping.as_ptr() as usize, arena.size)
+        });
+        let flags = exchange(
+            links,
+            &[u8::from(arena.cuda.is_some())],
+            *b"PLAIT-PEER-PIN-READY---1",
+            timeout,
+        )?;
+        Ok((arena.cuda.is_some() && flags[1 - slot] == [1]).then_some(arena))
+    }
+
+    pub(super) fn has_cuda(&self) -> bool {
+        self.cuda.is_some()
+    }
+
+    pub(super) fn supports_cuda(&self, bytes: usize) -> bool {
+        self.has_cuda() && (MIN_CUDA_HOST_BYTES..=self.slot_bytes()).contains(&bytes)
+    }
+
+    pub(super) fn stage_cuda(
+        &self,
+        bank: usize,
+        buffers: gpu::Buffers,
+    ) -> Result<(), BackendError> {
+        self.cuda
+            .as_ref()
+            .expect("registered host arena")
+            .publish(self.payload_offset(bank, self.slot), buffers)
+    }
+
+    pub(super) fn fold_cuda(&self, bank: usize, buffers: gpu::Buffers) -> Result<(), BackendError> {
+        self.cuda.as_ref().expect("registered host arena").fold(
+            self.payload_offset(bank, 1 - self.slot),
+            self.slot,
+            buffers,
+        )
     }
 
     pub(super) fn slot_bytes(&self) -> usize {
@@ -533,6 +609,7 @@ pub(super) fn watch_early_input(group: &std::sync::Arc<PeerGroup>) -> io::Result
 
 impl Drop for Arena {
     fn drop(&mut self) {
+        drop(self.cuda.take());
         // SAFETY: the mapping is owned by this value.
         unsafe { libc::munmap(self.mapping.as_ptr().cast(), self.size) };
     }
