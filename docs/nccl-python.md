@@ -87,14 +87,14 @@ converting a `torch_npu` stream to a native handle.
 ### Reuse host-staged request inputs
 
 Set `PLAIT_NCCL_REUSE_HOST_INPUT=1` before creating a communicator to reuse
-host buffers for queued inputs from 8 through 64 MiB. The call still
-synchronizes the producer stream and completes the device-to-host copy before
-it returns. The worker can return the input buffer to the pool after it
-finishes the collective.
+host buffers for blocking and queued peer collective inputs from 8 through
+64 MiB. The call synchronizes the producer stream and completes the
+device-to-host copy before it returns. The buffer can return to the pool
+after the collective consumes the input.
 
 The input cache shares the staging budget with active requests and other
 communication scopes of the same device grant. Idle input buffers have a
-256 MiB cap. Each request reserves its output separately. Admission can
+256 MiB cap. Each queued request reserves its output separately. Admission can
 release idle buffers to fund new work. The default is disabled.
 
 ### Profile asynchronous collectives

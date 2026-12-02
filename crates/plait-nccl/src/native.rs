@@ -150,9 +150,8 @@ impl PlaitPeerRequest {
             .checked_add(output_bytes)
             .ok_or(PLAIT_PEER_INVALID_ARGUMENT)?;
         let cached = if !device
-            && group.requests.reuse_host_input
             && op.reads_input(comm.rank)
-            && (8 * 1024 * 1024..=64 * 1024 * 1024).contains(&input_bytes)
+            && group.requests.can_reuse_host_input(input_bytes)
         {
             group.requests.admit(output_bytes).and_then(|admission| {
                 group

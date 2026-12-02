@@ -694,6 +694,46 @@ fn striped_tcp_reuses_budgeted_scratch_with_a_peer_that_does_not_cache() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn blocking_peer_input_staging_keeps_in_place_results_correct() {
+    const BYTES: usize = 8 * 1024 * 1024;
+    let (mut listeners, endpoints) = striped_listeners([2, 2]);
+    for listener in &mut listeners {
+        listener.staging_ceiling = BYTES;
+    }
+    let groups = connect_test_groups(listeners, endpoints, Duration::from_secs(8));
+    thread::scope(|scope| {
+        for group in groups {
+            scope.spawn(move || {
+                let slot = group.slot;
+                let count = BYTES / 2;
+                let mut comm = Comm::with_peers(group, slot, 2, slot, Box::new(HostDevice));
+                let mut tensor = vec![0u16; count];
+                for round in 0..3 {
+                    let input = half::bf16::from_f32((round * 3 + slot + 1) as f32).to_bits();
+                    let expected = half::bf16::from_f32((round * 6 + 3) as f32).to_bits();
+                    tensor.fill(input);
+                    let pointer = tensor.as_mut_ptr();
+                    assert_eq!(
+                        ncclAllReduce(
+                            pointer.cast(),
+                            pointer.cast(),
+                            count,
+                            DataType::Bfloat16 as i32,
+                            ReduceOp::Sum as i32,
+                            &mut comm,
+                            7 as *mut c_void,
+                        ),
+                        NCCL_SUCCESS
+                    );
+                    assert!(tensor.iter().all(|value| *value == expected));
+                }
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn closed_tcp_stripe_rejects_the_collective_without_publishing_a_prefix() {
     let groups = striped_groups(4);
     let healthy = striped_groups(2);

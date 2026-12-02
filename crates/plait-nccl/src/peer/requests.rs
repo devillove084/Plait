@@ -38,7 +38,7 @@ pub(crate) enum HostInput {
 }
 
 impl HostInput {
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Fresh(bytes) => bytes,
             Self::Cached(buffer, bytes) => &buffer.bytes[..*bytes],
@@ -91,12 +91,10 @@ impl Job {
                                 &mut phases.fold,
                             )
                         });
-                        if result.is_ok()
-                            && let HostInput::Cached(buffer, _) = input
-                        {
+                        if result.is_ok() {
                             group
                                 .requests
-                                .recycle_buffer(buffer, Cache::Input, || !group.is_failed());
+                                .recycle_host_input(input, || !group.is_failed());
                         }
                         (bytes, result.map(Payload::Host))
                     }
@@ -132,7 +130,7 @@ pub(crate) struct Dispatcher {
     sender: Mutex<Option<SyncSender<Job>>>,
     pending: Arc<AtomicUsize>,
     staging: Arc<StagingBudget>,
-    pub(crate) reuse_host_input: bool,
+    reuse_host_input: bool,
     #[cfg(target_os = "linux")]
     cuda: Mutex<Option<Arc<cuda::Streams>>>,
 }
@@ -249,6 +247,16 @@ impl Dispatcher {
     pub(crate) fn take_host_input(&self, bytes: usize) -> Option<HostInput> {
         self.take_buffer(bytes, Cache::Input)
             .map(|buffer| HostInput::Cached(buffer, bytes))
+    }
+
+    pub(crate) fn can_reuse_host_input(&self, bytes: usize) -> bool {
+        self.reuse_host_input && (8 * 1024 * 1024..=64 * 1024 * 1024).contains(&bytes)
+    }
+
+    pub(crate) fn recycle_host_input(&self, input: HostInput, can_reuse: impl FnOnce() -> bool) {
+        if let HostInput::Cached(buffer, _) = input {
+            self.recycle_buffer(buffer, Cache::Input, can_reuse);
+        }
     }
 
     fn take_buffer(&self, bytes: usize, cache: Cache) -> Option<Scratch> {

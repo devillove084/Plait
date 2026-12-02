@@ -784,17 +784,30 @@ fn execute_peer_collective(
             return NCCL_SUCCESS;
         }
     }
-    let input = match stage_peer_input(comm, group, op, send, bytes, stream, &mut phases) {
+    let cached = if op.reads_input(comm.rank) && group.requests.can_reuse_host_input(bytes) {
+        group.requests.take_host_input(bytes)
+    } else {
+        None
+    };
+    let staged = match cached {
+        Some(input) => prepare_peer_input(comm, group, op, send, stream, &mut phases, || Ok(input)),
+        None => stage_peer_input(comm, group, op, send, bytes, stream, &mut phases)
+            .map(peer::requests::HostInput::Fresh),
+    };
+    let input = match staged {
         Ok(input) => input,
         Err(error) => return error,
     };
     let output = match phases
         .collective
-        .measure(|| group.execute_timed(op, &input, &mut phases.wire, &mut phases.fold))
+        .measure(|| group.execute_timed(op, input.as_slice(), &mut phases.wire, &mut phases.fold))
     {
         Ok(output) => output,
         Err(error) => return set_error(error.to_string()),
     };
+    group
+        .requests
+        .recycle_host_input(input, || !group.is_failed());
     if let Err(error) = group.live() {
         return set_error(error.to_string());
     }
