@@ -952,6 +952,42 @@ fn local_negotiation_agrees_to_fallback_when_one_grant_cannot_fit() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn local_large_host_sum_alternates_banks_and_respects_the_staging_budget() {
+    let large_slot = 2 * local::SLOT_BYTES;
+    let payload_sizes = [large_slot, large_slot + 2, large_slot - 2, large_slot];
+    for (budget, expected_slot) in [
+        (usize::MAX, large_slot),
+        (5 * local::SLOT_BYTES, local::SLOT_BYTES),
+    ] {
+        let (mut listeners, members) = listeners(2);
+        for listener in &mut listeners {
+            listener.local_shm = true;
+            listener.local_shm_bytes = large_slot;
+            listener.staging_ceiling = budget;
+        }
+        let groups = connect_test_groups(listeners, members, Duration::from_secs(3));
+        assert!(groups.iter().all(|group| {
+            group.local.as_ref().map(local::Arena::slot_bytes) == Some(expected_slot)
+        }));
+        thread::scope(|scope| {
+            for (slot, group) in groups.into_iter().enumerate() {
+                scope.spawn(move || {
+                    for (sequence, bytes) in payload_sizes.into_iter().enumerate() {
+                        let value = half::bf16::from_f32((sequence + slot + 1) as f32);
+                        let total = half::bf16::from_f32((2 * sequence + 3) as f32);
+                        let input = value.to_bits().to_ne_bytes().repeat(bytes / 2);
+                        let op = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);
+                        let result = group.execute(op, &input).unwrap();
+                        assert_eq!(result, total.to_bits().to_ne_bytes().repeat(bytes / 2));
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn device_negotiation_falls_back_without_a_local_device_runtime() {
     let (mut listeners, members) = listeners(3);
     for listener in &mut listeners {

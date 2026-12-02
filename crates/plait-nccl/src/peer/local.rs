@@ -14,11 +14,31 @@ use super::{Link, PeerGroup, frame, requests, try_local_setup};
 use crate::profile::Timer;
 
 pub(super) const SLOT_BYTES: usize = 64 * 1024;
+const MAX_SLOT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PEERS: usize = 16;
 const BANKS: usize = 2;
 const OFFER_BYTES: usize = 24;
 const SEALS: libc::c_int = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
 const FAILURE_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+pub(super) fn slot_bytes(enabled: bool) -> io::Result<usize> {
+    let value = enabled
+        .then(|| std::env::var_os("PLAIT_NCCL_LOCAL_SHM_BYTES"))
+        .flatten();
+    let Some(value) = value else {
+        return Ok(SLOT_BYTES);
+    };
+    value
+        .to_str()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|bytes| (SLOT_BYTES..=MAX_SLOT_BYTES).contains(bytes) && bytes % SLOT_BYTES == 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PLAIT_NCCL_LOCAL_SHM_BYTES must be 64 KiB to 64 MiB, in multiples of 65536 bytes",
+            )
+        })
+}
 
 #[repr(C, align(64))]
 struct Mailbox {
@@ -70,17 +90,13 @@ impl Arena {
         links: &[Option<Link>],
         timeout: Duration,
         dispatcher: &requests::Dispatcher,
-        with_payload: bool,
+        slot_bytes: usize,
     ) -> io::Result<Option<Self>> {
         let peers = links.len();
         if !(2..=MAX_PEERS).contains(&peers) {
             return Ok(None);
         }
-        let size = if with_payload {
-            size_of::<Header>() + peers * BANKS * SLOT_BYTES
-        } else {
-            size_of::<Header>()
-        };
+        let size = size_of::<Header>() + peers * BANKS * slot_bytes;
         let mut staging = dispatcher.reserve_buffer(size.div_ceil(peers));
         // Slot zero publishes an anonymous file descriptor at initialization.
         // All members exchange equal offers and retain independent mappings.
@@ -245,9 +261,13 @@ impl Arena {
     }
 
     fn payload(&self, bank: usize, slot: usize) -> *mut u8 {
-        let offset = size_of::<Header>() + (bank * self.peers + slot) * SLOT_BYTES;
+        let offset = size_of::<Header>() + (bank * self.peers + slot) * self.slot_bytes();
         // SAFETY: both indices are bounded by the negotiated layout.
         unsafe { self.mapping.as_ptr().cast::<u8>().add(offset) }
+    }
+
+    pub(super) fn slot_bytes(&self) -> usize {
+        (self.size - size_of::<Header>()) / (self.peers * BANKS)
     }
 
     pub(super) fn abort(&self) {
@@ -311,7 +331,7 @@ impl Arena {
         input: Option<&[u8]>,
         wire: &mut Timer,
     ) -> io::Result<(usize, Route)> {
-        if input.is_some_and(|input| input.len() > SLOT_BYTES) {
+        if input.is_some_and(|input| input.len() > self.slot_bytes()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "local collective input too large",

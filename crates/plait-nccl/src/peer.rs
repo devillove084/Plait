@@ -80,6 +80,8 @@ pub struct Listener {
     #[cfg(target_os = "linux")]
     local_ipc_bytes: usize,
     #[cfg(target_os = "linux")]
+    local_shm_bytes: usize,
+    #[cfg(target_os = "linux")]
     device: Option<gpu::Device>,
 }
 
@@ -91,6 +93,8 @@ struct LocalOptions {
     rdma: Option<rdma::Options>,
     #[cfg(target_os = "linux")]
     shm: bool,
+    #[cfg(target_os = "linux")]
+    shm_bytes: usize,
     #[cfg(target_os = "linux")]
     ipc: bool,
     #[cfg(target_os = "linux")]
@@ -136,6 +140,8 @@ impl Listener {
         socket.set_nonblocking(true)?;
         let local_ipc = cfg!(target_os = "linux")
             && std::env::var("PLAIT_NCCL_LOCAL_IPC").as_deref() == Ok("1");
+        let local_shm = cfg!(target_os = "linux")
+            && std::env::var("PLAIT_NCCL_LOCAL_SHM").as_deref() == Ok("1");
         #[cfg(not(all(target_os = "linux", feature = "rdma")))]
         if std::env::var("PLAIT_NCCL_PEER_RDMA").as_deref() == Ok("1") {
             return Err(io::Error::new(
@@ -164,8 +170,7 @@ impl Listener {
             replicated_egress_bytes: None,
             peer_metadata: cfg!(feature = "python")
                 && std::env::var("PLAIT_NCCL_PP_METADATA").as_deref() == Ok("1"),
-            local_shm: cfg!(target_os = "linux")
-                && std::env::var("PLAIT_NCCL_LOCAL_SHM").as_deref() == Ok("1"),
+            local_shm,
             local_ipc,
             tcp_stripes,
             reuse_stripe_scratch: std::env::var("PLAIT_NCCL_TCP_REUSE_SCRATCH").as_deref()
@@ -174,6 +179,8 @@ impl Listener {
             rdma: rdma::Options::from_env()?,
             #[cfg(target_os = "linux")]
             local_ipc_bytes: gpu::bank_bytes(local_ipc)?,
+            #[cfg(target_os = "linux")]
+            local_shm_bytes: local::slot_bytes(local_shm)?,
             #[cfg(target_os = "linux")]
             device: None,
         })
@@ -270,6 +277,7 @@ impl Listener {
                     .is_some_and(|first| addresses.all(|peer| peer.ip() == first.ip()))
             {
                 options.shm = self.local_shm;
+                options.shm_bytes = self.local_shm_bytes;
                 options.ipc = self.local_ipc;
                 options.ipc_bytes = self.local_ipc_bytes;
                 options.device = self.device.clone();
@@ -307,6 +315,11 @@ impl Listener {
             if self.local_ipc {
                 digest.update((self.local_ipc_bytes as u64).to_le_bytes());
                 digest.update(b"aligned-device-shards-v1");
+            }
+            #[cfg(target_os = "linux")]
+            if self.local_shm && self.local_shm_bytes != local::SLOT_BYTES {
+                digest.update(b"large-host-payload-v1");
+                digest.update((self.local_shm_bytes as u64).to_le_bytes());
             }
             digest.update(manifest);
             manifest = digest.finalize().into();
@@ -742,7 +755,8 @@ impl PeerGroup {
         #[cfg(target_os = "linux")]
         let (local, device_lane) = {
             let arena = if use_local.shm || use_local.ipc {
-                local::Arena::negotiate(slot, &links, timeout, &requests, use_local.shm)?
+                let slot_bytes = if use_local.shm { local::SLOT_BYTES } else { 0 };
+                local::Arena::negotiate(slot, &links, timeout, &requests, slot_bytes)?
             } else {
                 None
             };
@@ -750,6 +764,19 @@ impl PeerGroup {
                 gpu::Lane::negotiate(slot, &links, timeout, use_local.device, use_local.ipc_bytes)?
             } else {
                 None
+            };
+            // Preserve the ordinary arena if the host staging budget cannot
+            // cover the expanded payload on every peer.
+            let arena = if use_local.shm
+                && links.len() == 2
+                && device_lane.is_none()
+                && arena.is_some()
+                && use_local.shm_bytes > local::SLOT_BYTES
+            {
+                local::Arena::negotiate(slot, &links, timeout, &requests, use_local.shm_bytes)?
+                    .or(arena)
+            } else {
+                arena
             };
             if slot == 0 {
                 if let Some(lane) = &device_lane {
@@ -763,6 +790,14 @@ impl PeerGroup {
                     eprintln!(
                         "plait-nccl: local shared-memory lane enabled for {} peers",
                         links.len()
+                    );
+                }
+                if let Some(arena) = arena.as_ref()
+                    && arena.slot_bytes() > local::SLOT_BYTES
+                {
+                    eprintln!(
+                        "plait-nccl: local shared-memory payload capacity {} bytes per peer",
+                        arena.slot_bytes()
                     );
                 }
             }
@@ -1112,15 +1147,26 @@ impl PeerGroup {
         if let Some(arena) = &self.local {
             let bytes = input.len();
             let header = collective.header(sequence, bytes, 0);
-            let use_payload = self.local_shm
+            let replicated = bytes <= local::SLOT_BYTES
                 && use_replicated_exchange(
                     collective,
                     bytes,
                     self.world(),
                     self.replicated_egress_bytes,
-                )
-                && bytes <= local::SLOT_BYTES
-                && matches!(collective, Collective::AllReduce(..));
+                );
+            let large_sum = self.world() == 2
+                && bytes > local::SLOT_BYTES
+                && matches!(
+                    collective,
+                    Collective::AllReduce(
+                        DataType::Bfloat16 | DataType::Float16 | DataType::Float32,
+                        ReduceOp::Sum
+                    )
+                );
+            let use_payload = self.local_shm
+                && bytes <= arena.slot_bytes()
+                && matches!(collective, Collective::AllReduce(..))
+                && (replicated || large_sum);
             if let Some(output) = arena.run(
                 self,
                 sequence,
