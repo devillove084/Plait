@@ -106,6 +106,14 @@ and only the declaration applies when the donors return. A new submission
 then applies the contribution. The trace checker rejects an altered
 observation where the expired request produced output before the retry.
 
+The [PCI reload trace](PlaitPciReloadTrace.tla) projects a Rust test that
+runs the watcher against a fixture directory and a TCP control node.
+A directory read error preserves the grant. Confirmed device loss
+revokes the affected version and leaves its grant held. The replacement
+gets a higher incarnation and fence after release, and a delayed
+old-grant fault report is rejected. Removing the replacement creates a
+new drain and leaves the neighboring grant unchanged.
+
 The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
 layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered
 slot lists with equivalence classes over worker coordinates. The four

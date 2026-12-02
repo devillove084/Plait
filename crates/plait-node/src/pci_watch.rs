@@ -538,6 +538,8 @@ mod tests {
 
     #[tokio::test]
     async fn watcher_withdraws_a_readmitted_worker_after_live_reload() {
+        let trace = std::env::var_os("PLAIT_TLC_PCI_RELOAD_TRACE").is_some();
+        let boolean = |value| if value { "TRUE" } else { "FALSE" };
         let temp = TestRoot::new();
         let root = temp.0.join("devices");
         fs::create_dir(&root).unwrap();
@@ -598,10 +600,15 @@ mod tests {
         let hidden = temp.0.join("hidden");
         fs::rename(&root, &hidden).unwrap();
         sleep(PERIOD * 3).await;
-        assert_eq!(
-            view(&mut control, incumbent).await.phase,
-            GroupPhase::Active
-        );
+        let during_read_error = view(&mut control, incumbent).await;
+        assert_eq!(during_read_error.phase, GroupPhase::Active);
+        if trace {
+            eprintln!(
+                "PLAIT_TLC_PCI_RELOAD_TRACE [event |-> \"directory_unreadable\", phase |-> \"{:?}\", held |-> {}]",
+                during_read_error.phase,
+                during_read_error.grants.len() - during_read_error.released.len()
+            );
+        }
         fs::rename(&hidden, &root).unwrap();
 
         for missing in [0, 2, 3] {
@@ -629,12 +636,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(
-            view(&mut control, incumbent).await.phase,
-            GroupPhase::Revoked
-        );
-        assert_eq!(view(&mut control, neighbor).await.phase, GroupPhase::Active);
         let failed_view = view(&mut control, incumbent).await;
+        assert_eq!(failed_view.phase, GroupPhase::Revoked);
+        let neighbor_view = view(&mut control, neighbor).await;
+        assert_eq!(neighbor_view.phase, GroupPhase::Active);
         assert!(failed_view.released.is_empty());
         assert_eq!(
             control
@@ -647,6 +652,16 @@ mod tests {
                 has_native_grant: true,
             })),
         );
+        if trace {
+            eprintln!(
+                "PLAIT_TLC_PCI_RELOAD_TRACE [event |-> \"first_revocation\", phase |-> \"{:?}\", neighbor |-> \"{:?}\", incarnation |-> {}, fence |-> {}, held |-> {}]",
+                failed_view.phase,
+                neighbor_view.phase,
+                failed_view.grants[0].incarnation,
+                failed_view.grants[0].fence,
+                failed_view.grants.len() - failed_view.released.len()
+            );
+        }
 
         let mut client = Client::new_on("127.0.0.1:0").await.unwrap();
         client.add_peer(host, node.addr());
@@ -659,6 +674,8 @@ mod tests {
             unreachable!()
         };
         apply(&mut control, GroupAction::Release(failed_view.grants[0])).await;
+        let released = view(&mut control, incumbent).await;
+        assert_eq!(released.phase, GroupPhase::Retired);
         let replacement = "0000:01:04.0";
         fs::create_dir(root.join(replacement)).unwrap();
         apply(
@@ -689,11 +706,30 @@ mod tests {
         let recovered = active(&mut control, devices[0], 2, 2).await;
         let fresh_grant = view(&mut control, recovered).await.grants[0];
         assert!(fresh_grant.fence > failed_view.grants[0].fence);
+        let stale = control
+            .apply_group(&GroupOperation {
+                id: OpId::new(NodeId::random(), 1),
+                action: GroupAction::ReportWorkerUnavailable {
+                    grant: failed_view.grants[0],
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(stale, Err(plait_core::group::GroupError::GrantMismatch));
         sleep(PERIOD * 3).await;
-        assert_eq!(
-            view(&mut control, recovered).await.phase,
-            GroupPhase::Active
-        );
+        let restored = view(&mut control, recovered).await;
+        assert_eq!(restored.phase, GroupPhase::Active);
+        if trace {
+            eprintln!(
+                "PLAIT_TLC_PCI_RELOAD_TRACE [event |-> \"replacement_ready\", phase |-> \"{:?}\", priorPhase |-> \"{:?}\", priorReleased |-> {}, incarnation |-> {}, fence |-> {}, rejectedStaleReport |-> {}]",
+                restored.phase,
+                released.phase,
+                released.released.len(),
+                fresh_grant.incarnation,
+                fresh_grant.fence,
+                boolean(stale.is_err())
+            );
+        }
 
         fs::remove_dir(root.join(replacement)).unwrap();
         timeout(Duration::from_secs(6), async {
@@ -703,7 +739,9 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(view(&mut control, neighbor).await.phase, GroupPhase::Active);
+        let replacement_view = view(&mut control, recovered).await;
+        let neighbor_after = view(&mut control, neighbor).await;
+        assert_eq!(neighbor_after.phase, GroupPhase::Active);
         let ServingView::ExecutionDrain(new_drain) = client
             .query_serving(host, ServingLookup::ExecutionDrain(target))
             .await
@@ -713,6 +751,16 @@ mod tests {
         };
         assert!(new_drain.drain.is_some());
         assert_ne!(new_drain.drain, old_drain.drain);
+        if trace {
+            eprintln!(
+                "PLAIT_TLC_PCI_RELOAD_TRACE [event |-> \"replacement_revocation\", phase |-> \"{:?}\", neighbor |-> \"{:?}\", sameNeighborGrant |-> {}, held |-> {}, distinctDrain |-> {}]",
+                replacement_view.phase,
+                neighbor_after.phase,
+                boolean(neighbor_after.grants == neighbor_view.grants),
+                replacement_view.grants.len() - replacement_view.released.len(),
+                boolean(new_drain.drain != old_drain.drain)
+            );
+        }
         monitor.abort();
         let _ = monitor.await;
     }

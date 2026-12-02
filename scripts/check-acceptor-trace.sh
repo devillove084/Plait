@@ -79,6 +79,9 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_DECISION_SYNC_TRACE check_trace PlaitDecisionSy
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_RESUME_ADMISSION_TRACE check_trace PlaitResumeAdmissionTrace \
     "ExpectedEvents AdmissionWaitsForHistory ExpiredSubmissionDoesNotApply" \
     -p plait-node --test cluster restarted_voter_waits_for_missing_state_before_admitting_a_submission
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PCI_RELOAD_TRACE check_trace PlaitPciReloadTrace \
+    "ExpectedEvents FaultIsScoped FencedReadmission" \
+    -p plait-node --bin plait-node pci_watch::tests::watcher_withdraws_a_readmitted_worker_after_live_reload
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_P2P_DELIVERY_TRACE check_trace PlaitPeerDeliveryTrace \
     "ExpectedEvents UploadBeforeCancellation CancellationFencesNextUpload" \
     -p plait-nccl --lib peer::tests::grouped_point_to_point_does_not_publish_after_cancellation
