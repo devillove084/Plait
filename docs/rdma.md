@@ -24,6 +24,9 @@ must pass this probe before the pair uses RDMA. The startup log reports the
 number of enabled collective links. A pair without a working RDMA route uses
 TCP, and a group can use both paths in one collective. A completion error,
 timeout, or descriptor mismatch during a collective fails that communicator.
+While a collective uses verbs, Plait also watches the pair's TCP connection.
+If it closes, the communicator fails and its RDMA lanes close, even if the
+remote queue pair is still alive.
 
 The peer path uses two-sided RC send and receive with registered host staging.
 The receiver validates the version scope and collective descriptor before

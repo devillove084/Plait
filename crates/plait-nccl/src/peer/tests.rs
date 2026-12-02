@@ -563,6 +563,82 @@ fn groups_with_timeout(world: usize, timeout: Duration) -> Vec<Arc<PeerGroup>> {
     connect_test_groups(listeners, members, timeout)
 }
 
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+#[test]
+#[ignore = "requires a usable verbs port and PLAIT_NCCL_PEER_RDMA=1"]
+fn rdma_collective_cancels_when_its_tcp_connection_closes() {
+    let peers = groups_with_timeout(2, Duration::from_secs(4));
+    assert!(peers.iter().all(|group| group.has_rdma));
+    let healthy = groups(2);
+    assert!(healthy.iter().all(|group| group.has_rdma));
+    let left = &peers[0];
+    let right = &peers[1];
+    let lane = right.link(0).rdma.as_ref().unwrap();
+    let mut output = [-99i32; 4];
+    let result = thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            let mut comm = Comm::with_peers(right.clone(), 1, 2, 0, Box::new(HostDevice));
+            let input = [1i32; 4];
+            let result = ncclAllReduce(
+                input.as_ptr().cast(),
+                output.as_mut_ptr().cast(),
+                input.len(),
+                DataType::Int32 as i32,
+                ReduceOp::Sum as i32,
+                &mut comm,
+                7 as *mut c_void,
+            );
+            let ended = Instant::now();
+            let error = unsafe { std::ffi::CStr::from_ptr(crate::ncclGetLastError(&comm)) };
+            let error = error.to_string_lossy().into_owned();
+            let mut status = NCCL_SUCCESS;
+            assert_eq!(ncclCommGetAsyncError(&comm, &mut status), NCCL_SUCCESS);
+            assert_eq!(status, NCCL_REMOTE_ERROR);
+            (result, error, ended)
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !lane
+            .with_messages(|messages| Ok(messages.sending()))
+            .unwrap()
+        {
+            assert!(Instant::now() < deadline, "RDMA SEND was not posted");
+            thread::yield_now();
+        }
+        // Close the authorizing connection but keep the remote QP live.
+        let closed_at = Instant::now();
+        left.link(1).collective.shutdown(Shutdown::Both).unwrap();
+        let (result, error, completed_at) = call.join().unwrap();
+        (result, error, completed_at.duration_since(closed_at))
+    });
+
+    assert_eq!(output, [-99; 4]);
+    assert!(
+        left.link(1)
+            .rdma
+            .as_ref()
+            .unwrap()
+            .with_messages(|_| Ok(()))
+            .is_ok()
+    );
+    let operation = Collective::AllReduce(DataType::Int32, ReduceOp::Sum);
+    assert!(right.execute(operation, &1i32.to_ne_bytes()).is_err());
+    thread::scope(|scope| {
+        for group in healthy {
+            scope.spawn(move || {
+                assert_eq!(
+                    group.execute(operation, &3i32.to_ne_bytes()).unwrap(),
+                    6i32.to_ne_bytes()
+                );
+            });
+        }
+    });
+    let (status, error, elapsed) = result;
+    eprintln!("physical RDMA closure: status={status}, error={error}, elapsed={elapsed:?}");
+    assert_ne!(status, NCCL_SUCCESS);
+    assert!(error.contains("RDMA peer connection closed"), "{error}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
 fn connect_test_groups(
     listeners: Vec<Listener>,
     members: Vec<Endpoint>,

@@ -165,6 +165,7 @@ pub(super) fn exchange_links<'a>(
                     verbs.push(RdmaTransfer {
                         peer,
                         lane,
+                        control: &link.collective,
                         outgoing,
                         incoming,
                         progress,
@@ -199,6 +200,7 @@ pub(super) fn exchange_links<'a>(
 struct RdmaTransfer<'a> {
     peer: usize,
     lane: &'a rdma::Lane,
+    control: &'a TcpStream,
     outgoing: &'a [u8],
     incoming: &'a mut [u8],
     progress: Progress,
@@ -644,14 +646,22 @@ fn transfer_mixed(
     if verbs.is_empty() {
         return transfer_all(tcp, header, deadline);
     }
-    let mut waiting = Vec::with_capacity(tcp.len());
+    const CHECK_INTERVAL: Duration = Duration::from_millis(2);
+    let mut waiting = Vec::with_capacity(verbs.len() + tcp.len());
+    waiting.extend(verbs.iter().map(|transfer| libc::pollfd {
+        fd: transfer.control.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    }));
+    let controls = waiting.len();
+    let mut next_check = Instant::now() + CHECK_INTERVAL;
     let mut spins = 0;
     loop {
         let mut pending = false;
         for transfer in verbs.iter_mut() {
             pending |= transfer.advance(header)?;
         }
-        waiting.clear();
+        waiting.truncate(controls);
         for transfer in tcp.iter_mut() {
             let events = transfer.progress(header)?;
             if events != 0 {
@@ -663,16 +673,26 @@ fn transfer_mixed(
             }
         }
         if !pending {
-            if waiting.is_empty() {
-                return Ok(());
+            if waiting.len() == controls {
+                // The control connection may have closed after the last WC.
+                return poll_rdma_controls(&mut waiting);
             }
             wait_ready(&mut waiting, deadline)?;
-        } else if Instant::now() >= deadline {
+            check_rdma_controls(&waiting[..controls])?;
+            continue;
+        }
+        let now = Instant::now();
+        if now >= next_check {
+            poll_rdma_controls(&mut waiting[..controls])?;
+            next_check = now + CHECK_INTERVAL;
+        }
+        if now >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "peer RDMA collective exchange",
             ));
-        } else if spins == 64 {
+        }
+        if spins == 64 {
             std::thread::yield_now();
             spins = 0;
         } else {
@@ -680,6 +700,33 @@ fn transfer_mixed(
             spins += 1;
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+fn poll_rdma_controls(controls: &mut [libc::pollfd]) -> io::Result<()> {
+    loop {
+        // The owning links retain the sockets throughout the exchange.
+        let ready = unsafe { libc::poll(controls.as_mut_ptr(), controls.len() as libc::nfds_t, 0) };
+        if ready >= 0 {
+            return check_rdma_controls(controls);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+fn check_rdma_controls(controls: &[libc::pollfd]) -> io::Result<()> {
+    let closed = libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+    if controls.iter().any(|fd| fd.revents & closed != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "RDMA peer connection closed during collective exchange",
+        ));
+    }
+    Ok(())
 }
 
 fn socket_progress(result: io::Result<usize>, on_closed: io::ErrorKind) -> io::Result<usize> {
