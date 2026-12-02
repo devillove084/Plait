@@ -31,6 +31,17 @@ arrival. A one-bank configuration or removal of the output-drain guard
 violates `ReadBankStaysAtSequence`. Skipping reduced-shard readiness
 violates `GatherReadsOnlyReducedSlices`.
 
+The [early input publication configuration](PlaitPeerLocalBanksAsyncInput.cfg)
+models a proposed CUDA AllGather path. A worker may publish its collective
+descriptor while its GPU copy is queued. Device reads wait for every
+producer's completion signal for that sequence. A TCP fallback waits for
+its own producer before reading local input. TLC 2.19 exhausted 88,199
+states, including a participant loss and deferred output reads. The
+[configuration without an input-completion guard](PlaitPeerLocalBanksAsyncInputUnsafe.cfg)
+violates `ReadFollowsInputCompletion`. The check covers the protocol's
+ordering. A CUDA implementation still needs to establish visibility and
+drain in-flight operations on cancellation.
+
 Removing either `CheckPulse` or `CheckGroups` from the host-expiry guard
 produces a counterexample to `ExpiryUsesCurrentEvidence`. One trace commits a
 stale expiry after a renewal. The other commits expiry after the live
