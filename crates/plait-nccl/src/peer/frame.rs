@@ -323,12 +323,14 @@ struct Milestones {
     rx_last: Option<Instant>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ShardTrace {
     file: &'static std::fs::File,
     group: u128,
     slot: usize,
     sequence: u64,
     start: Instant,
+    stripe: Option<usize>,
 }
 
 impl ShardTrace {
@@ -339,18 +341,38 @@ impl ShardTrace {
             slot: group.slot(),
             sequence,
             start: Instant::now(),
+            stripe: None,
         })
     }
 
+    pub(super) fn for_stripe(self, stripe: usize) -> Self {
+        Self {
+            stripe: Some(stripe),
+            ..self
+        }
+    }
+
     fn record(&self, header: &[u8; 24], peer: usize, progress: &Progress) {
+        self.record_with_poll(header, peer, progress, Duration::ZERO);
+    }
+
+    fn record_with_poll(
+        &self,
+        header: &[u8; 24],
+        peer: usize,
+        progress: &Progress,
+        poll: Duration,
+    ) {
+        use std::fmt::Write as _;
+
         let Some(marks) = &progress.marks else { return };
         let kind = header[20];
         let stage = header[23];
         let ns = |mark: Option<Instant>| {
             mark.map_or(0, |mark| mark.duration_since(self.start).as_nanos())
         };
-        let line = format!(
-            "{}\t{:032x}\t{}\t{}\t{peer}\t{kind}\t{stage}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        let mut line = format!(
+            "{}\t{:032x}\t{}\t{}\t{peer}\t{kind}\t{stage}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             std::process::id(),
             self.group,
             self.slot,
@@ -363,6 +385,10 @@ impl ShardTrace {
             ns(marks.rx_first),
             ns(marks.rx_last),
         );
+        if let Some(stripe) = self.stripe {
+            let _ = write!(line, "\t{stripe}\t{}", poll.as_nanos());
+        }
+        line.push('\n');
         let mut file = self.file;
         let _ = file.write_all(line.as_bytes());
     }
@@ -547,6 +573,7 @@ impl ScatterGather<'_> {
         let mut waiting = Vec::with_capacity(lanes.len());
         let mut reduced = 0;
         let mut scatter_finished = false;
+        let mut poll = Timer::new(trace.is_some_and(|trace| trace.stripe.is_some()));
         if trace.is_some() {
             for lane in &mut *lanes {
                 lane.scatter.progress.marks = Some(Box::default());
@@ -594,13 +621,23 @@ impl ScatterGather<'_> {
                 if let Some(trace) = trace {
                     for lane in &*lanes {
                         let peer = lane.scatter.peer;
-                        trace.record(&self.scatter_header, peer, &lane.scatter.progress);
-                        trace.record(&self.gather_header, peer, &lane.gather);
+                        trace.record_with_poll(
+                            &self.scatter_header,
+                            peer,
+                            &lane.scatter.progress,
+                            poll.elapsed(),
+                        );
+                        trace.record_with_poll(
+                            &self.gather_header,
+                            peer,
+                            &lane.gather,
+                            poll.elapsed(),
+                        );
                     }
                 }
                 return Ok(());
             }
-            wire.measure(|| wait_ready(&mut waiting, deadline))?;
+            wire.measure(|| poll.measure(|| wait_ready(&mut waiting, deadline)))?;
         }
     }
 }

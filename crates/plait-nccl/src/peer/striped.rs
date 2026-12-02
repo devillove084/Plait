@@ -28,6 +28,7 @@ impl PeerGroup {
         let ranges = shard_ranges(input.len(), dtype.bytes(), link.stripes.len() + 1);
         let mut output = vec![0; input.len()];
         let mut remaining = output.as_mut_slice();
+        let trace = frame::ShardTrace::new(self, sequence);
         let failure = OnceLock::new();
         let fail = |error| {
             if failure.set(error).is_ok() {
@@ -36,14 +37,16 @@ impl PeerGroup {
         };
         thread::scope(|scope| {
             let mut jobs = Vec::with_capacity(ranges.len());
-            for (stream, range) in std::iter::once(&link.collective)
+            for (stripe, (stream, range)) in std::iter::once(&link.collective)
                 .chain(&link.stripes)
                 .zip(ranges)
+                .enumerate()
             {
                 let source = &input[range];
                 let (target, rest) = std::mem::take(&mut remaining).split_at_mut(source.len());
                 remaining = rest;
                 let (mut transfer_time, mut fold_time) = (wire.fresh(), fold.fresh());
+                let trace = trace.map(|trace| trace.for_stripe(stripe));
                 let cancel = &fail;
                 let task = thread::Builder::new()
                     .name("plait-tcp-stripe".into())
@@ -56,6 +59,7 @@ impl PeerGroup {
                             target,
                             &mut transfer_time,
                             &mut fold_time,
+                            trace.as_ref(),
                         ) {
                             cancel(error);
                         }
@@ -97,6 +101,7 @@ impl PeerGroup {
         output: &mut [u8],
         wire: &mut Timer,
         fold: &mut Timer,
+        trace: Option<&frame::ShardTrace>,
     ) -> io::Result<()> {
         let (_, dtype, _, _) = operation.wire();
         let peer = 1 - self.slot;
@@ -125,7 +130,7 @@ impl PeerGroup {
             &mut [lane],
             self.timeout,
             wire,
-            None,
+            trace,
             |start, lanes, output| {
                 let range = start..start + output.len();
                 fold.measure(|| {

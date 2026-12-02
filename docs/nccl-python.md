@@ -99,16 +99,21 @@ that phase across the stripes. The phases can overlap across connections.
 Use the collective duration to compare end-to-end time.
 
 Set `PLAIT_NCCL_SHARD_PHASE_LOG` to trace scatter and gather frames on each
-peer connection on the single-connection path. The trace works for both
-blocking and asynchronous calls.
+peer connection. The trace works for both blocking and asynchronous calls.
 Match it to the asynchronous trace by group fingerprint, slot, and sequence.
 
 ```text
 pid  group_fingerprint  slot  sequence  peer  operation  stage  tx_bytes  rx_bytes  tx_first_payload_ns  tx_last_ns  rx_header_ns  rx_first_payload_ns  rx_last_ns
 ```
 
-AllReduce uses stage 0 for scatter and stage 1 for gather. Times are relative
-to entry into the sharded operation on that worker. Transmit times record
+Single-connection AllReduce uses stage 0 for scatter and stage 1 for gather.
+Striped TCP uses stages 3 and 4 and appends `stripe` and `poll_ns`.
+The stripe number is zero-based within the collective. Both rows for one
+stripe report the same total time spent in `poll` across both phases.
+Count that value once per stripe.
+
+Times are relative to entry into the sharded operation on that worker.
+Transmit times record
 acceptance by the local socket. Receive times record when the worker validates
 the header, reads the first payload, and finishes reading the frame. A zero
 first-payload time indicates an empty payload. Compare intervals on each worker
