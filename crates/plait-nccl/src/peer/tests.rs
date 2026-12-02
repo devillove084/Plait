@@ -34,18 +34,62 @@ fn groups(world: usize) -> Vec<Arc<PeerGroup>> {
 #[test]
 fn direct_metadata_and_tensors_share_the_same_fifo() {
     let peers = groups(2);
-    assert!(
-        peers[0]
-            .send_metadata(1, vec![0; DIRECT_METADATA_LIMIT + 1])
-            .is_err()
-    );
+    let trace = std::env::var_os("PLAIT_TLC_P2P_METADATA_TRACE").is_some();
+    let oversize_rejected = peers[0]
+        .send_metadata(1, vec![0; DIRECT_METADATA_LIMIT + 1])
+        .is_err();
+    assert!(oversize_rejected);
     let metadata = vec![7; DIRECT_METADATA_LIMIT];
     peers[0].send_metadata(1, metadata.clone()).unwrap();
-    peers[0].send(1, DataType::Uint8, vec![1, 2]).unwrap();
+    let tensor = vec![1, 2];
+    peers[0].send(1, DataType::Uint8, tensor.clone()).unwrap();
     peers[0].send_metadata(1, Vec::new()).unwrap();
-    assert_eq!(peers[1].recv_metadata(0).unwrap(), metadata);
-    assert_eq!(peers[1].recv(0, DataType::Uint8, 2).unwrap(), [1, 2]);
-    assert!(peers[1].recv_metadata(0).unwrap().is_empty());
+    if trace {
+        println!(
+            "PLAIT_TLC_P2P_METADATA_TRACE [event |-> \"queued\", metadataBytes |-> {}, tensorBytes |-> {}, oversizeRejected |-> {}]",
+            metadata.len(),
+            tensor.len(),
+            if oversize_rejected { "TRUE" } else { "FALSE" },
+        );
+    }
+    let received_metadata = peers[1].recv_metadata(0).unwrap();
+    assert_eq!(received_metadata, metadata);
+    if trace {
+        println!(
+            "PLAIT_TLC_P2P_METADATA_TRACE [event |-> \"metadata\", bytes |-> {}, firstByte |-> {}]",
+            received_metadata.len(),
+            received_metadata[0],
+        );
+    }
+    let received_tensor = peers[1].recv(0, DataType::Uint8, tensor.len()).unwrap();
+    assert_eq!(received_tensor, tensor);
+    if trace {
+        println!(
+            "PLAIT_TLC_P2P_METADATA_TRACE [event |-> \"tensor\", bytes |-> {}, firstByte |-> {}]",
+            received_tensor.len(),
+            received_tensor[0],
+        );
+    }
+    let fallback = peers[1].recv_metadata(0).unwrap();
+    assert!(fallback.is_empty());
+    let mut wire = &peers[0].link(1).direct;
+    wire.write_all(&direct_header(DIRECT_METADATA_TAG, 1))
+        .unwrap();
+    wire.write_all(&[8]).unwrap();
+    peers[1].cancel();
+    let revoked_read_rejected = peers[1].recv_metadata(0).is_err();
+    assert!(revoked_read_rejected);
+    if trace {
+        println!(
+            "PLAIT_TLC_P2P_METADATA_TRACE [event |-> \"revoked\", fallbackBytes |-> {}, readRejected |-> {}]",
+            fallback.len(),
+            if revoked_read_rejected {
+                "TRUE"
+            } else {
+                "FALSE"
+            },
+        );
+    }
 }
 
 #[test]

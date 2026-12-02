@@ -76,3 +76,6 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_TCP_HANDOFF_TRACE check_trace PlaitTcpHandoffTr
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_P2P_DELIVERY_TRACE check_trace PlaitPeerDeliveryTrace \
     "ExpectedEvents UploadBeforeCancellation CancellationFencesNextUpload" \
     -p plait-nccl --lib peer::tests::grouped_point_to_point_does_not_publish_after_cancellation
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_P2P_METADATA_TRACE check_trace PlaitPeerMetadataTrace \
+    "ExpectedEvents BoundedAdmission MetadataThenTensor FallbackAndRevocation" \
+    -p plait-nccl --lib peer::tests::direct_metadata_and_tensors_share_the_same_fifo
