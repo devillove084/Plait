@@ -4,7 +4,8 @@ use std::ffi::c_void;
 
 use crate::{
     Comm, DataType, NCCL_INTERNAL_ERROR, NCCL_INVALID_ARGUMENT, NCCL_INVALID_USAGE, NCCL_SUCCESS,
-    NCCL_UNHANDLED_CUDA_ERROR, NcclResult, Transport, set_error, synchronize_stream,
+    NCCL_UNHANDLED_CUDA_ERROR, NcclResult, Transport, check_comm_live, set_error,
+    synchronize_stream,
 };
 
 #[derive(Clone, Copy)]
@@ -608,6 +609,10 @@ fn execute(calls: Vec<Call>) -> NcclResult {
     for batch in batches {
         for channel in batch.channels.into_values() {
             for data in channel.receives {
+                // A result may have been staged before a peer was withdrawn.
+                if let Err(error) = check_comm_live(batch.comm) {
+                    return error;
+                }
                 if let Err(error) = batch
                     .comm
                     .runtime

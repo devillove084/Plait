@@ -674,7 +674,7 @@ fn device_to_host(
         .map_err(|_| NCCL_UNHANDLED_CUDA_ERROR)
 }
 
-fn synchronize_stream(comm: &Comm, stream: *mut std::ffi::c_void) -> Result<(), NcclResult> {
+fn check_comm_live(comm: &Comm) -> Result<(), NcclResult> {
     if comm
         .compatibility
         .finalized
@@ -685,6 +685,11 @@ fn synchronize_stream(comm: &Comm, stream: *mut std::ffi::c_void) -> Result<(), 
     if let Transport::Peers(group) = &comm.transport {
         group.live().map_err(|error| set_error(error.to_string()))?;
     }
+    Ok(())
+}
+
+fn synchronize_stream(comm: &Comm, stream: *mut std::ffi::c_void) -> Result<(), NcclResult> {
+    check_comm_live(comm)?;
     comm.runtime
         .synchronize_stream(stream as u64)
         .map_err(|error| comm.device_error(error, NCCL_INVALID_USAGE))
@@ -2607,6 +2612,9 @@ pub extern "C" fn ncclRecv(
         Ok(buffer) => buffer,
         Err(error) => return set_error(format!("p2p recv: {error}")),
     };
+    if let Err(error) = check_comm_live(comm) {
+        return error;
+    }
     if let Err(error) = comm.runtime.copy_host_to_device(recvbuff as u64, &result) {
         return comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR);
     }

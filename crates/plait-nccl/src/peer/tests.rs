@@ -1361,6 +1361,59 @@ fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
 }
 
 #[test]
+fn grouped_point_to_point_does_not_publish_after_cancellation() {
+    struct CancelOnUpload(Arc<PeerGroup>);
+
+    impl DeviceRuntime for CancelOnUpload {
+        fn copy_host_to_device(&self, target: u64, source: &[u8]) -> Result<(), BackendError> {
+            HostDevice.copy_host_to_device(target, source)?;
+            self.0.cancel();
+            Ok(())
+        }
+
+        fn copy_device_to_host(&self, source: u64, target: &mut [u8]) -> Result<(), BackendError> {
+            HostDevice.copy_device_to_host(source, target)
+        }
+    }
+
+    let group = groups(1).pop().unwrap();
+    let runtime = Box::new(CancelOnUpload(group.clone()));
+    let mut comm = Comm::with_peers(group, 0, 1, 0, runtime);
+    let mut output = [0u8; 2];
+    let input = [41u8, 42];
+    let stream = 7 as *mut c_void;
+    let dtype = DataType::Uint8 as i32;
+    assert_eq!(ncclGroupStart(), NCCL_SUCCESS);
+    for (value, target) in input.iter().zip(&mut output) {
+        assert_eq!(
+            ncclSend(
+                std::ptr::from_ref(value).cast(),
+                1,
+                dtype,
+                0,
+                &mut comm,
+                stream
+            ),
+            NCCL_SUCCESS
+        );
+        assert_eq!(
+            ncclRecv(
+                std::ptr::from_mut(target).cast(),
+                1,
+                dtype,
+                0,
+                &mut comm,
+                stream
+            ),
+            NCCL_SUCCESS
+        );
+    }
+    let result = ncclGroupEnd();
+    assert_eq!(output, [41, 0]);
+    assert_eq!(result, NCCL_INVALID_USAGE);
+}
+
+#[test]
 fn grouped_point_to_point_transposes_self_and_remote_blocks() {
     let version = GroupVersion {
         group: GroupId(NodeId::derive("grouped host exchange")),
