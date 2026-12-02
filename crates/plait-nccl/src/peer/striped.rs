@@ -11,6 +11,7 @@ use super::{Collective, PeerGroup, fold_half_pair, frame, shard_ranges};
 use crate::profile::Timer;
 
 pub(super) const MIN_STRIPED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CACHED_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const STRIPED_SCATTER: u8 = 3;
 const STRIPED_GATHER: u8 = 4;
 
@@ -29,6 +30,7 @@ impl PeerGroup {
         let mut output = vec![0; input.len()];
         let mut remaining = output.as_mut_slice();
         let trace = frame::ShardTrace::new(self, sequence);
+        let reuse_scratch = link.reuse_stripe_scratch && input.len() <= MAX_CACHED_INPUT_BYTES;
         let failure = OnceLock::new();
         let fail = |error| {
             if failure.set(error).is_ok() {
@@ -57,6 +59,7 @@ impl PeerGroup {
                             stream,
                             source,
                             target,
+                            reuse_scratch,
                             &mut transfer_time,
                             &mut fold_time,
                             trace.as_ref(),
@@ -99,6 +102,7 @@ impl PeerGroup {
         stream: &TcpStream,
         input: &[u8],
         output: &mut [u8],
+        reuse_scratch: bool,
         wire: &mut Timer,
         fold: &mut Timer,
         trace: Option<&frame::ShardTrace>,
@@ -107,7 +111,19 @@ impl PeerGroup {
         let peer = 1 - self.slot;
         let ranges = shard_ranges(input.len(), dtype.bytes(), 2);
         let local = &input[ranges[self.slot].clone()];
-        let mut received = vec![0; local.len()];
+        let mut pooled = if reuse_scratch {
+            self.requests.take_scratch(local.len())
+        } else {
+            None
+        };
+        let mut temporary;
+        let received = match &mut pooled {
+            Some(buffer) => &mut buffer.bytes[..local.len()],
+            None => {
+                temporary = vec![0; local.len()];
+                &mut temporary
+            }
+        };
         let (first, second) = output.split_at_mut(ranges[0].len());
         let (gather_send, gather_recv) = if self.slot == 0 {
             (first, second)
@@ -118,10 +134,10 @@ impl PeerGroup {
             peer,
             stream,
             &input[ranges[peer].clone()],
-            &mut received,
+            received,
             gather_recv,
         );
-        frame::ScatterGather {
+        let result = frame::ScatterGather {
             scatter_header: operation.header(sequence, input.len(), STRIPED_SCATTER),
             gather_header: operation.header(sequence, input.len(), STRIPED_GATHER),
             gather_send,
@@ -143,6 +159,12 @@ impl PeerGroup {
                     );
                 });
             },
-        )
+        );
+        if result.is_ok()
+            && let Some(buffer) = pooled
+        {
+            self.requests.recycle_scratch(buffer, || !self.is_failed());
+        }
+        result
     }
 }

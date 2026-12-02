@@ -14,6 +14,7 @@ pub(crate) mod cuda;
 
 pub(super) const QUEUE_DEPTH: usize = 8;
 const DEFAULT_STAGING_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_IDLE_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 
 struct Job {
     sequence: u64,
@@ -99,10 +100,20 @@ impl Job {
 pub(crate) struct Dispatcher {
     sender: Mutex<Option<SyncSender<Job>>>,
     pending: Arc<AtomicUsize>,
-    staged_bytes: Arc<AtomicUsize>,
-    staging_limit: usize,
+    staging: Arc<StagingBudget>,
     #[cfg(target_os = "linux")]
     cuda: Mutex<Option<Arc<cuda::Streams>>>,
+}
+
+struct StagingBudget {
+    used: Arc<AtomicUsize>,
+    limit: usize,
+    idle_scratch: Mutex<Vec<Scratch>>,
+}
+
+pub(super) struct Scratch {
+    pub(super) bytes: Vec<u8>,
+    _charge: Reservation,
 }
 
 impl Dispatcher {
@@ -119,8 +130,11 @@ impl Dispatcher {
         Self {
             sender: Mutex::new(None),
             pending: Arc::new(AtomicUsize::new(0)),
-            staged_bytes: Arc::new(AtomicUsize::new(0)),
-            staging_limit,
+            staging: Arc::new(StagingBudget {
+                used: Arc::new(AtomicUsize::new(0)),
+                limit: staging_limit,
+                idle_scratch: Mutex::new(Vec::new()),
+            }),
             #[cfg(target_os = "linux")]
             cuda: Mutex::new(None),
         }
@@ -131,8 +145,7 @@ impl Dispatcher {
         Self {
             sender: Mutex::new(None),
             pending: Arc::new(AtomicUsize::new(0)),
-            staged_bytes: self.staged_bytes.clone(),
-            staging_limit: self.staging_limit,
+            staging: self.staging.clone(),
             #[cfg(target_os = "linux")]
             cuda: Mutex::new(None),
         }
@@ -149,11 +162,61 @@ impl Dispatcher {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn staging_limit(&self) -> usize {
-        self.staging_limit
+        self.staging.limit
     }
 
     pub(super) fn reserve_buffer(&self, bytes: usize) -> Option<Reservation> {
-        Reservation::try_new(&self.staged_bytes, bytes, self.staging_limit)
+        let reserve = || Reservation::try_new(&self.staging.used, bytes, self.staging.limit);
+        if let Some(reservation) = reserve() {
+            return Some(reservation);
+        }
+        if bytes > self.staging.limit {
+            return None;
+        }
+        // Leave checked-out buffers with their transfers. Admission may be
+        // retried if the short pool lock is held or active work owns the budget.
+        let idle = std::mem::take(&mut *self.staging.idle_scratch.try_lock().ok()?);
+        drop(idle);
+        reserve()
+    }
+
+    pub(super) fn take_scratch(&self, bytes: usize) -> Option<Scratch> {
+        let unused = {
+            let mut idle = self.staging.idle_scratch.lock().unwrap();
+            let fit = idle
+                .iter()
+                .enumerate()
+                .filter(|(_, buffer)| buffer.bytes.len() >= bytes)
+                .min_by_key(|(_, buffer)| buffer.bytes.len())
+                .map(|(index, _)| index);
+            if let Some(index) = fit {
+                return Some(idle.swap_remove(index));
+            }
+            // The idle allocations are all too small for this request.
+            std::mem::take(&mut *idle)
+        };
+        drop(unused);
+        let charge = Reservation::try_new(&self.staging.used, bytes, self.staging.limit)?;
+        Some(Scratch {
+            bytes: vec![0; bytes],
+            _charge: charge,
+        })
+    }
+
+    pub(super) fn recycle_scratch(&self, buffer: Scratch, can_reuse: impl FnOnce() -> bool) {
+        let mut idle = self.staging.idle_scratch.lock().unwrap();
+        let bytes: usize = idle.iter().map(|entry| entry.bytes.len()).sum();
+        if can_reuse()
+            && idle.len() < super::MAX_TCP_STRIPES
+            && bytes + buffer.bytes.len() <= MAX_IDLE_SCRATCH_BYTES
+        {
+            idle.push(buffer);
+        }
+    }
+
+    pub(super) fn discard_scratch(&self) {
+        let idle = std::mem::take(&mut *self.staging.idle_scratch.lock().unwrap());
+        drop(idle);
     }
 
     pub(crate) fn submit(
@@ -291,4 +354,53 @@ impl Completion {
 
 fn disconnected() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "peer collective worker closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_admission_evicts_idle_scratch_only() {
+        let dispatcher = Dispatcher::new(24);
+        let mut buffer = dispatcher.take_scratch(12).unwrap();
+        buffer.bytes[0] = 37;
+        assert!(dispatcher.admit(24).is_none());
+
+        dispatcher.recycle_scratch(buffer, || true);
+        let buffer = dispatcher.take_scratch(8).unwrap();
+        assert_eq!(buffer.bytes[0], 37);
+        dispatcher.recycle_scratch(buffer, || true);
+        assert!(dispatcher.admit(25).is_none());
+        assert_eq!(dispatcher.staging.used.load(Ordering::Relaxed), 12);
+
+        let admission = dispatcher.admit(24).unwrap();
+        assert!(dispatcher.staging.idle_scratch.lock().unwrap().is_empty());
+        assert_eq!(dispatcher.staging.used.load(Ordering::Relaxed), 24);
+        drop(admission);
+        assert_eq!(dispatcher.staging.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "control")]
+    #[test]
+    fn staging_scopes_share_scratch_pressure_and_release() {
+        let tensor = Dispatcher::new(16);
+        let pipeline = tensor.share_staging();
+        let idle = tensor.take_scratch(6).unwrap();
+        let active = tensor.take_scratch(6).unwrap();
+        tensor.recycle_scratch(idle, || true);
+
+        let admission = pipeline.admit(10).unwrap();
+        assert_eq!(tensor.staging.used.load(Ordering::Relaxed), 16);
+        assert!(pipeline.take_scratch(1).is_none());
+        drop(admission);
+
+        tensor.recycle_scratch(active, || true);
+        let stopped = tensor.take_scratch(3).unwrap();
+        let other = tensor.take_scratch(2).unwrap();
+        tensor.recycle_scratch(other, || true);
+        pipeline.discard_scratch();
+        tensor.recycle_scratch(stopped, || false);
+        assert_eq!(pipeline.staging.used.load(Ordering::Relaxed), 0);
+    }
 }

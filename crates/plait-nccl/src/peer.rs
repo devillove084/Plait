@@ -63,6 +63,7 @@ pub struct Listener {
     local_shm: bool,
     local_ipc: bool,
     tcp_stripes: usize,
+    reuse_stripe_scratch: bool,
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     rdma: Option<rdma::Options>,
     #[cfg(target_os = "linux")]
@@ -156,6 +157,8 @@ impl Listener {
                 && std::env::var("PLAIT_NCCL_LOCAL_SHM").as_deref() == Ok("1"),
             local_ipc,
             tcp_stripes,
+            reuse_stripe_scratch: std::env::var("PLAIT_NCCL_TCP_REUSE_SCRATCH").as_deref()
+                == Ok("1"),
             #[cfg(all(target_os = "linux", feature = "rdma"))]
             rdma: rdma::Options::from_env()?,
             #[cfg(target_os = "linux")]
@@ -394,6 +397,7 @@ impl Listener {
                         }
                         Some(Link {
                             collective,
+                            reuse_stripe_scratch: self.reuse_stripe_scratch && !stripes.is_empty(),
                             stripes,
                             #[cfg(all(target_os = "linux", feature = "rdma"))]
                             rdma: None,
@@ -574,6 +578,7 @@ fn greeting(manifest: &[u8; 32], source: usize, target: usize, lane: u8) -> [u8;
 struct Link {
     collective: TcpStream,
     stripes: Vec<TcpStream>,
+    reuse_stripe_scratch: bool,
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     rdma: Option<rdma::Lane>,
     direct: TcpStream,
@@ -896,6 +901,7 @@ impl PeerGroup {
                 lane.abort();
             }
         }
+        self.requests.discard_scratch();
         #[cfg(feature = "control")]
         if let Some(watch) = self.grant_watch.get() {
             watch.closed(_fault);

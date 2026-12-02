@@ -657,6 +657,43 @@ fn striped_tcp_keeps_tensor_order_and_shares_one_collective_sequence() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn striped_tcp_reuses_budgeted_scratch_with_a_peer_that_does_not_cache() {
+    const STAGING_BYTES: usize = 16 * 1024 * 1024;
+    let (mut listeners, endpoints) = striped_listeners([2, 2]);
+    listeners[0].reuse_stripe_scratch = true;
+    listeners[1].reuse_stripe_scratch = false;
+    for listener in &mut listeners {
+        listener.staging_ceiling = STAGING_BYTES;
+    }
+    let groups = connect_test_groups(listeners, endpoints, Duration::from_secs(8));
+    thread::scope(|scope| {
+        for group in groups {
+            scope.spawn(move || {
+                let op = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);
+                assert_eq!(
+                    group.link(1 - group.slot).reuse_stripe_scratch,
+                    group.slot == 0
+                );
+                for (round, extra) in [40001, 3, 287].into_iter().enumerate() {
+                    let count = striped::MIN_STRIPED_BYTES / 2 + extra;
+                    let value = (round * 3 + group.slot + 1) as f32;
+                    let bytes = half::bf16::from_f32(value).to_bits().to_ne_bytes();
+                    let input = bytes.repeat(count);
+                    let expected = half::bf16::from_f32((6 * round + 3) as f32)
+                        .to_bits()
+                        .to_ne_bytes();
+                    let result = group.execute(op, &input).unwrap();
+                    assert_eq!(result.len(), input.len());
+                    assert!(result.chunks_exact(2).all(|word| word == expected));
+                }
+                assert!(group.requests.admit(STAGING_BYTES).is_some());
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn closed_tcp_stripe_rejects_the_collective_without_publishing_a_prefix() {
     let groups = striped_groups(4);
     let healthy = striped_groups(2);

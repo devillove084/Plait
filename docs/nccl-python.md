@@ -50,6 +50,16 @@ The stripes share one collective sequence. Each worker delivers its result
 after all stripes finish. A detected connection error fails the communicator
 and cancels the pending transfers across its connections.
 
+Set `PLAIT_NCCL_TCP_REUSE_SCRATCH=1` before creating a communicator to reuse
+striped receive buffers for inputs up to 64 MiB. Workers can choose this
+setting independently. The default is disabled.
+
+Idle buffers occupy up to 32 MiB of the local staging budget, shared across
+the communication scopes of the same device grant. Request admission frees
+idle buffers when it needs the space. Buffers in use keep their reservation
+until the transfer finishes. If the budget cannot cover a cache allocation,
+the transfer uses its per-call receive buffer.
+
 ### Pass a CANN stream from PyTorch
 
 When calling Plait with raw `torch_npu` device pointers, synchronize the
