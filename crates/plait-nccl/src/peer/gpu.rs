@@ -81,7 +81,9 @@ impl Device {
 pub(super) enum Mode {
     CudaReadOnly = 1,
     PpuReadWrite = 2,
-    CudaReadOnlyReplay = 3,
+    // Mode 3 partitioned replay slots into sixteen blocks. The new layout
+    // has four blocks, so the two versions cannot share a replay window.
+    CudaReadOnlyReplay = 4,
 }
 
 impl Mode {

@@ -595,8 +595,8 @@ impl PeerSumKernel {
         let mut status = launch.status;
         let mut timeout = launch.timeout_ns;
         let blocks = (count as u32 * scalar_bytes as u32)
-            .div_ceil(16 * 128)
-            .min(16);
+            .div_ceil(16 * 512)
+            .min(4);
         self.context.bind_to_thread()?;
         let mut args = [
             std::ptr::from_mut(&mut output).cast(),
@@ -614,7 +614,7 @@ impl PeerSumKernel {
                 blocks,
                 1,
                 1,
-                128,
+                512,
                 1,
                 1,
                 0,

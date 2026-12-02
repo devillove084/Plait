@@ -439,6 +439,9 @@ __device__ void plait_peer_replay(
     constexpr int staging_offset = 64 * 1024;
     constexpr int staging_bytes = 256 * 1024;
     constexpr int descriptor_bits = 20;
+    constexpr int peer_lanes = 16;
+    constexpr unsigned int peer_mask = (1u << peer_lanes) - 1;
+    const int lane = threadIdx.x;
     auto own_region = const_cast<char*>(static_cast<const char*>(regions.ptrs[slot]));
     auto own = reinterpret_cast<PlaitReplaySlot*>(own_region) + blockIdx.x;
     __shared__ bool proceed;
@@ -446,26 +449,34 @@ __device__ void plait_peer_replay(
     __shared__ unsigned long long deadline;
     const unsigned int descriptor = (static_cast<unsigned int>(elements) << 2) | type;
 
-    if (threadIdx.x == 0) {
-        proceed = false;
-        if (!replay_stopped(status)) {
-            if (atomicCAS(&own->busy, 0, 1) == 0) {
-                deadline = replay_now() + timeout;
-                sequence = replay_load(&own->consumed) + 1;
-                proceed = sequence < (1ULL << (64 - descriptor_bits));
-                for (int peer = 0; proceed && sequence > 2 && peer < peers; ++peer) {
-                    if (peer == slot)
-                        continue;
-                    auto remote = static_cast<const PlaitReplaySlot*>(regions.ptrs[peer]) + blockIdx.x;
-                    unsigned long long observed;
-                    proceed = replay_wait(&remote->consumed, sequence - 2, status, deadline, observed);
+    if (lane < peer_lanes) {
+        bool owns_slot = false;
+        if (lane == 0) {
+            proceed = false;
+            if (!replay_stopped(status)) {
+                owns_slot = atomicCAS(&own->busy, 0, 1) == 0;
+                if (owns_slot) {
+                    deadline = replay_now() + timeout;
+                    sequence = replay_load(&own->consumed) + 1;
+                    proceed = sequence < (1ULL << (64 - descriptor_bits));
+                } else {
+                    // The caller must order its replays across streams.
+                    replay_failed(status, nullptr);
                 }
-                if (!proceed)
-                    replay_failed(status, own);
-            } else {
-                // The caller must order its replays across streams.
-                replay_failed(status, nullptr);
             }
+        }
+        __syncwarp(peer_mask);
+        bool reuse = proceed;
+        if (reuse && sequence > 2 && lane < peers && lane != slot) {
+            auto remote = static_cast<const PlaitReplaySlot*>(regions.ptrs[lane]) + blockIdx.x;
+            unsigned long long observed;
+            reuse = replay_wait(&remote->consumed, sequence - 2, status, deadline, observed);
+        }
+        const bool reusable = __all_sync(peer_mask, reuse);
+        if (lane == 0) {
+            proceed = reusable;
+            if (!reusable && owns_slot)
+                replay_failed(status, own);
         }
     }
     __syncthreads();
@@ -478,7 +489,7 @@ __device__ void plait_peer_replay(
     const auto signal = (sequence << descriptor_bits) | descriptor;
     constexpr int elements_per_pack = 16 / sizeof(T);
     const int first_pack = blockIdx.x * blockDim.x + threadIdx.x;
-    const int pack_stride = 16 * blockDim.x;
+    const int pack_stride = 4 * blockDim.x;
     // A byte pack always belongs to the same block, even across shapes and
     // dtypes. A previous replay may still be reading another block's packs.
     for (int pack = first_pack; pack * elements_per_pack < elements; pack += pack_stride) {
@@ -492,19 +503,26 @@ __device__ void plait_peer_replay(
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        replay_publish(&own->ready[bank], signal);
-        for (int peer = 0; proceed && peer < peers; ++peer) {
-            if (peer == slot)
-                continue;
-            auto remote = static_cast<const PlaitReplaySlot*>(regions.ptrs[peer]) + blockIdx.x;
+    if (lane < peer_lanes) {
+        if (lane == 0)
+            replay_publish(&own->ready[bank], signal);
+        __syncwarp(peer_mask);
+        bool ready = true;
+        if (lane < peers && lane != slot) {
+            auto remote = static_cast<const PlaitReplaySlot*>(regions.ptrs[lane]) + blockIdx.x;
             unsigned long long observed;
-            proceed = replay_wait(&remote->ready[bank], sequence << descriptor_bits, status, deadline, observed)
+            ready = replay_wait(&remote->ready[bank], sequence << descriptor_bits, status, deadline, observed)
                 && observed == signal;
         }
-        proceed = proceed && !replay_stopped(status);
-        if (!proceed)
-            replay_failed(status, own);
+        // The warp rendezvous orders each remote acquire before lane 0
+        // releases the block into the payload loads.
+        __syncwarp(peer_mask);
+        const bool all_ready = __all_sync(peer_mask, ready);
+        if (lane == 0) {
+            proceed = all_ready && !replay_stopped(status);
+            if (!proceed)
+                replay_failed(status, own);
+        }
     }
     __syncthreads();
     if (!proceed)
