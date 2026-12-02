@@ -19,7 +19,7 @@ pub use plait_core::group::PeerEndpoint as Endpoint;
 use plait_core::group::{GroupFault, GroupVersion, peer_digest};
 use sha2::{Digest, Sha256};
 
-use crate::profile::Timer;
+use crate::profile::{self, Timer};
 use crate::{DataType, ReduceOp, host_reduce, reduce_bytes, reduce_fp8_to_f32, reduce_slices};
 
 mod frame;
@@ -504,6 +504,7 @@ struct Link {
 struct DirectMessage {
     dtype: DataType,
     payload: DirectPayload,
+    queued_at: Option<Instant>,
 }
 
 enum DirectPayload {
@@ -1504,6 +1505,7 @@ impl PeerGroup {
         payload: DirectPayload,
     ) -> io::Result<()> {
         self.live()?;
+        let log = profile::direct_log();
         let link = self.link(peer);
         let mut queue = link.direct_write.lock().unwrap();
         self.live()?;
@@ -1514,42 +1516,66 @@ impl PeerGroup {
             #[cfg(target_os = "linux")]
             let timeout = self.timeout;
             let group = Arc::downgrade(self);
+            let endpoint = (self.profile_group(), self.slot(), peer);
             let (send, recv) = sync_channel::<DirectMessage>(requests::QUEUE_DEPTH);
             // An NCCL caller can enqueue a send before posting its receive.
             // A per-link writer keeps the group thread free to post that receive.
             thread::Builder::new()
                 .name("plait-peer-send".to_owned())
                 .spawn(move || {
-                    while let Ok(DirectMessage { dtype, payload }) = recv.recv() {
-                        let payload = match payload {
-                            DirectPayload::Host(bytes) => bytes,
+                    while let Ok(DirectMessage {
+                        dtype,
+                        payload,
+                        queued_at,
+                    }) = recv.recv()
+                    {
+                        let queue_delay =
+                            queued_at.map(|start| start.elapsed()).unwrap_or_default();
+                        let mut staging = Timer::new(log.is_some());
+                        let payload = staging.measure(|| match payload {
+                            DirectPayload::Host(bytes) => Some(bytes),
                             #[cfg(target_os = "linux")]
-                            DirectPayload::Cuda(staged, _admission) => {
-                                let Some(group) = group.upgrade() else { break };
-                                match staged.readback(&group, peer) {
-                                    Ok(bytes) => bytes,
-                                    Err(_) => break,
-                                }
-                            }
+                            DirectPayload::Cuda(staged, _admission) => group
+                                .upgrade()
+                                .and_then(|group| staged.readback(&group, peer).ok()),
+                        });
+                        let Some(payload) = payload else {
+                            break;
                         };
                         let header = direct_header(dtype, payload.len());
+                        let mut wire = Timer::new(log.is_some());
                         #[cfg(target_os = "linux")]
-                        let written =
-                            frame::write_direct(&stream, &collective, &header, &payload, timeout);
+                        let written = wire.measure(|| {
+                            frame::write_direct(&stream, &collective, &header, &payload, timeout)
+                        });
                         #[cfg(not(target_os = "linux"))]
-                        let written = frame::write(&stream, &header, &payload);
+                        let written = wire.measure(|| frame::write(&stream, &header, &payload));
                         if written.is_err() {
                             if let Some(group) = group.upgrade() {
                                 group.fail(GroupFault::Transport);
                             }
                             break;
                         }
+                        if let Some(log) = log {
+                            profile::record_direct(
+                                log,
+                                endpoint,
+                                "write",
+                                dtype,
+                                payload.len(),
+                                [queue_delay, staging.elapsed(), wire.elapsed()],
+                            );
+                        }
                     }
                 })?;
             *queue = Some(send);
         }
         let sender = queue.as_ref().unwrap();
-        let message = DirectMessage { dtype, payload };
+        let message = DirectMessage {
+            dtype,
+            payload,
+            queued_at: log.map(|_| Instant::now()),
+        };
         // A full queue means the peer is applying backpressure. The writer
         // releases credit on progress, or closes the queue on socket failure.
         let result = sender

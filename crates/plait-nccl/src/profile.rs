@@ -1,15 +1,17 @@
-//! Opt-in phase timings for host-staged peer collectives.
+//! Opt-in phase timings for peer collectives and point-to-point transfers.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::DataType;
 use crate::peer::{Collective, PeerGroup};
 
 static LOG: OnceLock<Option<File>> = OnceLock::new();
 static ASYNC_LOG: OnceLock<Option<File>> = OnceLock::new();
 static SHARD_LOG: OnceLock<Option<File>> = OnceLock::new();
+static DIRECT_LOG: OnceLock<Option<File>> = OnceLock::new();
 
 pub(crate) fn log() -> Option<&'static File> {
     LOG.get_or_init(|| open_log("PLAIT_NCCL_PHASE_LOG"))
@@ -26,6 +28,31 @@ pub(crate) fn shard_log() -> Option<&'static File> {
     SHARD_LOG
         .get_or_init(|| open_log("PLAIT_NCCL_SHARD_PHASE_LOG"))
         .as_ref()
+}
+
+pub(crate) fn direct_log() -> Option<&'static File> {
+    DIRECT_LOG
+        .get_or_init(|| open_log("PLAIT_NCCL_P2P_PHASE_LOG"))
+        .as_ref()
+}
+
+pub(crate) fn record_direct(
+    mut output: &File,
+    (group, slot, peer): (u128, usize, usize),
+    phase: &str,
+    dtype: DataType,
+    bytes: usize,
+    [first, second, third]: [Duration; 3],
+) {
+    let line = format!(
+        "{}\t{group:032x}\t{slot}\t{peer}\t{phase}\t{}\t{bytes}\t{}\t{}\t{}\n",
+        std::process::id(),
+        dtype as u8,
+        first.as_nanos(),
+        second.as_nanos(),
+        third.as_nanos(),
+    );
+    let _ = output.write_all(line.as_bytes());
 }
 
 fn open_log(variable: &str) -> Option<File> {
@@ -59,6 +86,10 @@ impl Timer {
             self.elapsed += started.elapsed();
         }
         result
+    }
+
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.elapsed
     }
 }
 

@@ -1357,6 +1357,7 @@ fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
     send.send(DirectMessage {
         dtype: DataType::Uint8,
         payload: DirectPayload::Host(vec![1]),
+        queued_at: None,
     })
     .unwrap();
     *link.direct_write.lock().unwrap() = Some(send);

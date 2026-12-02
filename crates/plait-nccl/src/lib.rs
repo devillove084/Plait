@@ -2601,14 +2601,23 @@ pub extern "C" fn ncclSend(
             Err(status) => return status,
         }
     }
-    if let Err(error) = synchronize_stream(comm, stream) {
+    let log = profile::direct_log();
+    let mut sync = profile::Timer::new(log.is_some());
+    if let Err(error) = sync.measure(|| synchronize_stream(comm, stream)) {
         return error;
     }
-    let mut host = vec![0u8; bytes];
-    if let Err(error) = comm.runtime.copy_device_to_host(sendbuff as u64, &mut host) {
-        return comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR);
-    }
-    let result = match &comm.transport {
+    let mut staging = profile::Timer::new(log.is_some());
+    let host = match staging.measure(|| {
+        let mut host = vec![0u8; bytes];
+        comm.runtime
+            .copy_device_to_host(sendbuff as u64, &mut host)
+            .map(|()| host)
+    }) {
+        Ok(host) => host,
+        Err(error) => return comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR),
+    };
+    let mut enqueue = profile::Timer::new(log.is_some());
+    let result = enqueue.measure(|| match &comm.transport {
         Transport::Star { p2p, .. } => p2p
             .lock()
             .unwrap()
@@ -2617,7 +2626,20 @@ pub extern "C" fn ncclSend(
         Transport::Peers(group) => group
             .send(dest as usize, dtype, host)
             .map_err(|error| error.to_string()),
-    };
+    });
+    if result.is_ok()
+        && let Some(log) = log
+        && let Transport::Peers(group) = &comm.transport
+    {
+        profile::record_direct(
+            log,
+            (group.profile_group(), comm.rank, dest as usize),
+            "send",
+            dtype,
+            bytes,
+            [sync.elapsed(), staging.elapsed(), enqueue.elapsed()],
+        );
+    }
     result.map_or_else(
         |error| set_error(format!("p2p send: {error}")),
         |()| NCCL_SUCCESS,
@@ -2685,13 +2707,16 @@ pub extern "C" fn ncclRecv(
     if src < 0 || src as usize >= comm.world || src as usize == comm.rank {
         return NCCL_INVALID_ARGUMENT;
     }
-    if let Err(error) = synchronize_stream(comm, stream) {
+    let log = profile::direct_log();
+    let mut sync = profile::Timer::new(log.is_some());
+    if let Err(error) = sync.measure(|| synchronize_stream(comm, stream)) {
         return error;
     }
     let Some(bytes) = count.checked_mul(dtype.bytes()) else {
         return NCCL_INVALID_ARGUMENT;
     };
-    let received = match &comm.transport {
+    let mut receive = profile::Timer::new(log.is_some());
+    let received = receive.measure(|| match &comm.transport {
         Transport::Star { p2p, .. } => p2p
             .lock()
             .unwrap()
@@ -2700,7 +2725,7 @@ pub extern "C" fn ncclRecv(
         Transport::Peers(group) => group
             .recv(src as usize, dtype, bytes)
             .map_err(|error| error.to_string()),
-    };
+    });
     let result = match received {
         Ok(buffer) => buffer,
         Err(error) => return set_error(format!("p2p recv: {error}")),
@@ -2708,8 +2733,23 @@ pub extern "C" fn ncclRecv(
     if let Err(error) = check_comm_live(comm) {
         return error;
     }
-    if let Err(error) = comm.runtime.copy_host_to_device(recvbuff as u64, &result) {
+    let mut upload = profile::Timer::new(log.is_some());
+    if let Err(error) =
+        upload.measure(|| comm.runtime.copy_host_to_device(recvbuff as u64, &result))
+    {
         return comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR);
+    }
+    if let Some(log) = log
+        && let Transport::Peers(group) = &comm.transport
+    {
+        profile::record_direct(
+            log,
+            (group.profile_group(), comm.rank, src as usize),
+            "recv",
+            dtype,
+            bytes,
+            [sync.elapsed(), receive.elapsed(), upload.elapsed()],
+        );
     }
     NCCL_SUCCESS
 }

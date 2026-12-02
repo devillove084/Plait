@@ -96,6 +96,26 @@ the header, reads the first payload, and finishes reading the frame. A zero
 first-payload time indicates an empty payload. Compare intervals on each worker
 using its local monotonic clock.
 
+### Profile point-to-point transfers
+
+Set `PLAIT_NCCL_P2P_PHASE_LOG` before starting the workers. Each row
+uses a local monotonic clock and identifies the communicator and peer.
+
+```text
+pid  group_fingerprint  slot  peer  phase  dtype  bytes  first_ns  second_ns  third_ns
+```
+
+| Phase | `first_ns` | `second_ns` | `third_ns` |
+| --- | --- | --- | --- |
+| `send` | Producer stream wait | Host allocation and device readback | Enqueue, including backpressure |
+| `write` | Submission to writer pickup | Payload preparation and any deferred device readback | Write through local socket acceptance |
+| `recv` | Destination stream wait | Wait and read from the peer | Upload to the destination device |
+
+The trace covers successful individual host-staged peer calls and
+direct writer activity. Deferred CUDA sends appear in the writer phase.
+The enqueue latency can overlap the writer's submission-to-pickup
+interval when the queue is full. Compare each phase separately.
+
 ## Legacy NCCL bootstrap
 
 Call `patch_vllm()` to replace the Python NCCL wrapper before communicator
