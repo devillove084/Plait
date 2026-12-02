@@ -655,6 +655,26 @@ fn striped_tcp_keeps_tensor_order_and_shares_one_collective_sequence() {
     }
 }
 
+#[test]
+fn four_peer_bf16_pipeline_reduces_in_slot_order_with_an_uneven_tail() {
+    let operation = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);
+    let count = MIN_MULTI_PIPELINE_SHARD_BYTES * 4 / 2 + 3;
+    let inputs = [0x5380u16, 0x3f80, 0xd380, 0x4000];
+    // In FP32 this order drops the small addend before the large values cancel.
+    let expected = 0x4000u16.to_ne_bytes().repeat(count);
+    assert!(!use_replicated_exchange(operation, expected.len(), 4, None));
+    thread::scope(|scope| {
+        for group in groups(4) {
+            assert!(group.use_tcp_pipeline());
+            let input = inputs[group.slot].to_ne_bytes().repeat(count);
+            let expected = &expected;
+            scope.spawn(move || {
+                assert_eq!(&group.execute(operation, &input).unwrap(), expected);
+            });
+        }
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn striped_tcp_reuses_budgeted_scratch_with_a_peer_that_does_not_cache() {

@@ -1525,6 +1525,19 @@ impl PeerGroup {
                     if let [lane] = lanes {
                         let remote = &lane.contribution()[block];
                         fold_half_pair(self.slot, dtype, local, remote, result);
+                    } else if let [first, second, third] = lanes
+                        && dtype == DataType::Bfloat16
+                    {
+                        let mut ordered = [
+                            local,
+                            &first.contribution()[block.clone()],
+                            &second.contribution()[block.clone()],
+                            &third.contribution()[block],
+                        ];
+                        ordered[..=self.slot].rotate_left(1);
+                        if !host_reduce::try_sum_bf16_into(ordered, result) {
+                            result.copy_from_slice(&reduce_slices(op, dtype, &ordered));
+                        }
                     } else {
                         let mut ordered = Vec::with_capacity(world);
                         ordered
@@ -1798,7 +1811,7 @@ fn fold_half_pair(slot: usize, dtype: DataType, local: &[u8], peer: &[u8], outpu
     };
     let reduced = match dtype {
         DataType::Float16 => host_reduce::try_sum_fp16_pair_into(first, second, output),
-        DataType::Bfloat16 => host_reduce::try_sum_bf16_pair_into(first, second, output),
+        DataType::Bfloat16 => host_reduce::try_sum_bf16_into([first, second], output),
         _ => unreachable!("pipeline sum requires a half-precision type"),
     };
     if !reduced {

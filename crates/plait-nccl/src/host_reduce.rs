@@ -112,11 +112,11 @@ pub(super) fn sum_fp16(buffers: &[&[u8]]) -> Option<Vec<u8>> {
 pub(super) fn sum_bf16(buffers: &[&[u8]]) -> Option<Vec<u8>> {
     #[cfg(target_arch = "x86_64")]
     if let [left, right] = buffers
-        && bf16_pair_uses_avx2(left, right)
+        && bf16_uses_avx2(buffers, left.len())
     {
         let mut output = vec![0; left.len()];
         // The selected SIMD path checks nonfinite words before adding them.
-        return unsafe { sum_bf16_pair_avx2(left, right, &mut output) }.then_some(output);
+        return unsafe { sum_bf16_avx2([*left, *right], &mut output) }.then_some(output);
     }
     sum_blocks(
         buffers,
@@ -134,27 +134,28 @@ pub(super) fn sum_bf16(buffers: &[&[u8]]) -> Option<Vec<u8>> {
     )
 }
 
-/// Write the pair directly to a scatter/gather block when AVX2 is available.
-pub(super) fn try_sum_bf16_pair_into(left: &[u8], right: &[u8], output: &mut [u8]) -> bool {
+/// Write directly to a scatter/gather block. On failure the caller overwrites the output.
+pub(super) fn try_sum_bf16_into<const N: usize>(buffers: [&[u8]; N], output: &mut [u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if output.len() == left.len() && bf16_pair_uses_avx2(left, right) {
-        return unsafe { sum_bf16_pair_avx2(left, right, output) };
+    if bf16_uses_avx2(&buffers, output.len()) {
+        return unsafe { sum_bf16_avx2(buffers, output) };
     }
-    let _ = (left, right, output);
+    let _ = (buffers, output);
     false
 }
 
 #[cfg(target_arch = "x86_64")]
-fn bf16_pair_uses_avx2(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left.len() % 2 == 0
-        && left.len() >= MIN_BF16_AVX2_BYTES
+fn bf16_uses_avx2(buffers: &[&[u8]], bytes: usize) -> bool {
+    buffers.len() >= 2
+        && bytes >= MIN_BF16_AVX2_BYTES
+        && bytes.is_multiple_of(2)
+        && buffers.iter().all(|buffer| buffer.len() == bytes)
         && std::is_x86_feature_detected!("avx2")
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sum_bf16_pair_avx2(left: &[u8], right: &[u8], output: &mut [u8]) -> bool {
+unsafe fn sum_bf16_avx2<const N: usize>(buffers: [&[u8]; N], output: &mut [u8]) -> bool {
     use std::arch::x86_64::{
         _mm_and_si128, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
         _mm_packus_epi32, _mm_set1_epi16, _mm_storeu_si128, _mm256_add_epi32, _mm256_add_ps,
@@ -168,21 +169,27 @@ unsafe fn sum_bf16_pair_avx2(left: &[u8], right: &[u8], output: &mut [u8]) -> bo
     let exponent = _mm_set1_epi16(EXPONENT as i16);
     let round = _mm256_set1_epi32(0x7fff);
     let ones = _mm256_set1_epi32(1);
-    let vector_end = left.len() / VECTOR_BYTES * VECTOR_BYTES;
+    let (first, peers) = buffers.split_first().expect("SIMD sum requires inputs");
+    let vector_end = output.len() / VECTOR_BYTES * VECTOR_BYTES;
 
     for offset in (0..vector_end).step_by(VECTOR_BYTES) {
         // Every access in this iteration covers a complete vector.
-        let a = unsafe { _mm_loadu_si128(left.as_ptr().add(offset).cast()) };
-        let b = unsafe { _mm_loadu_si128(right.as_ptr().add(offset).cast()) };
-        let a_special = _mm_cmpeq_epi16(_mm_and_si128(a, exponent), exponent);
-        let b_special = _mm_cmpeq_epi16(_mm_and_si128(b, exponent), exponent);
-        if _mm_movemask_epi8(_mm_or_si128(a_special, b_special)) != 0 {
+        let words =
+            buffers.map(|buffer| unsafe { _mm_loadu_si128(buffer.as_ptr().add(offset).cast()) });
+        let is_special = |word| _mm_cmpeq_epi16(_mm_and_si128(word, exponent), exponent);
+        let special = words[1..].iter().fold(is_special(words[0]), |mask, &word| {
+            _mm_or_si128(mask, is_special(word))
+        });
+        if _mm_movemask_epi8(special) != 0 {
             return false;
         }
 
-        let a = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(a)));
-        let b = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b)));
-        let bits = _mm256_castps_si256(_mm256_add_ps(a, b));
+        let widen =
+            |word| _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(word)));
+        let sum = words[1..].iter().fold(widen(words[0]), |sum, &word| {
+            _mm256_add_ps(sum, widen(word))
+        });
+        let bits = _mm256_castps_si256(sum);
         // Round a finite sum (or overflow to infinity) to BF16, ties to even.
         let low_bit = _mm256_and_si256(_mm256_srli_epi32::<16>(bits), ones);
         let rounded = _mm256_add_epi32(bits, _mm256_add_epi32(round, low_bit));
@@ -194,18 +201,21 @@ unsafe fn sum_bf16_pair_avx2(left: &[u8], right: &[u8], output: &mut [u8]) -> bo
         unsafe { _mm_storeu_si128(output.as_mut_ptr().add(offset).cast(), packed) };
     }
 
-    for ((a, b), result) in left[vector_end..]
-        .chunks_exact(2)
-        .zip(right[vector_end..].chunks_exact(2))
-        .zip(output[vector_end..].chunks_exact_mut(2))
-    {
-        let a = u16::from_ne_bytes([a[0], a[1]]);
-        let b = u16::from_ne_bytes([b[0], b[1]]);
-        if a & EXPONENT == EXPONENT || b & EXPONENT == EXPONENT {
+    for offset in (vector_end..output.len()).step_by(2) {
+        let word = |buffer: &[u8]| u16::from_ne_bytes([buffer[offset], buffer[offset + 1]]);
+        let initial = word(first);
+        if initial & EXPONENT == EXPONENT {
             return false;
         }
-        let sum = bf16::from_bits(a).to_f32() + bf16::from_bits(b).to_f32();
-        result.copy_from_slice(&bf16::from_f32(sum).to_bits().to_ne_bytes());
+        let mut sum = bf16::from_bits(initial).to_f32();
+        for peer in peers {
+            let value = word(peer);
+            if value & EXPONENT == EXPONENT {
+                return false;
+            }
+            sum += bf16::from_bits(value).to_f32();
+        }
+        output[offset..offset + 2].copy_from_slice(&bf16::from_f32(sum).to_bits().to_ne_bytes());
     }
     true
 }
@@ -454,6 +464,54 @@ unsafe fn sum_fp16_many_f16c(first: &[u8], peers: &[&[u8]], output: &mut [u8]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bf16_four_preserves_slot_order_and_checks_unaligned_tails() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let bytes = MIN_BF16_AVX2_BYTES + 6;
+        let cases: [[u16; 4]; 6] = [
+            [0x5380, 0x3f80, 0xd380, 0x4000],
+            [0x8000, 0x8000, 0x8000, 0x8000],
+            [0x3f81, 0x3b80, 0, 0],
+            [0x7f7f, 0x7f7f, 0xff7f, 0],
+            [0x0001, 0x0001, 0x8001, 0x0001],
+            [0x3f80, 0xbf80, 0x3f80, 0xbf80],
+        ];
+        let mut inputs = std::array::from_fn::<_, 4, _>(|_| vec![0; bytes + 1]);
+        let mut expected = Vec::with_capacity(bytes);
+        let mut output = vec![0x55; bytes + 2];
+        for (index, words) in cases.iter().cycle().take(bytes / 2).enumerate() {
+            let offset = 1 + 2 * index;
+            for (input, word) in inputs.iter_mut().zip(words) {
+                input[offset..offset + 2].copy_from_slice(&word.to_ne_bytes());
+            }
+            let sum = words[1..]
+                .iter()
+                .fold(bf16::from_bits(words[0]).to_f32(), |sum, &word| {
+                    sum + bf16::from_bits(word).to_f32()
+                });
+            expected.extend(bf16::from_f32(sum).to_bits().to_ne_bytes());
+        }
+        assert!(try_sum_bf16_into(
+            inputs.each_ref().map(|input| &input[1..]),
+            &mut output[1..=bytes],
+        ));
+        assert_eq!(output[1..=bytes], expected);
+        assert_eq!([output[0], output[bytes + 1]], [0x55; 2]);
+
+        for offset in [1, bytes - 1] {
+            let original = [inputs[2][offset], inputs[2][offset + 1]];
+            inputs[2][offset..offset + 2].copy_from_slice(&0x7fc1u16.to_ne_bytes());
+            assert!(!try_sum_bf16_into(
+                inputs.each_ref().map(|input| &input[1..]),
+                &mut output[1..=bytes],
+            ));
+            inputs[2][offset..offset + 2].copy_from_slice(&original);
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
