@@ -12,7 +12,7 @@ use cudarc::driver::CudaContext;
 use plait_collective::ipc::PeerSumType;
 use plait_core::NodeId;
 
-use super::{Link, PeerGroup, local};
+use super::{Link, PeerGroup, local, try_local_setup};
 use crate::BackendError;
 
 pub(super) const REPLICATED_BYTES: usize = 256 * 1024;
@@ -214,7 +214,13 @@ impl Lane {
         // The authenticated group selects one handle format and access mode
         // before any descriptors are transferred outside its TCP links.
         let local_timeout = timeout.min(Duration::from_millis(500));
-        let own = device.and_then(|device| Offer::new(device, local_timeout, 2 * bank_bytes).ok());
+        let own = device.and_then(|device| {
+            try_local_setup(
+                slot,
+                "device offer",
+                Offer::new(device, local_timeout, 2 * bank_bytes),
+            )
+        });
         let offers = local::exchange(
             links,
             &own.as_ref().map_or([0; OFFER_BYTES], Offer::encoded),
@@ -232,7 +238,11 @@ impl Lane {
         {
             return Ok(None);
         }
-        let lane = Self::open(slot, own, &offers, local_timeout, bank_bytes, timeout).ok();
+        let lane = try_local_setup(
+            slot,
+            "device handle exchange",
+            Self::open(slot, own, &offers, local_timeout, bank_bytes, timeout),
+        );
         let confirmations = local::exchange(
             links,
             &[u8::from(lane.is_some())],

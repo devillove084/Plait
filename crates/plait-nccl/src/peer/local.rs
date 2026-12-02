@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use plait_core::NodeId;
 
-use super::{Link, PeerGroup, frame, requests};
+use super::{Link, PeerGroup, frame, requests, try_local_setup};
 use crate::profile::Timer;
 
 pub(super) const SLOT_BYTES: usize = 64 * 1024;
@@ -89,7 +89,11 @@ impl Arena {
         if slot == 0
             && let Some(reservation) = staging.take()
         {
-            if let Ok((arena, file, nonce)) = Self::create(slot, peers, size, reservation) {
+            if let Some((arena, file, nonce)) = try_local_setup(
+                slot,
+                "arena creation",
+                Self::create(slot, peers, size, reservation),
+            ) {
                 offer[..4].copy_from_slice(&std::process::id().to_le_bytes());
                 offer[4..8].copy_from_slice(&file.as_raw_fd().to_le_bytes());
                 offer[8..].copy_from_slice(&nonce);
@@ -105,11 +109,17 @@ impl Arena {
             let fd = i32::from_le_bytes(offer[4..8].try_into().unwrap());
             let nonce: [u8; 16] = offer[8..].try_into().unwrap();
             if pid != 0
-                && let Ok(file) = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(format!("/proc/{pid}/fd/{fd}"))
-                && let Ok(arena) = Self::import(&file, slot, peers, size, nonce, reservation)
+                && let Some(arena) = try_local_setup(
+                    slot,
+                    "arena import",
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(format!("/proc/{pid}/fd/{fd}"))
+                        .and_then(|file| {
+                            Self::import(&file, slot, peers, size, nonce, reservation)
+                        }),
+                )
             {
                 local = Some((arena, None));
             }

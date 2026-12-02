@@ -47,6 +47,17 @@ pub(crate) use rankless::ModelScopes;
 pub use rankless::{ContextParallelLayout, ExpertParallelLayout};
 pub use rankless::{RanklessListener, RanklessMember};
 
+#[cfg(target_os = "linux")]
+fn try_local_setup<T>(slot: usize, stage: &str, result: io::Result<T>) -> Option<T> {
+    result
+        .inspect_err(|error| {
+            if profile::log().is_some() {
+                eprintln!("plait-nccl: local lane slot {slot} {stage} failed: {error}");
+            }
+        })
+        .ok()
+}
+
 const BASE_TCP_LANES: usize = 2;
 const MAX_TCP_STRIPES: usize = 4;
 const EXTRA_TCP_LANE: u8 = 0x80;
