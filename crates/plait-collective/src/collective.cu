@@ -547,40 +547,29 @@ __device__ void plait_peer_replay(
     __shared__ unsigned long long deadline;
     const unsigned int descriptor = (static_cast<unsigned int>(elements) << 2) | type;
 
-    if (lane < peer_lanes) {
-        bool owns_slot = false;
-        if (lane == 0) {
-            proceed = false;
-            if (!replay_stopped(status)) {
-                owns_slot = atomicCAS(&own->busy, 0, 1) == 0;
-                if (owns_slot) {
-                    deadline = replay_now() + timeout;
-                    sequence = replay_load(&own->consumed) + 1;
-                    proceed = sequence < (1ULL << (64 - descriptor_bits));
-                } else {
-                    // The caller must order its replays across streams.
-                    replay_failed(status, nullptr);
-                }
+    if (lane == 0) {
+        proceed = false;
+        if (!replay_stopped(status)) {
+            if (atomicCAS(&own->busy, 0, 1) == 0) {
+                deadline = replay_now() + timeout;
+                sequence = replay_load(&own->consumed) + 1;
+                proceed = sequence < (1ULL << (64 - descriptor_bits));
+                if (!proceed)
+                    replay_failed(status, own);
+            } else {
+                // The caller must order its replays across streams.
+                replay_failed(status, nullptr);
             }
-        }
-        __syncwarp(peer_mask);
-        bool reuse = proceed;
-        if (reuse && sequence > 2 && lane < peers && lane != slot) {
-            auto remote = static_cast<const PlaitReplaySlot*>(regions.ptrs[lane]) + blockIdx.x;
-            unsigned long long observed;
-            reuse = replay_wait(&remote->consumed, sequence - 2, status, deadline, observed);
-        }
-        const bool reusable = __all_sync(peer_mask, reuse);
-        if (lane == 0) {
-            proceed = reusable;
-            if (!reusable && owns_slot)
-                replay_failed(status, own);
         }
     }
     __syncthreads();
     if (!proceed)
         return;
 
+    // A successful replay acquired every peer's ready flag for that same
+    // sequence. A peer can publish ready for n-1 only after its local
+    // block consumed n-2. Thus completing n-1 also proves that nobody can
+    // still read this block's packs in the bank we are about to reuse.
     const int bank = (sequence - 1) % 2;
     const int offset = staging_offset + bank * staging_bytes;
     T* staged = reinterpret_cast<T*>(own_region + offset);

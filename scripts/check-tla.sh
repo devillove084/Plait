@@ -10,6 +10,7 @@ tlc -deadlock -config specs/PlaitUnifiedTiny.cfg specs/PlaitUnifiedTiny.tla
 tlc -deadlock -config specs/PlaitOrderingLive.cfg specs/PlaitOrderingSmall.tla
 tlc -deadlock -config specs/PlaitOrderingNetwork.cfg specs/PlaitOrderingNetwork.tla
 tlc -deadlock -config specs/PlaitFastRecovery.cfg specs/PlaitFastRecovery.tla
+tlc -deadlock -config specs/PlaitPeerReplayBanks.cfg specs/PlaitPeerReplayBanks.tla
 tlc -deadlock -config specs/PlaitPeerLocalBanks.cfg specs/PlaitPeerLocalBanks.tla
 tlc -deadlock -config specs/PlaitPeerLocalBanksAsyncInput.cfg specs/PlaitPeerLocalBanks.tla
 tlc -deadlock -config specs/PlaitPeerDeferredOutput.cfg specs/PlaitPeerDeferredOutput.tla
