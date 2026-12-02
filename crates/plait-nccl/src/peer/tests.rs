@@ -1362,12 +1362,36 @@ fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
 
 #[test]
 fn grouped_point_to_point_does_not_publish_after_cancellation() {
-    struct CancelOnUpload(Arc<PeerGroup>);
+    struct CancelOnUpload {
+        group: Arc<PeerGroup>,
+        trace: bool,
+    }
 
     impl DeviceRuntime for CancelOnUpload {
         fn copy_host_to_device(&self, target: u64, source: &[u8]) -> Result<(), BackendError> {
             HostDevice.copy_host_to_device(target, source)?;
-            self.0.cancel();
+            if self.trace {
+                println!(
+                    "PLAIT_TLC_P2P_DELIVERY_TRACE [event |-> \"uploaded\", value |-> {}, failed |-> {}]",
+                    source[0],
+                    if self.group.is_failed() {
+                        "TRUE"
+                    } else {
+                        "FALSE"
+                    }
+                );
+            }
+            self.group.cancel();
+            if self.trace {
+                println!(
+                    "PLAIT_TLC_P2P_DELIVERY_TRACE [event |-> \"cancelled\", failed |-> {}]",
+                    if self.group.is_failed() {
+                        "TRUE"
+                    } else {
+                        "FALSE"
+                    }
+                );
+            }
             Ok(())
         }
 
@@ -1377,7 +1401,11 @@ fn grouped_point_to_point_does_not_publish_after_cancellation() {
     }
 
     let group = groups(1).pop().unwrap();
-    let runtime = Box::new(CancelOnUpload(group.clone()));
+    let trace = std::env::var_os("PLAIT_TLC_P2P_DELIVERY_TRACE").is_some();
+    let runtime = Box::new(CancelOnUpload {
+        group: group.clone(),
+        trace,
+    });
     let mut comm = Comm::with_peers(group, 0, 1, 0, runtime);
     let mut output = [0u8; 2];
     let input = [41u8, 42];
@@ -1408,7 +1436,19 @@ fn grouped_point_to_point_does_not_publish_after_cancellation() {
             NCCL_SUCCESS
         );
     }
+    if trace {
+        println!(
+            "PLAIT_TLC_P2P_DELIVERY_TRACE [event |-> \"staged_calls\", first |-> {}, second |-> {}, firstBefore |-> {}, secondBefore |-> {}]",
+            input[0], input[1], output[0], output[1]
+        );
+    }
     let result = ncclGroupEnd();
+    if trace {
+        println!(
+            "PLAIT_TLC_P2P_DELIVERY_TRACE [event |-> \"group_end\", status |-> {result}, first |-> {}, second |-> {}]",
+            output[0], output[1]
+        );
+    }
     assert_eq!(output, [41, 0]);
     assert_eq!(result, NCCL_INVALID_USAGE);
 }
