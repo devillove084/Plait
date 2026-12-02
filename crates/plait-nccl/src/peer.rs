@@ -901,7 +901,7 @@ impl PeerGroup {
                 lane.abort();
             }
         }
-        self.requests.discard_scratch();
+        self.requests.discard_idle_buffers();
         #[cfg(feature = "control")]
         if let Some(watch) = self.grant_watch.get() {
             watch.closed(_fault);

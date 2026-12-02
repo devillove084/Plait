@@ -10,6 +10,7 @@ use crate::peer::{Collective, PeerGroup};
 
 static LOG: OnceLock<Option<File>> = OnceLock::new();
 static ASYNC_LOG: OnceLock<Option<File>> = OnceLock::new();
+static INPUT_STAGE_LOG: OnceLock<Option<File>> = OnceLock::new();
 static SHARD_LOG: OnceLock<Option<File>> = OnceLock::new();
 static DIRECT_LOG: OnceLock<Option<File>> = OnceLock::new();
 
@@ -22,6 +23,33 @@ pub(crate) fn async_log() -> Option<&'static File> {
     ASYNC_LOG
         .get_or_init(|| open_log("PLAIT_NCCL_ASYNC_PHASE_LOG"))
         .as_ref()
+}
+
+pub(crate) fn input_stage_log() -> Option<&'static File> {
+    INPUT_STAGE_LOG
+        .get_or_init(|| open_log("PLAIT_NCCL_INPUT_STAGE_LOG"))
+        .as_ref()
+}
+
+pub(crate) fn record_input_stage(
+    mut log: &File,
+    group: &PeerGroup,
+    operation: Collective,
+    bytes: usize,
+    [sync, allocation, download]: [Duration; 3],
+) {
+    let (kind, dtype, _, _) = operation.wire();
+    let line = format!(
+        "{}\t{:032x}\t{}\t{kind}\t{}\t{bytes}\t{}\t{}\t{}\n",
+        std::process::id(),
+        group.profile_group(),
+        group.slot(),
+        dtype as u8,
+        sync.as_nanos(),
+        allocation.as_nanos(),
+        download.as_nanos(),
+    );
+    let _ = log.write_all(line.as_bytes());
 }
 
 pub(crate) fn shard_log() -> Option<&'static File> {

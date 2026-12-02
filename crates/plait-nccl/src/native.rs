@@ -10,12 +10,12 @@ use std::time::Duration;
 use plait_core::group::{GroupFault, GroupId, GroupVersion, WorkerGrant};
 use plait_core::{DeviceId, NodeId};
 
-use crate::peer::requests::{Completion, Dispatcher, Input, Payload};
+use crate::peer::requests::{Completion, Dispatcher, HostInput, Input, Payload};
 use crate::profile::Phases;
 use crate::{
     BackendKind, Collective, Comm, DataType, NCCL_INVALID_ARGUMENT, NCCL_INVALID_USAGE,
     NCCL_SUCCESS, NCCL_UNHANDLED_CUDA_ERROR, NcclResult, PeerEndpoint, PeerGroup, RanklessListener,
-    RanklessMember, ReduceOp, Transport, stage_peer_input, synchronize_stream,
+    RanklessMember, ReduceOp, Transport, prepare_peer_input, stage_peer_input, synchronize_stream,
 };
 
 const ADDRESS_BYTES: usize = 80;
@@ -149,8 +149,28 @@ impl PlaitPeerRequest {
         let staging_bytes = input_bytes
             .checked_add(output_bytes)
             .ok_or(PLAIT_PEER_INVALID_ARGUMENT)?;
+        let cached = if !device
+            && group.requests.reuse_host_input
+            && op.reads_input(comm.rank)
+            && (8 * 1024 * 1024..=64 * 1024 * 1024).contains(&input_bytes)
+        {
+            group.requests.admit(output_bytes).and_then(|admission| {
+                group
+                    .requests
+                    .take_host_input(input_bytes)
+                    .map(|input| (admission, input))
+            })
+        } else {
+            None
+        };
         #[allow(unused_mut)]
-        let mut admission = group.requests.admit(staging_bytes).ok_or(PLAIT_PEER_BUSY)?;
+        let (mut admission, cached) = match cached {
+            Some((admission, input)) => (admission, Some(input)),
+            None => (
+                group.requests.admit(staging_bytes).ok_or(PLAIT_PEER_BUSY)?,
+                None,
+            ),
+        };
         let input = if device {
             #[cfg(target_os = "linux")]
             {
@@ -178,6 +198,19 @@ impl PlaitPeerRequest {
             }
             #[cfg(not(target_os = "linux"))]
             return Err(PLAIT_PEER_UNSUPPORTED);
+        } else if let Some(input) = cached {
+            Input::Host(
+                prepare_peer_input(
+                    comm,
+                    group,
+                    op,
+                    send as *const c_void,
+                    stream as *mut c_void,
+                    &mut Phases::new(false),
+                    || Ok(input),
+                )
+                .map_err(peer_status)?,
+            )
         } else {
             Input::Host(
                 stage_peer_input(
@@ -189,6 +222,7 @@ impl PlaitPeerRequest {
                     stream as *mut c_void,
                     &mut Phases::new(false),
                 )
+                .map(HostInput::Fresh)
                 .map_err(peer_status)?,
             )
         };

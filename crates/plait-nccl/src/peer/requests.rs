@@ -15,6 +15,7 @@ pub(crate) mod cuda;
 pub(super) const QUEUE_DEPTH: usize = 8;
 const DEFAULT_STAGING_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_IDLE_SCRATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IDLE_INPUT_BYTES: usize = 256 * 1024 * 1024;
 
 struct Job {
     sequence: u64,
@@ -26,9 +27,32 @@ struct Job {
 }
 
 pub(crate) enum Input {
-    Host(Vec<u8>),
+    Host(HostInput),
     #[cfg(target_os = "linux")]
     Cuda(cuda::Staged, plait_collective::ipc::PeerSumType),
+}
+
+pub(crate) enum HostInput {
+    Fresh(Vec<u8>),
+    Cached(Scratch, usize),
+}
+
+impl HostInput {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Fresh(bytes) => bytes,
+            Self::Cached(buffer, bytes) => &buffer.bytes[..*bytes],
+        }
+    }
+}
+
+impl AsMut<[u8]> for HostInput {
+    fn as_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Fresh(bytes) => bytes,
+            Self::Cached(buffer, bytes) => &mut buffer.bytes[..*bytes],
+        }
+    }
 }
 
 pub(crate) enum Payload {
@@ -57,16 +81,23 @@ impl Job {
                 let mut phases = Phases::new(timing.is_some());
                 let (bytes, outcome) = match self.input {
                     Input::Host(input) => {
-                        let bytes = input.len();
+                        let bytes = input.as_slice().len();
                         let result = phases.collective.measure(|| {
                             group.execute_reserved(
                                 self.sequence,
                                 self.operation,
-                                &input,
+                                input.as_slice(),
                                 &mut phases.wire,
                                 &mut phases.fold,
                             )
                         });
+                        if result.is_ok()
+                            && let HostInput::Cached(buffer, _) = input
+                        {
+                            group
+                                .requests
+                                .recycle_buffer(buffer, Cache::Input, || !group.is_failed());
+                        }
                         (bytes, result.map(Payload::Host))
                     }
                     #[cfg(target_os = "linux")]
@@ -101,6 +132,7 @@ pub(crate) struct Dispatcher {
     sender: Mutex<Option<SyncSender<Job>>>,
     pending: Arc<AtomicUsize>,
     staging: Arc<StagingBudget>,
+    pub(crate) reuse_host_input: bool,
     #[cfg(target_os = "linux")]
     cuda: Mutex<Option<Arc<cuda::Streams>>>,
 }
@@ -108,10 +140,38 @@ pub(crate) struct Dispatcher {
 struct StagingBudget {
     used: Arc<AtomicUsize>,
     limit: usize,
-    idle_scratch: Mutex<Vec<Scratch>>,
+    idle: Mutex<IdleBuffers>,
 }
 
-pub(super) struct Scratch {
+#[derive(Default)]
+struct IdleBuffers {
+    scratch: Vec<Scratch>,
+    input: Vec<Scratch>,
+}
+
+#[derive(Clone, Copy)]
+enum Cache {
+    Scratch,
+    Input,
+}
+
+impl Cache {
+    fn select(self, idle: &mut IdleBuffers) -> &mut Vec<Scratch> {
+        match self {
+            Self::Scratch => &mut idle.scratch,
+            Self::Input => &mut idle.input,
+        }
+    }
+
+    fn limit(self) -> (usize, usize) {
+        match self {
+            Self::Scratch => (super::MAX_TCP_STRIPES, MAX_IDLE_SCRATCH_BYTES),
+            Self::Input => (QUEUE_DEPTH, MAX_IDLE_INPUT_BYTES),
+        }
+    }
+}
+
+pub(crate) struct Scratch {
     pub(super) bytes: Vec<u8>,
     _charge: Reservation,
 }
@@ -133,8 +193,9 @@ impl Dispatcher {
             staging: Arc::new(StagingBudget {
                 used: Arc::new(AtomicUsize::new(0)),
                 limit: staging_limit,
-                idle_scratch: Mutex::new(Vec::new()),
+                idle: Mutex::new(IdleBuffers::default()),
             }),
+            reuse_host_input: std::env::var("PLAIT_NCCL_REUSE_HOST_INPUT").as_deref() == Ok("1"),
             #[cfg(target_os = "linux")]
             cuda: Mutex::new(None),
         }
@@ -146,6 +207,7 @@ impl Dispatcher {
             sender: Mutex::new(None),
             pending: Arc::new(AtomicUsize::new(0)),
             staging: self.staging.clone(),
+            reuse_host_input: self.reuse_host_input,
             #[cfg(target_os = "linux")]
             cuda: Mutex::new(None),
         }
@@ -175,47 +237,63 @@ impl Dispatcher {
         }
         // Leave checked-out buffers with their transfers. Admission may be
         // retried if the short pool lock is held or active work owns the budget.
-        let idle = std::mem::take(&mut *self.staging.idle_scratch.try_lock().ok()?);
+        let idle = std::mem::take(&mut *self.staging.idle.try_lock().ok()?);
         drop(idle);
         reserve()
     }
 
     pub(super) fn take_scratch(&self, bytes: usize) -> Option<Scratch> {
+        self.take_buffer(bytes, Cache::Scratch)
+    }
+
+    pub(crate) fn take_host_input(&self, bytes: usize) -> Option<HostInput> {
+        self.take_buffer(bytes, Cache::Input)
+            .map(|buffer| HostInput::Cached(buffer, bytes))
+    }
+
+    fn take_buffer(&self, bytes: usize, cache: Cache) -> Option<Scratch> {
         let unused = {
-            let mut idle = self.staging.idle_scratch.lock().unwrap();
-            let fit = idle
+            let mut idle = self.staging.idle.lock().unwrap();
+            let buffers = cache.select(&mut idle);
+            let fit = buffers
                 .iter()
                 .enumerate()
                 .filter(|(_, buffer)| buffer.bytes.len() >= bytes)
                 .min_by_key(|(_, buffer)| buffer.bytes.len())
                 .map(|(index, _)| index);
             if let Some(index) = fit {
-                return Some(idle.swap_remove(index));
+                return Some(buffers.swap_remove(index));
             }
             // The idle allocations are all too small for this request.
-            std::mem::take(&mut *idle)
+            std::mem::take(buffers)
         };
         drop(unused);
         let charge = Reservation::try_new(&self.staging.used, bytes, self.staging.limit)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(bytes).ok()?;
+        data.resize(bytes, 0);
         Some(Scratch {
-            bytes: vec![0; bytes],
+            bytes: data,
             _charge: charge,
         })
     }
 
     pub(super) fn recycle_scratch(&self, buffer: Scratch, can_reuse: impl FnOnce() -> bool) {
-        let mut idle = self.staging.idle_scratch.lock().unwrap();
-        let bytes: usize = idle.iter().map(|entry| entry.bytes.len()).sum();
-        if can_reuse()
-            && idle.len() < super::MAX_TCP_STRIPES
-            && bytes + buffer.bytes.len() <= MAX_IDLE_SCRATCH_BYTES
-        {
-            idle.push(buffer);
+        self.recycle_buffer(buffer, Cache::Scratch, can_reuse);
+    }
+
+    fn recycle_buffer(&self, buffer: Scratch, cache: Cache, can_reuse: impl FnOnce() -> bool) {
+        let mut idle = self.staging.idle.lock().unwrap();
+        let buffers = cache.select(&mut idle);
+        let bytes: usize = buffers.iter().map(|entry| entry.bytes.len()).sum();
+        let (count_limit, byte_limit) = cache.limit();
+        if can_reuse() && buffers.len() < count_limit && bytes + buffer.bytes.len() <= byte_limit {
+            buffers.push(buffer);
         }
     }
 
-    pub(super) fn discard_scratch(&self) {
-        let idle = std::mem::take(&mut *self.staging.idle_scratch.lock().unwrap());
+    pub(super) fn discard_idle_buffers(&self) {
+        let idle = std::mem::take(&mut *self.staging.idle.lock().unwrap());
         drop(idle);
     }
 
@@ -375,10 +453,31 @@ mod tests {
         assert_eq!(dispatcher.staging.used.load(Ordering::Relaxed), 12);
 
         let admission = dispatcher.admit(24).unwrap();
-        assert!(dispatcher.staging.idle_scratch.lock().unwrap().is_empty());
+        assert!(dispatcher.staging.idle.lock().unwrap().scratch.is_empty());
         assert_eq!(dispatcher.staging.used.load(Ordering::Relaxed), 24);
         drop(admission);
         assert_eq!(dispatcher.staging.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cached_input_and_live_output_each_keep_their_charge() {
+        let dispatcher = Dispatcher::new(24);
+        let output = dispatcher.admit(12).unwrap();
+        let Some(HostInput::Cached(mut buffer, 12)) = dispatcher.take_host_input(12) else {
+            panic!("source cache did not get its reservation");
+        };
+        buffer.bytes[0] = 41;
+        assert!(dispatcher.reserve_buffer(1).is_none());
+        dispatcher.recycle_buffer(buffer, Cache::Input, || true);
+        let Some(HostInput::Cached(buffer, 12)) = dispatcher.take_host_input(12) else {
+            panic!("the charged idle source should be reusable with a live output");
+        };
+        assert_eq!(buffer.bytes[0], 41);
+        dispatcher.recycle_buffer(buffer, Cache::Input, || true);
+        assert!(dispatcher.admit(24).is_none());
+        assert_eq!(dispatcher.staging.used.load(Ordering::Relaxed), 12);
+        drop(output);
+        assert!(dispatcher.admit(24).is_some());
     }
 
     #[cfg(feature = "control")]
@@ -399,7 +498,7 @@ mod tests {
         let stopped = tensor.take_scratch(3).unwrap();
         let other = tensor.take_scratch(2).unwrap();
         tensor.recycle_scratch(other, || true);
-        pipeline.discard_scratch();
+        pipeline.discard_idle_buffers();
         tensor.recycle_scratch(stopped, || false);
         assert_eq!(pipeline.staging.used.load(Ordering::Relaxed), 0);
     }

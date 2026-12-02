@@ -12,7 +12,7 @@ use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cudarc::driver::CudaContext;
 use half::{bf16, f16};
@@ -821,23 +821,59 @@ fn stage_peer_input(
     stream: *mut std::ffi::c_void,
     phases: &mut profile::Phases,
 ) -> Result<Vec<u8>, NcclResult> {
+    prepare_peer_input(comm, group, op, send, stream, phases, || {
+        let mut input = Vec::new();
+        input
+            .try_reserve_exact(bytes)
+            .map_err(|error| set_error(format!("peer input allocation: {error}")))?;
+        input.resize(bytes, 0);
+        Ok(input)
+    })
+}
+
+fn prepare_peer_input<T: AsMut<[u8]>>(
+    comm: &Comm,
+    group: &PeerGroup,
+    op: Collective,
+    send: *const std::ffi::c_void,
+    stream: *mut std::ffi::c_void,
+    phases: &mut profile::Phases,
+    buffer: impl FnOnce() -> Result<T, NcclResult>,
+) -> Result<T, NcclResult> {
+    let log = profile::input_stage_log();
+    let started = log.map(|_| Instant::now());
     phases.sync.measure(|| synchronize_stream(comm, stream))?;
-    let mut input = Vec::new();
-    input
-        .try_reserve_exact(bytes)
-        .map_err(|error| set_error(format!("peer input allocation: {error}")))?;
-    input.resize(bytes, 0);
+    let synchronized = log.map(|_| Instant::now());
+    let mut input = buffer()?;
+    let target = input.as_mut();
+    let bytes = target.len();
+    let allocated = log.map(|_| Instant::now());
     if bytes != 0 && op.reads_input(comm.rank) {
         if send.is_null() {
             group.cancel();
             return Err(NCCL_UNHANDLED_CUDA_ERROR);
         }
-        if let Err(error) = phases
+        let copied = phases
             .download
-            .measure(|| comm.runtime.copy_device_to_host(send as u64, &mut input))
-        {
+            .measure(|| comm.runtime.copy_device_to_host(send as u64, target));
+        if let Err(error) = copied {
             return Err(comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR));
         }
+    }
+    if let (Some(log), Some(started), Some(synchronized), Some(allocated)) =
+        (log, started, synchronized, allocated)
+    {
+        profile::record_input_stage(
+            log,
+            group,
+            op,
+            bytes,
+            [
+                synchronized - started,
+                allocated - synchronized,
+                allocated.elapsed(),
+            ],
+        );
     }
     Ok(input)
 }

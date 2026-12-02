@@ -84,6 +84,19 @@ apply the stream ordering requirement both when submitting an input and when
 delivering the result to an output buffer. The vLLM fork handles this when
 converting a `torch_npu` stream to a native handle.
 
+### Reuse host-staged request inputs
+
+Set `PLAIT_NCCL_REUSE_HOST_INPUT=1` before creating a communicator to reuse
+host buffers for queued inputs from 8 through 64 MiB. The call still
+synchronizes the producer stream and completes the device-to-host copy before
+it returns. The worker can return the input buffer to the pool after it
+finishes the collective.
+
+The input cache shares the staging budget with active requests and other
+communication scopes of the same device grant. Idle input buffers have a
+256 MiB cap. Each request reserves its output separately. Admission can
+release idle buffers to fund new work. The default is disabled.
+
 ### Profile asynchronous collectives
 
 Set `PLAIT_NCCL_ASYNC_PHASE_LOG` to a writable file path before submitting
@@ -103,6 +116,19 @@ waiting for the collective's turn and executing it. `wire_ns` includes socket
 I/O and readiness waits, and `fold_ns` measures host reduction. Both are parts
 of `collective_ns`. The worker records the row after input staging and before
 delivery to the caller. Blocking requests use `PLAIT_NCCL_PHASE_LOG`.
+
+Set `PLAIT_NCCL_INPUT_STAGE_LOG` to record caller-side host staging for
+blocking and queued peer collectives. Each successful staging call appends
+one tab-separated row.
+
+```text
+pid  group_fingerprint  slot  operation  dtype  input_bytes  sync_ns  preparation_ns  download_ns
+```
+
+`sync_ns` measures producer stream synchronization. `preparation_ns` covers
+work to prepare the host buffer after synchronization. A queued request can
+check out a cached input before this interval, during admission.
+`download_ns` measures copying the input to host memory.
 
 For striped TCP, `wire_ns` and `fold_ns` each record the maximum time for
 that phase across the stripes. The phases can overlap across connections.

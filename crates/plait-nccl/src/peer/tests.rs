@@ -2367,7 +2367,12 @@ fn cancellation_drains_pending_requests_without_writing_output() {
     let op = Collective::AllReduce(DataType::Int32, ReduceOp::Sum);
     let submit = || {
         let admission = group.requests.admit(8).ok_or(io::ErrorKind::WouldBlock)?;
-        requests::Dispatcher::submit(group, op, requests::Input::Host(vec![0; 4]), admission)
+        requests::Dispatcher::submit(
+            group,
+            op,
+            requests::Input::Host(requests::HostInput::Fresh(vec![0; 4])),
+            admission,
+        )
     };
     let remaining = (0..requests::QUEUE_DEPTH - 1)
         .map(|_| submit().unwrap())
