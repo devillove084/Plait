@@ -37,6 +37,19 @@ To use a group published by the Plait control plane, set
 validates the ordered group manifest.
 [Join a committed TP group](rankless-nccl.md#join-a-committed-tp-group-from-vllm)
 
+### Configure TCP parallelism for large AllReduce
+
+Set `PLAIT_NCCL_TCP_STRIPES` to the same integer from 1 to 4 on all workers
+before creating the communicator. The default is 1. Both workers must
+support this setting to use a value above 1. A mismatch fails group setup.
+
+A two-member TCP scope with distinct endpoint IPs opens the requested number
+of collective connections. Plait divides FP16 and BF16 Sum AllReduce inputs
+of 8 MiB or larger across those connections when it selects its TCP pipeline.
+The stripes share one collective sequence. Each worker delivers its result
+after all stripes finish. A detected connection error fails the communicator
+and cancels the pending transfers across its connections.
+
 ### Pass a CANN stream from PyTorch
 
 When calling Plait with raw `torch_npu` device pointers, synchronize the
@@ -81,8 +94,13 @@ I/O and readiness waits, and `fold_ns` measures host reduction. Both are parts
 of `collective_ns`. The worker records the row after input staging and before
 delivery to the caller. Blocking requests use `PLAIT_NCCL_PHASE_LOG`.
 
+For striped TCP, `wire_ns` and `fold_ns` each record the maximum time for
+that phase across the stripes. The phases can overlap across connections.
+Use the collective duration to compare end-to-end time.
+
 Set `PLAIT_NCCL_SHARD_PHASE_LOG` to trace scatter and gather frames on each
-peer connection. This trace works for both blocking and asynchronous calls.
+peer connection on the single-connection path. The trace works for both
+blocking and asynchronous calls.
 Match it to the asynchronous trace by group fingerprint, slot, and sequence.
 
 ```text

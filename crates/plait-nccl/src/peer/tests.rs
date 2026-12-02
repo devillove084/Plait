@@ -582,6 +582,132 @@ fn groups_with_timeout(world: usize, timeout: Duration) -> Vec<Arc<PeerGroup>> {
     connect_test_groups(listeners, members, timeout)
 }
 
+#[cfg(target_os = "linux")]
+fn striped_listeners(widths: [usize; 2]) -> (Vec<Listener>, Vec<Endpoint>) {
+    let listeners = ["127.0.0.1:0", "127.0.0.2:0"]
+        .into_iter()
+        .zip(widths)
+        .enumerate()
+        .map(|(slot, (address, width))| {
+            let mut listener = Listener::bind(address.parse().unwrap(), [slot as u8; 16]).unwrap();
+            listener.tcp_stripes = width;
+            listener
+        })
+        .collect::<Vec<_>>();
+    let endpoints = listeners.iter().map(Listener::endpoint).collect();
+    (listeners, endpoints)
+}
+
+#[cfg(target_os = "linux")]
+fn striped_groups(stripes: usize) -> Vec<Arc<PeerGroup>> {
+    let (listeners, endpoints) = striped_listeners([stripes; 2]);
+    let groups = connect_test_groups(listeners, endpoints, Duration::from_secs(8));
+    for group in &groups {
+        assert_eq!(group.link(1 - group.slot).stripes.len(), stripes - 1);
+    }
+    groups
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_stripe_count_must_match_at_bootstrap() {
+    for widths in [[1, 2], [4, 2]] {
+        let (mut listeners, endpoints) = striped_listeners(widths);
+        let right = listeners.pop().unwrap();
+        let left = listeners.pop().unwrap();
+        thread::scope(|scope| {
+            let timeout = Duration::from_secs(2);
+            let left_endpoints = endpoints.clone();
+            let dialer = scope.spawn(move || left.connect(0, left_endpoints, timeout));
+            assert!(right.connect(1, endpoints, timeout).is_err());
+            assert!(dialer.join().unwrap().is_err());
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn striped_tcp_keeps_tensor_order_and_shares_one_collective_sequence() {
+    let op = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);
+    for stripes in [2, 4] {
+        thread::scope(|scope| {
+            for group in striped_groups(stripes) {
+                scope.spawn(move || {
+                    for words in [5, striped::MIN_STRIPED_BYTES / 2 + 3, 7] {
+                        let inputs = |offset, multiplier| {
+                            (0..words)
+                                .flat_map(|index| {
+                                    let scalar =
+                                        ((index / 97 + index % 11) % 32) * multiplier + offset;
+                                    half::bf16::from_f32(scalar as f32).to_bits().to_ne_bytes()
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(
+                            group.execute(op, &inputs(group.slot, 1)).unwrap(),
+                            inputs(1, 2)
+                        );
+                    }
+                    assert_eq!(group.order.lock().unwrap().completed, 3);
+                });
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closed_tcp_stripe_rejects_the_collective_without_publishing_a_prefix() {
+    let groups = striped_groups(4);
+    let healthy = striped_groups(2);
+    groups[0].link(1).stripes[1]
+        .shutdown(Shutdown::Both)
+        .unwrap();
+    thread::scope(|scope| {
+        for group in groups {
+            scope.spawn(move || {
+                let count = striped::MIN_STRIPED_BYTES / 2;
+                let input = vec![0x3f80u16; count];
+                let mut target = vec![0xbeefu16; count];
+                let slot = group.slot;
+                let mut comm = Comm::with_peers(group, slot, 2, slot, Box::new(HostDevice));
+                let status = ncclAllReduce(
+                    input.as_ptr().cast(),
+                    target.as_mut_ptr().cast(),
+                    count,
+                    DataType::Bfloat16 as i32,
+                    ReduceOp::Sum as i32,
+                    &mut comm,
+                    7 as *mut c_void,
+                );
+                assert_ne!(status, NCCL_SUCCESS);
+                assert!(target.iter().all(|word| *word == 0xbeef));
+                let mut asynchronous = NCCL_SUCCESS;
+                assert_eq!(
+                    ncclCommGetAsyncError(&comm, &mut asynchronous),
+                    NCCL_SUCCESS
+                );
+                assert_eq!(asynchronous, NCCL_REMOTE_ERROR);
+            });
+        }
+        for group in healthy {
+            scope.spawn(move || {
+                let op = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);
+                let source = 0x3f80u16
+                    .to_ne_bytes()
+                    .repeat(striped::MIN_STRIPED_BYTES / 2);
+                let output = group.execute(op, &source).unwrap();
+                assert_eq!(output.len(), source.len());
+                assert!(
+                    output
+                        .chunks_exact(2)
+                        .all(|word| word == 0x4000u16.to_ne_bytes())
+                );
+            });
+        }
+    });
+}
+
 #[cfg(all(target_os = "linux", feature = "rdma"))]
 #[test]
 #[ignore = "requires a usable verbs port and PLAIT_NCCL_PEER_RDMA=1"]

@@ -91,6 +91,14 @@ impl Timer {
     pub(crate) fn elapsed(&self) -> Duration {
         self.elapsed
     }
+
+    pub(crate) fn fresh(&self) -> Self {
+        Self::new(self.enabled)
+    }
+
+    pub(crate) fn merge_max(&mut self, other: Self) {
+        self.elapsed = self.elapsed.max(other.elapsed);
+    }
 }
 
 pub(crate) struct Phases {

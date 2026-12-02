@@ -40,14 +40,16 @@ mod rankless;
 #[cfg(all(target_os = "linux", feature = "rdma"))]
 mod rdma;
 pub(crate) mod requests;
+mod striped;
 #[cfg(feature = "control")]
 pub(crate) use rankless::ModelScopes;
 #[cfg(feature = "control")]
 pub use rankless::{ContextParallelLayout, ExpertParallelLayout};
 pub use rankless::{RanklessListener, RanklessMember};
 
-const COLLECTIVE_LANE: u8 = 0;
-const DIRECT_LANE: u8 = 1;
+const BASE_TCP_LANES: usize = 2;
+const MAX_TCP_STRIPES: usize = 4;
+const EXTRA_TCP_LANE: u8 = 0x80;
 const REPLICATED_EXCHANGE: u8 = 2;
 const MIN_MULTI_PIPELINE_SHARD_BYTES: usize = 4 * frame::PIPELINE_BLOCK_BYTES;
 
@@ -60,6 +62,7 @@ pub struct Listener {
     peer_metadata: bool,
     local_shm: bool,
     local_ipc: bool,
+    tcp_stripes: usize,
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     rdma: Option<rdma::Options>,
     #[cfg(target_os = "linux")]
@@ -128,6 +131,19 @@ impl Listener {
                 "PLAIT_NCCL_PEER_RDMA requires a Linux build with the rdma feature",
             ));
         }
+        let tcp_stripes = match std::env::var("PLAIT_NCCL_TCP_STRIPES") {
+            Err(std::env::VarError::NotPresent) => 1,
+            value => value
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|width| (1..=MAX_TCP_STRIPES).contains(width))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "PLAIT_NCCL_TCP_STRIPES must be between 1 and 4",
+                    )
+                })?,
+        };
         Ok(Self {
             socket,
             endpoint,
@@ -139,6 +155,7 @@ impl Listener {
             local_shm: cfg!(target_os = "linux")
                 && std::env::var("PLAIT_NCCL_LOCAL_SHM").as_deref() == Ok("1"),
             local_ipc,
+            tcp_stripes,
             #[cfg(all(target_os = "linux", feature = "rdma"))]
             rdma: rdma::Options::from_env()?,
             #[cfg(target_os = "linux")]
@@ -254,6 +271,13 @@ impl Listener {
             digest.update(manifest);
             manifest = digest.finalize().into();
         }
+        if self.tcp_stripes > 1 {
+            let mut digest = Sha256::new();
+            digest.update(b"plait-peer-tcp-stripes-v1");
+            digest.update([self.tcp_stripes as u8]);
+            digest.update(manifest);
+            manifest = digest.finalize().into();
+        }
         #[cfg(all(target_os = "linux", feature = "rdma"))]
         if self.rdma.is_some() {
             let mut digest = Sha256::new();
@@ -324,15 +348,34 @@ impl Listener {
             return Err(io::Error::other("invalid peer group manifest"));
         }
         let mut connections = (0..members.len())
-            .map(|_| std::array::from_fn(|_| [None, None]))
+            .map(|_| std::array::from_fn(|_| std::array::from_fn(|_| None)))
             .collect::<Vec<_>>();
+        let scope_sizes: [usize; SCOPES] =
+            std::array::from_fn(|scope| expected.iter().filter(|axes| axes[scope]).count());
+        let widths: Vec<[usize; SCOPES]> = members
+            .iter()
+            .zip(expected)
+            .map(|(member, axes)| {
+                std::array::from_fn(|scope| {
+                    if !axes[scope] {
+                        0
+                    } else if scope_sizes[scope] == 2
+                        && member.address.ip() != self.endpoint.address.ip()
+                    {
+                        1 + self.tcp_stripes
+                    } else {
+                        BASE_TCP_LANES
+                    }
+                })
+            })
+            .collect();
         let (incoming, local_and_outgoing) = connections.split_at_mut(slot);
         thread::scope(|scope| {
             let inbound =
-                scope.spawn(|| bootstrap.accept_lower(&self.socket, &expected[..slot], incoming));
+                scope.spawn(|| bootstrap.accept_lower(&self.socket, &widths[..slot], incoming));
             let dialed = bootstrap.dial_higher(
                 &members[slot + 1..],
-                &expected[slot + 1..],
+                &widths[slot + 1..],
                 &mut local_and_outgoing[1..],
             );
             let accepted = inbound.join().expect("peer bootstrap listener panicked");
@@ -341,12 +384,17 @@ impl Listener {
         let mut links = Vec::with_capacity(members.len());
         for (index, scopes) in connections.into_iter().enumerate() {
             let mut row = std::array::from_fn(|_| None);
-            for (scope, [collective, direct]) in scopes.into_iter().enumerate() {
+            for (scope, [collective, direct, extra @ ..]) in scopes.into_iter().enumerate() {
                 row[scope] = match (collective, direct) {
                     (Some(collective), Some(direct)) => {
                         collective.set_nonblocking(true)?;
+                        let stripes: Vec<_> = extra.into_iter().flatten().collect();
+                        for socket in &stripes {
+                            socket.set_nonblocking(true)?;
+                        }
                         Some(Link {
                             collective,
+                            stripes,
                             #[cfg(all(target_os = "linux", feature = "rdma"))]
                             rdma: None,
                             direct_write: Mutex::new(None),
@@ -372,7 +420,27 @@ struct GrantBinding {
     local_grant: plait_core::group::WorkerGrant,
 }
 
-type WireLanes = [Option<TcpStream>; 2];
+type WireLanes = [Option<TcpStream>; 1 + MAX_TCP_STRIPES];
+
+fn wire_lane(scope: usize, socket: usize) -> u8 {
+    if socket < BASE_TCP_LANES {
+        (scope * BASE_TCP_LANES + socket) as u8
+    } else {
+        EXTRA_TCP_LANE | (scope * MAX_TCP_STRIPES + socket - BASE_TCP_LANES) as u8
+    }
+}
+
+fn wire_lane_location(lane: u8) -> (usize, usize) {
+    let index = usize::from(lane & !EXTRA_TCP_LANE);
+    if lane & EXTRA_TCP_LANE == 0 {
+        (index / BASE_TCP_LANES, index % BASE_TCP_LANES)
+    } else {
+        (
+            index / MAX_TCP_STRIPES,
+            BASE_TCP_LANES + index % MAX_TCP_STRIPES,
+        )
+    }
+}
 
 struct Bootstrap {
     slot: usize,
@@ -405,21 +473,20 @@ impl Bootstrap {
     fn accept_lower<const SCOPES: usize>(
         &self,
         listener: &TcpListener,
-        expected: &[[bool; SCOPES]],
+        widths: &[[usize; SCOPES]],
         incoming: &mut [[WireLanes; SCOPES]],
     ) -> io::Result<()> {
-        for _ in 0..expected.iter().flatten().filter(|&&member| member).count() * 2 {
+        for _ in 0..widths.iter().flatten().sum() {
             let mut stream = accept(listener, self.deadline)?;
             configure(&stream, remaining(self.deadline)?)?;
             let mut hello = [0; 45];
             stream.read_exact(&mut hello)?;
             let source = u32::from_le_bytes(hello[4..8].try_into().unwrap()) as usize;
             let lane = hello[44];
-            let scope = usize::from(lane / 2);
-            let socket = usize::from(lane % 2);
+            let (scope, socket) = wire_lane_location(lane);
             if source >= self.slot
                 || scope >= SCOPES
-                || !expected[source][scope]
+                || socket >= widths[source][scope]
                 || incoming[source][scope][socket].is_some()
                 || hello != greeting(&self.manifest, source, self.slot, lane)
             {
@@ -435,19 +502,16 @@ impl Bootstrap {
     fn dial_higher<const SCOPES: usize>(
         &self,
         members: &[Endpoint],
-        expected: &[[bool; SCOPES]],
+        widths: &[[usize; SCOPES]],
         outgoing: &mut [[WireLanes; SCOPES]],
     ) -> io::Result<()> {
-        for (offset, ((member, scopes), expected)) in
-            members.iter().zip(outgoing).zip(expected).enumerate()
+        for (offset, ((member, scopes), widths)) in
+            members.iter().zip(outgoing).zip(widths).enumerate()
         {
             let target = self.slot + 1 + offset;
-            for (scope, (pair, &expected)) in scopes.iter_mut().zip(expected).enumerate() {
-                if !expected {
-                    continue;
-                }
-                for socket in [COLLECTIVE_LANE, DIRECT_LANE] {
-                    let lane = (scope * 2) as u8 + socket;
+            for (scope, (pair, &width)) in scopes.iter_mut().zip(widths).enumerate() {
+                for (socket, destination) in pair.iter_mut().take(width).enumerate() {
+                    let lane = wire_lane(scope, socket);
                     let mut stream =
                         TcpStream::connect_timeout(&member.address, remaining(self.deadline)?)?;
                     configure(&stream, remaining(self.deadline)?)?;
@@ -458,7 +522,7 @@ impl Bootstrap {
                         return Err(io::Error::other("wrong peer group acknowledgement"));
                     }
                     configure(&stream, self.timeout)?;
-                    pair[socket as usize] = Some(stream);
+                    *destination = Some(stream);
                 }
             }
         }
@@ -509,6 +573,7 @@ fn greeting(manifest: &[u8; 32], source: usize, target: usize, lane: u8) -> [u8;
 
 struct Link {
     collective: TcpStream,
+    stripes: Vec<TcpStream>,
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     rdma: Option<rdma::Lane>,
     direct: TcpStream,
@@ -823,6 +888,9 @@ impl PeerGroup {
         for link in self.links.iter().flatten() {
             let _ = link.collective.shutdown(Shutdown::Both);
             let _ = link.direct.shutdown(Shutdown::Both);
+            for stripe in &link.stripes {
+                let _ = stripe.shutdown(Shutdown::Both);
+            }
             #[cfg(all(target_os = "linux", feature = "rdma"))]
             if let Some(lane) = &link.rdma {
                 lane.abort();
@@ -1313,6 +1381,12 @@ impl PeerGroup {
                 Collective::AllReduce(DataType::Float16 | DataType::Bfloat16, ReduceOp::Sum)
             )
         {
+            if world == 2
+                && !self.link(1 - self.slot).stripes.is_empty()
+                && bytes >= striped::MIN_STRIPED_BYTES
+            {
+                return self.striped_sum(collective, sequence, input, wire, fold);
+            }
             return self.pipeline_sum(collective, sequence, input, wire, fold);
         }
         match collective {
@@ -1444,24 +1518,7 @@ impl PeerGroup {
                     let local = &local[block.clone()];
                     if let [lane] = lanes {
                         let remote = &lane.contribution()[block];
-                        let ordered = if self.slot == 0 {
-                            [local, remote]
-                        } else {
-                            [remote, local]
-                        };
-                        let [first, second] = ordered;
-                        let reduced = match dtype {
-                            DataType::Float16 => {
-                                host_reduce::try_sum_fp16_pair_into(first, second, result)
-                            }
-                            DataType::Bfloat16 => {
-                                host_reduce::try_sum_bf16_pair_into(first, second, result)
-                            }
-                            _ => unreachable!("pipeline sum requires a half-precision type"),
-                        };
-                        if !reduced {
-                            result.copy_from_slice(&reduce_slices(op, dtype, &ordered));
-                        }
+                        fold_half_pair(self.slot, dtype, local, remote, result);
                     } else {
                         let mut ordered = Vec::with_capacity(world);
                         ordered
@@ -1725,6 +1782,22 @@ fn shard_ranges(bytes: usize, width: usize, world: usize) -> Vec<Range<usize>> {
             Some(range)
         })
         .collect()
+}
+
+fn fold_half_pair(slot: usize, dtype: DataType, local: &[u8], peer: &[u8], output: &mut [u8]) {
+    let [first, second] = if slot == 0 {
+        [local, peer]
+    } else {
+        [peer, local]
+    };
+    let reduced = match dtype {
+        DataType::Float16 => host_reduce::try_sum_fp16_pair_into(first, second, output),
+        DataType::Bfloat16 => host_reduce::try_sum_bf16_pair_into(first, second, output),
+        _ => unreachable!("pipeline sum requires a half-precision type"),
+    };
+    if !reduced {
+        output.copy_from_slice(&reduce_slices(ReduceOp::Sum, dtype, &[first, second]));
+    }
 }
 
 #[cfg(test)]
