@@ -317,10 +317,14 @@ impl<S: StateMachine> Replica<S> {
             .ok_or(HandoffError::EpochNotSealed)
     }
 
-    fn epoch_sealed(&self) -> bool {
+    pub fn epoch_sealed(&self) -> bool {
         self.handoff
             .as_ref()
             .is_some_and(|seal| seal.report.config_version == self.config.version())
+    }
+
+    pub fn has_unapplied_decisions(&self) -> bool {
+        !self.execution.is_empty()
     }
 
     fn installed_handoff(&self) -> Option<&HandoffPlan> {

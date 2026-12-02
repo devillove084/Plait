@@ -506,6 +506,195 @@ impl Drop for DurableCluster {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn restarted_voter_waits_for_missing_state_before_admitting_a_submission() {
+    fn signal(child: &tokio::process::Child, number: i32) {
+        let pid = child.id().unwrap() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, number) }, 0);
+    }
+
+    let (cluster, mut children) = DurableCluster::start("restart-admission");
+    let [a, b, resumed] = cluster.voters[..] else {
+        unreachable!()
+    };
+    let mut client = cluster.client().await;
+    let op = OpId::new(a, 1);
+    let declare = |id, contributors| {
+        Command::DeclareOp(OpSpec {
+            id,
+            contributors,
+            kind: FuseKind::Sum,
+            tensor: TensorKey::new(TensorId(1), ShardId(0)),
+            epoch: 1,
+        })
+    };
+    let contribution = |op| Command::Contribute {
+        op,
+        contributor: resumed,
+        values: vec![5.0],
+    };
+    children[2].kill().await.unwrap();
+    client
+        .submit(a, declare(op, BTreeSet::from([resumed])))
+        .await
+        .unwrap();
+    for voter in [a, b] {
+        wait_until!(
+            "healthy voter applies declaration",
+            client
+                .query(voter, op)
+                .await
+                .is_ok_and(|view| view.declared)
+        );
+    }
+    for donor in &children[..2] {
+        signal(donor, libc::SIGSTOP);
+    }
+    children[2] = cluster.launch(2, false);
+    wait_until!(
+        "restarted voter is reachable",
+        client
+            .query(resumed, op)
+            .await
+            .is_ok_and(|view| !view.declared && view.executed == 0)
+    );
+    let before = client.query(resumed, op).await.unwrap();
+
+    let started = Instant::now();
+    let pending = client.submit(resumed, contribution(op));
+    tokio::pin!(pending);
+    let early = tokio::time::timeout(Duration::from_millis(120), &mut pending).await;
+    for donor in &children[..2] {
+        signal(donor, libc::SIGCONT);
+    }
+    assert!(
+        early.is_err(),
+        "submission answered before its declaration could arrive: {early:?}"
+    );
+    pending.await.unwrap();
+    let elapsed = started.elapsed();
+    let trace = std::env::var_os("PLAIT_TLC_RESUME_ADMISSION_TRACE").is_some();
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_RESUME_ADMISSION_TRACE [event |-> \"issued\", declared |-> {}, applied |-> {}, answeredEarly |-> {}]",
+            tla_bool(before.declared),
+            before.executed,
+            tla_bool(early.is_ok())
+        );
+    }
+
+    let mut client = cluster.client().await;
+    for voter in [a, b, resumed] {
+        wait_until!(
+            "exactly one contribution applies",
+            client
+                .query(voter, op)
+                .await
+                .is_ok_and(|view| view.values == Some(vec![5.0]) && view.executed == 2)
+        );
+    }
+    let after = client.query(resumed, op).await.unwrap();
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_RESUME_ADMISSION_TRACE [event |-> \"admitted\", applied |-> {}, output |-> {}, millis |-> {}]",
+            after.executed,
+            after.values.unwrap()[0],
+            elapsed.as_millis()
+        );
+    }
+
+    let late = OpId::new(a, 2);
+    children[2].kill().await.unwrap();
+    client
+        .submit(b, declare(late, BTreeSet::from([resumed])))
+        .await
+        .unwrap();
+    for voter in [a, b] {
+        wait_until!(
+            "healthy voter applies second declaration",
+            client
+                .query(voter, late)
+                .await
+                .is_ok_and(|view| view.declared && view.executed == 3)
+        );
+    }
+    for donor in &children[..2] {
+        signal(donor, libc::SIGSTOP);
+    }
+    children[2] = cluster.launch(2, false);
+    wait_until!(
+        "second restart replays the old prefix",
+        client
+            .query(resumed, late)
+            .await
+            .is_ok_and(|view| !view.declared && view.executed == 2)
+    );
+    let invalid = tokio::time::timeout(
+        Duration::from_millis(500),
+        client.submit(resumed, declare(OpId::new(a, 3), BTreeSet::new())),
+    )
+    .await
+    .expect("malformed commands do not wait for a donor")
+    .unwrap_err();
+    assert!(invalid.to_string().contains("at least one contributor"));
+    let started = Instant::now();
+    let expired = client
+        .submit(resumed, contribution(late))
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(expired.kind(), std::io::ErrorKind::WouldBlock);
+    let expired_view = client.query(resumed, late).await.unwrap();
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_RESUME_ADMISSION_TRACE [event |-> \"expired\", applied |-> {}, retryable |-> {}, millis |-> {}]",
+            expired_view.executed,
+            tla_bool(expired.kind() == std::io::ErrorKind::WouldBlock),
+            elapsed.as_millis()
+        );
+    }
+    for donor in &children[..2] {
+        signal(donor, libc::SIGCONT);
+    }
+    wait_until!(
+        "recovery applies only the declaration",
+        client
+            .query(resumed, late)
+            .await
+            .is_ok_and(|view| view.declared && view.executed == 3 && view.values.is_none())
+    );
+    let late_view = client.query(resumed, late).await.unwrap();
+    client.submit(resumed, contribution(late)).await.unwrap();
+    for voter in [a, b, resumed] {
+        wait_until!(
+            "explicit retry applies exactly once",
+            client
+                .query(voter, late)
+                .await
+                .is_ok_and(|view| view.values == Some(vec![5.0]) && view.executed == 4)
+        );
+    }
+    if trace {
+        let retried = client.query(resumed, late).await.unwrap();
+        eprintln!(
+            "PLAIT_TLC_RESUME_ADMISSION_TRACE [event |-> \"retried\", appliedBeforeRetry |-> {}, outputBeforeRetry |-> {}, applied |-> {}, output |-> {}]",
+            late_view.executed,
+            tla_bool(late_view.values.is_some()),
+            retried.executed,
+            retried.values.unwrap()[0]
+        );
+    }
+    for child in &mut children {
+        child.kill().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn tla_bool(value: bool) -> &'static str {
+    if value { "TRUE" } else { "FALSE" }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn durable_voter_learns_decisions_made_during_its_absence() {
     use std::os::unix::process::ExitStatusExt;
     let trace = std::env::var_os("PLAIT_TLC_DECISION_SYNC_TRACE").is_some();

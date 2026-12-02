@@ -51,7 +51,7 @@ impl Driver {
         let Some(version) = self.resume_version else {
             return;
         };
-        if version != replica.config().version() {
+        if !self.catching_up(replica) {
             self.donors.clear();
             self.resume_version = None;
             return;
@@ -88,9 +88,13 @@ impl Driver {
             };
             self.outbox.push((peer, message));
         }
-        if self.donors.is_empty() {
+        if self.donors.is_empty() && !replica.has_unapplied_decisions() {
             self.resume_version = None;
         }
+    }
+
+    pub(super) fn catching_up(&self, replica: &Replica<Runtime>) -> bool {
+        self.resume_version == Some(replica.config().version()) && !replica.epoch_sealed()
     }
 
     pub(super) fn receive(

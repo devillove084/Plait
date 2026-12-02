@@ -143,6 +143,7 @@ impl Client {
     }
 
     /// Submit a proposal. An acknowledgement indicates acceptance for ordering.
+    /// `WouldBlock` identifies an unadmitted submission that may be retried.
     pub async fn submit(&mut self, node: NodeId, command: Command) -> io::Result<String> {
         self.exchange(
             node,
@@ -162,6 +163,12 @@ impl Client {
                 } else {
                     Err(io::Error::other(message))
                 }),
+                Wire::SubmitRetry {
+                    request: answer,
+                    reason,
+                } if answer == request => {
+                    Some(Err(io::Error::new(io::ErrorKind::WouldBlock, reason)))
+                }
                 _ => None,
             },
         )

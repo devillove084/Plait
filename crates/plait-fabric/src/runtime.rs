@@ -21,6 +21,21 @@ use plait_core::{
 
 use crate::serving::ServingState;
 
+/// Classify preflight failures by whether a later applied decision can resolve them.
+#[derive(Debug)]
+pub enum SubmissionValidation {
+    Invalid(String),
+    ReplicaState(String),
+}
+
+impl SubmissionValidation {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Invalid(message) | Self::ReplicaState(message) => message,
+        }
+    }
+}
+
 /// A deterministic event emitted while applying replicated commands. Nodes use
 /// these to wake local consumers without polling the whole runtime.
 #[derive(Clone, Debug, PartialEq)]
@@ -367,17 +382,25 @@ impl Runtime {
     /// This is an optimization and an early error path; the apply path remains
     /// total and deterministic because peers may have proposed concurrently.
     pub fn validate(&self, command: &Command) -> Result<(), String> {
+        self.validate_submission(command)
+            .map_err(SubmissionValidation::into_message)
+    }
+
+    pub fn validate_submission(&self, command: &Command) -> Result<(), SubmissionValidation> {
+        use SubmissionValidation::{Invalid, ReplicaState};
         match command {
             Command::DeclareOp(spec) => {
                 if spec.contributors.is_empty() {
-                    return Err("an operator needs at least one contributor".to_owned());
+                    return Err(Invalid(
+                        "an operator needs at least one contributor".to_owned(),
+                    ));
                 }
                 if let Some(existing) = self.ops.get(&spec.id) {
                     if existing != spec {
-                        return Err(format!(
+                        return Err(Invalid(format!(
                             "operator {:?} already declared differently",
                             spec.id
-                        ));
+                        )));
                     }
                 }
                 Ok(())
@@ -388,22 +411,26 @@ impl Runtime {
                 values,
             } => {
                 let Some(spec) = self.ops.get(op) else {
-                    return Err(format!("operator {op:?} is not declared yet"));
+                    return Err(ReplicaState(format!("operator {op:?} is not declared yet")));
                 };
                 if !spec.contributors.contains(contributor) {
-                    return Err(format!("{contributor} is not a contributor to {op:?}"));
+                    return Err(Invalid(format!(
+                        "{contributor} is not a contributor to {op:?}"
+                    )));
                 }
                 match spec.kind {
                     FuseKind::TopK { .. } => {
                         if values.len() % 2 != 0 {
-                            return Err(
-                                "top-k contributions must be [score, index] pairs".to_owned()
-                            );
+                            return Err(Invalid(
+                                "top-k contributions must be [score, index] pairs".to_owned(),
+                            ));
                         }
                     }
                     FuseKind::OnlineSoftmax => {
                         if values.len() < 2 {
-                            return Err("online-softmax needs [max, sum, acc...]".to_owned());
+                            return Err(Invalid(
+                                "online-softmax needs [max, sum, acc...]".to_owned(),
+                            ));
                         }
                     }
                     FuseKind::Sum | FuseKind::Max => {
@@ -413,10 +440,10 @@ impl Runtime {
                             .and_then(|pending| pending.values().next().map(Vec::len))
                         {
                             if values.len() != width {
-                                return Err(format!(
+                                return Err(Invalid(format!(
                                     "contribution width {} does not match {width}",
                                     values.len()
-                                ));
+                                )));
                             }
                         }
                     }
@@ -426,28 +453,31 @@ impl Runtime {
             }
             Command::Publish { values, .. } | Command::Stage { values, .. } => {
                 if values.is_empty() {
-                    return Err("a published shard cannot be empty".to_owned());
+                    return Err(Invalid("a published shard cannot be empty".to_owned()));
                 }
                 Ok(())
             }
             Command::RegisterDevice(profile) => {
                 if profile.name.is_empty() {
-                    return Err("a device profile needs a name".to_owned());
+                    return Err(Invalid("a device profile needs a name".to_owned()));
                 }
                 Ok(())
             }
             Command::Compute(task) => {
                 if task.values.is_empty() {
-                    return Err("a compute result cannot be empty".to_owned());
+                    return Err(Invalid("a compute result cannot be empty".to_owned()));
                 }
                 let Some(profile) = self.devices.get(&task.device) else {
-                    return Err(format!("device {} is not registered", task.device));
+                    return Err(ReplicaState(format!(
+                        "device {} is not registered",
+                        task.device
+                    )));
                 };
                 if !task.requirement.matches(profile) {
-                    return Err(format!(
+                    return Err(ReplicaState(format!(
                         "device {} does not satisfy the compute requirement",
                         task.device
-                    ));
+                    )));
                 }
                 Ok(())
             }
@@ -457,7 +487,9 @@ impl Runtime {
                     .receipt(operation.id)
                     .is_some_and(|receipt| receipt.operation != **operation)
                 {
-                    return Err("serving operation id already used for another action".to_owned());
+                    return Err(Invalid(
+                        "serving operation id already used for another action".to_owned(),
+                    ));
                 }
                 Ok(())
             }
@@ -466,7 +498,9 @@ impl Runtime {
                     .peer_group_receipt(operation.id)
                     .is_some_and(|receipt| receipt.operation != **operation)
                 {
-                    return Err("group operation id already used for another action".to_owned());
+                    return Err(Invalid(
+                        "group operation id already used for another action".to_owned(),
+                    ));
                 }
                 Ok(())
             }

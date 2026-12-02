@@ -98,6 +98,14 @@ ballot and ordering attributes and the recipient's local promises.
 Run both TCP trace checks with
 [`scripts/check-acceptor-trace.sh`](../scripts/check-acceptor-trace.sh).
 
+The [restart admission trace](PlaitResumeAdmissionTrace.tla) pauses both
+donors during a restart. A request that depends on an offline declaration
+waits for the declaration and applies after the donors continue. During a
+second restart the wait expires. The client receives a retryable response,
+and only the declaration applies when the donors return. A new submission
+then applies the contribution. The trace checker rejects an altered
+observation where the expired request produced output before the retry.
+
 The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
 layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered
 slot lists with equivalence classes over worker coordinates. The four

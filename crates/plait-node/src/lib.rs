@@ -24,6 +24,7 @@ mod decision_sync;
 mod execution_host;
 mod observation;
 mod storage;
+mod submission;
 mod voter_handoff;
 use observation::PendingObservation;
 pub use plait_net::control::{Client, QueryResult, discover_voters};
@@ -197,6 +198,7 @@ impl RunningNode {
             last_ready: 0,
             started: Instant::now(),
             observations: BTreeMap::new(),
+            pending_submissions: submission::PendingSubmissions::default(),
             decision_sync,
             voter_handoff,
             retired: false,
@@ -254,6 +256,7 @@ struct NodeState {
     last_ready: u64,
     started: Instant,
     observations: BTreeMap<(NodeId, u64), PendingObservation>,
+    pending_submissions: submission::PendingSubmissions,
     decision_sync: decision_sync::Driver,
     voter_handoff: voter_handoff::Driver,
     retired: bool,
@@ -313,6 +316,7 @@ impl NodeState {
                     if self.joined {
                         self.decision_sync.tick(&self.replica, now);
                     }
+                    self.drive_submissions(now).await?;
                     if self.joined && self.replica.config().is_voter(self.id) {
                         for operation in self
                             .execution_hosts
@@ -528,28 +532,7 @@ impl NodeState {
                 reply_to,
             } => {
                 self.transport.set_peer(from, reply_to);
-                let can_propose = self.joined && self.replica.config().is_voter(self.id);
-                let result = if !can_propose {
-                    Err("this node is not a voter".to_owned())
-                } else {
-                    self.submit(command, now)
-                };
-                let (ok, message) = match result {
-                    Ok(message) => (true, message),
-                    Err(message) => (false, message),
-                };
-                self.persist()?;
-                let _ = self
-                    .transport
-                    .send(
-                        from,
-                        Wire::Ack {
-                            request,
-                            ok,
-                            message,
-                        },
-                    )
-                    .await;
+                self.receive_submission(from, request, command, now).await?;
             }
             Wire::Query {
                 request,
@@ -777,6 +760,7 @@ impl NodeState {
             | Wire::DiscoverVoter
             | Wire::VoterIdentity(_)
             | Wire::Ack { .. }
+            | Wire::SubmitRetry { .. }
             | Wire::QueryReply { .. }
             | Wire::ServingQueryReply { .. }
             | Wire::ServingGroupObserved { .. }
@@ -895,26 +879,6 @@ impl NodeState {
                 self.transport.set_peer(*node, addr.clone());
             }
         }
-    }
-
-    fn submit(&mut self, command: Command, now: u64) -> Result<String, String> {
-        let runtime = self.replica.machine();
-        if let Command::Serving(operation) = &command
-            && retired_decoder_action(&operation.action)
-        {
-            // Gate client proposals here so committed history and in-flight
-            // consensus instances retain their deterministic apply behavior.
-            return match runtime.serving_receipt(operation.id) {
-                Some(receipt) if receipt.operation == **operation => Ok(String::new()),
-                Some(_) => Err("serving operation id already used for another action".into()),
-                None => Err("the native decoder is retired; submit inference to the engine".into()),
-            };
-        }
-        runtime.validate(&command)?;
-        self.replica
-            .propose(command, now)
-            .map(|_| String::new())
-            .map_err(|error| error.to_string())
     }
 
     fn propose(&mut self, command: Command, now: u64) {

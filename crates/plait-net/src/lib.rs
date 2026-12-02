@@ -119,6 +119,10 @@ pub enum Wire {
     },
     VoterHandoff(Box<HandoffMessage>),
     DecisionSync(Box<DecisionSync>),
+    SubmitRetry {
+        request: u64,
+        reason: String,
+    },
 }
 
 /// An applied-history position belongs to one donor process.
