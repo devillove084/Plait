@@ -28,6 +28,8 @@ impl std::fmt::Display for BackendError {
 impl std::error::Error for BackendError {}
 
 pub trait DeviceRuntime: Send + Sync {
+    /// Complete the upload before returning so consumers on any stream can
+    /// access the result.
     fn copy_host_to_device(&self, target: u64, source: &[u8]) -> Result<(), BackendError>;
     fn copy_device_to_host(&self, source: u64, target: &mut [u8]) -> Result<(), BackendError>;
 
@@ -127,8 +129,13 @@ impl DeviceRuntime for CudaRuntime {
 
     fn copy_host_to_device(&self, target: u64, source: &[u8]) -> Result<(), BackendError> {
         self.bind()?;
+        let legacy_stream = std::ptr::null_mut();
         let status = unsafe { sys::cuMemcpyHtoD_v2(target, source.as_ptr().cast(), source.len()) };
-        self.execution_status("cuMemcpyHtoD", status, std::ptr::null_mut())
+        self.execution_status("cuMemcpyHtoD", status, legacy_stream)?;
+        // A pageable upload can return after staging on the host. Wait for
+        // its device copy before publishing to a nonblocking caller stream.
+        let status = unsafe { sys::cuStreamSynchronize(legacy_stream) };
+        self.execution_status("complete CUDA host upload", status, legacy_stream)
     }
 
     fn copy_host_to_device_async(
