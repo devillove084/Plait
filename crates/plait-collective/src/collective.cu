@@ -433,6 +433,58 @@ __device__ static void replay_failed(unsigned int* status, PlaitReplaySlot* owne
         atomicExch(&owned->busy, 0);
 }
 
+extern "C" __global__ void plait_peer_gather_signal(
+    unsigned long long* ready, unsigned long long generation)
+{
+    replay_publish(ready, generation);
+}
+
+extern "C" __global__ void plait_peer_gather_wait(
+    unsigned char* output, PlaitPeerInputs inputs, PlaitPeerInputs signals,
+    int peers, unsigned int bytes, unsigned long long generation,
+    unsigned int* status, unsigned long long timeout)
+{
+    __shared__ bool proceed;
+    const unsigned int lane = threadIdx.x;
+    if (lane < 32) {
+        bool ready = true;
+        if (lane < peers) {
+            auto signal = static_cast<const unsigned long long*>(signals.ptrs[lane]);
+            unsigned long long observed = 0;
+            ready = !replay_stopped(status)
+                && replay_wait(signal, generation, status, replay_now() + timeout, observed)
+                && observed == generation;
+        }
+        // Transfer each peer acquire to the threads that consume its payload.
+        __syncwarp();
+        const bool all_ready = __all_sync(0xffffffff, ready);
+        if (lane == 0) {
+            proceed = all_ready && !replay_stopped(status);
+            if (!proceed)
+                replay_failed(status, nullptr);
+        }
+    }
+    __syncthreads();
+    if (!proceed)
+        return;
+
+    const unsigned int peer = blockIdx.y;
+    auto source = static_cast<const unsigned char*>(inputs.ptrs[peer]);
+    auto destination = output + static_cast<size_t>(peer) * bytes;
+    const unsigned int first = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int stride = gridDim.x * blockDim.x;
+    if (reinterpret_cast<size_t>(destination) % 16 == 0) {
+        const unsigned int packs = bytes / 16;
+        for (unsigned int i = first; i < packs; i += stride)
+            reinterpret_cast<uint4*>(destination)[i] = __ldcg(reinterpret_cast<const uint4*>(source) + i);
+        for (unsigned int i = packs * 16 + first; i < bytes; i += stride)
+            destination[i] = __ldcg(source + i);
+    } else {
+        for (unsigned int i = first; i < bytes; i += stride)
+            destination[i] = __ldcg(source + i);
+    }
+}
+
 __device__ __forceinline__ uint4 replay_bf16_pack(PlaitPeerInputs regions, int peers, int offset, int pack)
 {
     float sums[8] = {};

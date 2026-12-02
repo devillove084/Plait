@@ -2756,6 +2756,15 @@ Set `PLAIT_NCCL_LOCAL_IPC_BYTES` to cover the largest input per worker.
 Inputs above this limit use the existing host transport. The VMM
 AllGather runs outside CUDA Graph capture.
 
+With `PLAIT_NCCL_CUDA_GRAPH=1`, set `PLAIT_NCCL_CUDA_EARLY_GATHER=1` on
+all workers of a local CUDA VMM group to enable stream-ordered AllGather.
+Each worker queues its input copy and completion signal before advertising
+its descriptor. The device reads the agreed generation once all signals
+are visible. A group with mixed offers uses the TCP path for that call.
+Read the result on the calling stream, or order another stream after it.
+Check `ncclCommGetAsyncError` after device completion and before publishing
+the result. The device wait ends on timeout or group cancellation.
+
 Set `PLAIT_NCCL_CUDA_DEFER_OUTPUT=1` before creating a CUDA peer
 communicator to let its local VMM AllReduce or AllGather return after
 recording the result on the caller's stream. Read the result on that

@@ -393,6 +393,8 @@ pub struct PeerSumKernel {
     bf16_four: sys::CUfunction,
     replay_functions: [sys::CUfunction; 3],
     replay_bf16_packed: sys::CUfunction,
+    gather_signal: sys::CUfunction,
+    gather_wait: sys::CUfunction,
 }
 
 #[derive(Clone, Copy)]
@@ -427,6 +429,17 @@ pub struct PeerReplayLaunch<'a> {
     pub stream: sys::CUstream,
 }
 
+pub struct PeerGatherLaunch<'a> {
+    pub inputs: &'a [u64],
+    pub signals: &'a [u64],
+    pub output: u64,
+    pub bytes: u32,
+    pub generation: u64,
+    pub status: u64,
+    pub timeout_ns: u64,
+    pub stream: sys::CUstream,
+}
+
 // SAFETY: CUDA module handles are thread-independent and own their context.
 unsafe impl Send for PeerSumKernel {}
 unsafe impl Sync for PeerSumKernel {}
@@ -456,6 +469,8 @@ impl PeerSumKernel {
                 bf16_four: std::ptr::null_mut(),
                 replay_functions: [std::ptr::null_mut(); 3],
                 replay_bf16_packed: std::ptr::null_mut(),
+                gather_signal: std::ptr::null_mut(),
+                gather_wait: std::ptr::null_mut(),
             };
             let names = [
                 c"plait_peer_sum_f32",
@@ -509,6 +524,15 @@ impl PeerSumKernel {
                 },
                 "cuModuleGetFunction packed replay sum",
             )?;
+            for (function, name) in [
+                (&mut kernel.gather_signal, c"plait_peer_gather_signal"),
+                (&mut kernel.gather_wait, c"plait_peer_gather_wait"),
+            ] {
+                check(
+                    unsafe { sys::cuModuleGetFunction(function, module, name.as_ptr()) },
+                    "cuModuleGetFunction peer gather",
+                )?;
+            }
             Ok(kernel)
         }
     }
@@ -632,6 +656,91 @@ impl PeerSumKernel {
                 1,
                 1,
                 512,
+                1,
+                1,
+                0,
+                launch.stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if result != sys::CUresult::CUDA_SUCCESS {
+            return Err(DriverError(result));
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The signal is an aligned local device word held until this stream
+    /// finishes. Payload writes precede this launch in the same stream.
+    pub unsafe fn signal_gather(
+        &self,
+        mut signal: u64,
+        mut generation: u64,
+        stream: sys::CUstream,
+    ) -> std::result::Result<(), DriverError> {
+        self.context.bind_to_thread()?;
+        let mut args = [
+            std::ptr::from_mut(&mut signal).cast(),
+            std::ptr::from_mut(&mut generation).cast(),
+        ];
+        let result = unsafe {
+            sys::cuLaunchKernel(
+                self.gather_signal,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if result != sys::CUresult::CUDA_SUCCESS {
+            return Err(DriverError(result));
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// The inputs are aligned peer banks. The signals, status, destination
+    /// and bank mappings must outlive all work queued on this stream.
+    pub unsafe fn launch_gather(
+        &self,
+        mut launch: PeerGatherLaunch<'_>,
+    ) -> std::result::Result<(), DriverError> {
+        let mut inputs = [0u64; 16];
+        let mut signals = [0u64; 16];
+        let mut peers = launch.inputs.len() as i32;
+        if !(2..=inputs.len() as i32).contains(&peers)
+            || launch.signals.len() != launch.inputs.len()
+            || launch.bytes == 0
+        {
+            return Err(DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE));
+        }
+        inputs[..launch.inputs.len()].copy_from_slice(launch.inputs);
+        signals[..launch.signals.len()].copy_from_slice(launch.signals);
+        self.context.bind_to_thread()?;
+        let mut args = [
+            std::ptr::from_mut(&mut launch.output).cast(),
+            std::ptr::from_mut(&mut inputs).cast(),
+            std::ptr::from_mut(&mut signals).cast(),
+            std::ptr::from_mut(&mut peers).cast(),
+            std::ptr::from_mut(&mut launch.bytes).cast(),
+            std::ptr::from_mut(&mut launch.generation).cast(),
+            std::ptr::from_mut(&mut launch.status).cast(),
+            std::ptr::from_mut(&mut launch.timeout_ns).cast(),
+        ];
+        let result = unsafe {
+            sys::cuLaunchKernel(
+                self.gather_wait,
+                launch.bytes.div_ceil(32 * 1024).min(16),
+                peers as u32,
+                1,
+                256,
                 1,
                 1,
                 0,

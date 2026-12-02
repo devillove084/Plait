@@ -595,6 +595,8 @@ pub(crate) struct PeerGroup {
     #[cfg(target_os = "linux")]
     device_lane: Option<gpu::Lane>,
     #[cfg(target_os = "linux")]
+    early_input_watch: std::sync::OnceLock<io::Result<()>>,
+    #[cfg(target_os = "linux")]
     pub(crate) cuda_send_snapshots: std::sync::OnceLock<Arc<requests::cuda::SnapshotPool>>,
     #[cfg(feature = "control")]
     grant_watch: std::sync::OnceLock<Arc<crate::control::GrantReporter>>,
@@ -677,6 +679,8 @@ impl PeerGroup {
             local_shm: use_local.shm,
             #[cfg(target_os = "linux")]
             device_lane,
+            #[cfg(target_os = "linux")]
+            early_input_watch: std::sync::OnceLock::new(),
             #[cfg(target_os = "linux")]
             cuda_send_snapshots: std::sync::OnceLock::new(),
             #[cfg(feature = "control")]
@@ -1058,13 +1062,25 @@ impl PeerGroup {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn execute_device_timed(
-        &self,
+        self: &Arc<Self>,
         collective: Collective,
         operation: DeviceCollective,
         buffers: DeviceBuffers,
         runtime: &dyn crate::DeviceRuntime,
         phases: &mut crate::profile::Phases,
     ) -> io::Result<()> {
+        if matches!(operation, DeviceCollective::AllGather)
+            && self
+                .device_lane
+                .as_ref()
+                .is_some_and(gpu::Lane::early_gather)
+            && let Err(error) = self
+                .early_input_watch
+                .get_or_init(|| local::watch_early_input(self))
+        {
+            self.fail(GroupFault::Transport);
+            return Err(io::Error::new(error.kind(), error.to_string()));
+        }
         self.execute_device_reserved(
             self.reserve(Ok)?,
             collective,
@@ -1093,26 +1109,42 @@ impl PeerGroup {
         let bytes = buffers.bytes;
         let (_, scalar, _, _) = collective.wire();
         let bank = local::Arena::bank(sequence);
-        self.execute_in_order(
+        let early = matches!(operation, DeviceCollective::AllGather)
+            && self.early_input_watch.get().is_some_and(Result::is_ok);
+        let mut staged = false;
+        let result = self.execute_in_order(
             sequence,
             || {
                 phases
                     .sync
-                    .measure(|| lane.publish(bank, buffers))
+                    .measure(|| {
+                        if early {
+                            staged = true;
+                            lane.publish_gather(bank, sequence + 1, buffers)
+                        } else {
+                            lane.publish(bank, buffers)
+                        }
+                    })
                     .map_err(io::Error::other)
             },
             || {
                 let header = collective.header(sequence, bytes, 0);
                 let output = phases.collective.measure(|| {
-                    let (_, route) = arena.arrive(
-                        self,
-                        sequence,
-                        header,
-                        local::Route::Device,
-                        None,
-                        &mut phases.wire,
-                    )?;
+                    let proposal = if early {
+                        local::Route::DeviceEarlyInput
+                    } else {
+                        local::Route::Device
+                    };
+                    let (_, route) =
+                        arena.arrive(self, sequence, header, proposal, None, &mut phases.wire)?;
                     self.live()?;
+                    if route == local::Route::DeviceEarlyInput {
+                        phases
+                            .wire
+                            .measure(|| lane.enqueue_gather(bank, sequence + 1, buffers))
+                            .map_err(io::Error::other)?;
+                        return Ok(None);
+                    }
                     if route == local::Route::Device {
                         let dtype = match operation {
                             DeviceCollective::Sum(dtype) => dtype,
@@ -1155,6 +1187,12 @@ impl PeerGroup {
 
                     // A host-staged request at the same sequence votes for TCP.
                     // Retain the original input until the route is selected.
+                    if early {
+                        phases
+                            .download
+                            .measure(|| lane.wait(buffers.stream))
+                            .map_err(io::Error::other)?;
+                    }
                     let mut input = vec![0; bytes];
                     phases
                         .download
@@ -1181,7 +1219,13 @@ impl PeerGroup {
                 }
                 Ok(())
             },
-        )
+        );
+        if staged && result.is_err() {
+            // A failed arrival can leave a producer copy on this stream.
+            // Drain it before this call releases its bank and caller input.
+            let _ = lane.wait(buffers.stream);
+        }
+        result
     }
 
     fn run_transport(

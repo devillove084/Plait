@@ -40,6 +40,7 @@ pub(super) enum Route {
     Tcp,
     Shared,
     Device,
+    DeviceEarlyInput,
 }
 
 #[repr(C, align(64))]
@@ -464,6 +465,40 @@ pub(super) fn check_peer_connections(links: &[Option<Link>]) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+pub(super) fn watch_early_input(group: &std::sync::Arc<PeerGroup>) -> io::Result<()> {
+    let sockets = group
+        .links
+        .iter()
+        .flatten()
+        .map(|link| link.collective.try_clone())
+        .collect::<io::Result<Vec<_>>>()?;
+    let group = std::sync::Arc::downgrade(group);
+    std::thread::Builder::new()
+        .name("plait-cuda-input-watch".into())
+        .spawn(move || {
+            let mut fds: Vec<_> = sockets
+                .iter()
+                .map(|socket| libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLRDHUP,
+                    revents: 0,
+                })
+                .collect();
+            loop {
+                // SAFETY: the sockets remain open during poll. Shutdown on
+                // group drop wakes the poll even though it owns socket clones.
+                let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                if result >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+            if let Some(group) = group.upgrade() {
+                group.fail(plait_core::group::GroupFault::Transport);
+            }
+        })
+        .map(|_| ())
 }
 
 impl Drop for Arena {

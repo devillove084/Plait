@@ -19,6 +19,8 @@ pub(super) struct Cuda {
     context: Arc<CudaContext>,
     kernel: Arc<PeerSumKernel>,
     output: Option<OutputFence>,
+    defer_output: bool,
+    early_gather: bool,
     copy_reduce: CopyReduce,
     replay: bool,
 }
@@ -47,15 +49,18 @@ impl Cuda {
             && context
                 .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
                 .is_ok_and(|sms| sms >= 16);
-        let output =
-            if std::env::var_os("PLAIT_NCCL_CUDA_DEFER_OUTPUT").is_some_and(|value| value == "1") {
-                context.new_event(None).ok().map(|event| OutputFence {
-                    event,
-                    pending: Mutex::new(false),
-                })
-            } else {
-                None
-            };
+        let defer_output =
+            std::env::var_os("PLAIT_NCCL_CUDA_DEFER_OUTPUT").is_some_and(|value| value == "1");
+        let early_gather = replay
+            && std::env::var_os("PLAIT_NCCL_CUDA_EARLY_GATHER").is_some_and(|value| value == "1");
+        let output = (defer_output || early_gather)
+            .then(|| context.new_event(None).ok())
+            .flatten()
+            .map(|event| OutputFence {
+                event,
+                pending: Mutex::new(false),
+            });
+        let early_gather = early_gather && output.is_some();
         let copy_reduce = match std::env::var_os("PLAIT_NCCL_CUDA_COPY_REDUCE") {
             Some(value) if value == "1" => CopyReduce::Staged,
             // The large-message staged path was faster on a four-device
@@ -76,6 +81,8 @@ impl Cuda {
             context,
             kernel,
             output,
+            defer_output,
+            early_gather,
             copy_reduce,
             replay,
         })
@@ -159,6 +166,7 @@ impl Backend for Cuda {
                     slot,
                     legacy_bytes,
                     timeout,
+                    self.early_gather,
                 )
             })
             .transpose()
@@ -177,7 +185,10 @@ impl Backend for Cuda {
         synchronize(stream as sys::CUstream)
     }
 
-    fn finish_output(&self, stream: u64) -> Result<(), BackendError> {
+    fn finish_output(&self, stream: u64, defer: bool) -> Result<(), BackendError> {
+        if !defer && !self.defer_output {
+            return self.wait(stream);
+        }
         let Some(output) = &self.output else {
             return self.wait(stream);
         };

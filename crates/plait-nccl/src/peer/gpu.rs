@@ -122,7 +122,7 @@ trait Backend: Send + Sync {
     }
     fn copy(&self, target: u64, input: u64, bytes: usize, stream: u64) -> Result<(), BackendError>;
     fn wait(&self, stream: u64) -> Result<(), BackendError>;
-    fn finish_output(&self, stream: u64) -> Result<(), BackendError> {
+    fn finish_output(&self, stream: u64, _defer: bool) -> Result<(), BackendError> {
         self.wait(stream)
     }
     fn drain_output(&self) -> Result<(), BackendError> {
@@ -342,6 +342,53 @@ impl Lane {
         self.backend.wait(buffers.stream)
     }
 
+    pub(super) fn early_gather(&self) -> bool {
+        self.replay.as_ref().is_some_and(cuda::Replay::early_gather)
+    }
+
+    pub(super) fn publish_gather(
+        &self,
+        bank: usize,
+        generation: u64,
+        buffers: Buffers,
+    ) -> Result<(), BackendError> {
+        self.backend.copy(
+            self.address(self.slot, bank, 0),
+            buffers.input,
+            buffers.bytes,
+            buffers.stream,
+        )?;
+        self.replay
+            .as_ref()
+            .expect("early gather lane")
+            .signal_gather(bank, generation, buffers.stream)
+    }
+
+    pub(super) fn enqueue_gather(
+        &self,
+        bank: usize,
+        generation: u64,
+        buffers: Buffers,
+    ) -> Result<(), BackendError> {
+        let mut inputs = [0; MAX_PEERS];
+        let inputs = &mut inputs[..self.regions.len()];
+        for (peer, input) in inputs.iter_mut().enumerate() {
+            *input = self.address(peer, bank, 0);
+        }
+        self.replay
+            .as_ref()
+            .expect("early gather lane")
+            .enqueue_gather(bank, generation, inputs, buffers)?;
+        if buffers.wait_for_output {
+            return self.wait(buffers.stream);
+        }
+        self.backend.finish_output(buffers.stream, true)
+    }
+
+    pub(super) fn wait(&self, stream: u64) -> Result<(), BackendError> {
+        self.backend.wait(stream)
+    }
+
     fn address(&self, peer: usize, bank: usize, byte_offset: usize) -> u64 {
         self.regions[peer].address() + (bank * self.bank_bytes + byte_offset) as u64
     }
@@ -473,21 +520,27 @@ impl Lane {
         if buffers.wait_for_output {
             self.backend.wait(buffers.stream)
         } else {
-            self.backend.finish_output(buffers.stream)
+            self.backend.finish_output(buffers.stream, false)
         }
     }
 
     pub(super) fn drain_output(&self) -> Result<(), BackendError> {
-        self.backend.drain_output()
+        self.backend.drain_output()?;
+        self.check_replay_failure()
     }
 
     pub(super) fn poll_output(&self) -> Result<(), BackendError> {
+        self.check_replay_failure()?;
+        self.backend.poll_output()
+    }
+
+    fn check_replay_failure(&self) -> Result<(), BackendError> {
         if self.replay.as_ref().is_some_and(cuda::Replay::failed) {
             return Err(BackendError::Operation(
-                "CUDA replay collective did not complete".into(),
+                "CUDA device collective did not complete".into(),
             ));
         }
-        self.backend.poll_output()
+        Ok(())
     }
 }
 

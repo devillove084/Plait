@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use cudarc::driver::{CudaContext, DriverError, sys};
 use plait_collective::ipc::{
-    PEER_REPLAY_CONTROL_BYTES, PEER_REPLAY_MAX_BYTES, PeerReplayLaunch, PeerSumKernel, PeerSumType,
+    PEER_REPLAY_CONTROL_BYTES, PEER_REPLAY_MAX_BYTES, PeerGatherLaunch, PeerReplayLaunch,
+    PeerSumKernel, PeerSumType,
 };
 
 use super::{Buffers, MAX_PEERS, Mapping, check, device_error};
@@ -15,6 +16,9 @@ use crate::BackendError;
 
 pub(in crate::peer::gpu) const WINDOW_BYTES: usize =
     PEER_REPLAY_CONTROL_BYTES + 2 * PEER_REPLAY_MAX_BYTES;
+
+// The replay CTA descriptors occupy the start of the control page.
+const GATHER_SIGNALS_OFFSET: usize = PEER_REPLAY_CONTROL_BYTES - 128;
 
 struct StatusPage {
     context: Arc<CudaContext>,
@@ -117,6 +121,7 @@ pub(in crate::peer::gpu) struct Replay {
     world: usize,
     slot: i32,
     timeout_ns: u64,
+    early_gather: bool,
 }
 
 // SAFETY: the CUDA user object is retained by graph handles independently
@@ -133,6 +138,7 @@ impl Replay {
         slot: usize,
         legacy_bytes: usize,
         timeout: Duration,
+        early_gather: bool,
     ) -> io::Result<Self> {
         start_reclaimer()?;
         let mut addresses = [0; MAX_PEERS];
@@ -168,6 +174,7 @@ impl Replay {
             world,
             slot: slot as i32,
             timeout_ns: timeout.as_nanos().min(u128::from(u64::MAX)) as u64,
+            early_gather,
         })
     }
 
@@ -238,6 +245,60 @@ impl Replay {
 
     pub(in crate::peer::gpu) fn cancel(&self) {
         self.resources.status.cancel();
+    }
+
+    pub(in crate::peer::gpu) fn early_gather(&self) -> bool {
+        self.early_gather
+    }
+
+    fn gather_signal(&self, peer: usize, bank: usize) -> u64 {
+        self.addresses[peer] + (GATHER_SIGNALS_OFFSET + bank * 64) as u64
+    }
+
+    pub(in crate::peer::gpu) fn signal_gather(
+        &self,
+        bank: usize,
+        generation: u64,
+        stream: u64,
+    ) -> Result<(), BackendError> {
+        // SAFETY: the lane owns this local signal and drains the producer
+        // stream on failure. The input copy is already queued on it.
+        unsafe {
+            self.resources.kernel.signal_gather(
+                self.gather_signal(self.slot as usize, bank),
+                generation,
+                stream as sys::CUstream,
+            )
+        }
+        .map_err(|DriverError(error)| device_error("publish CUDA gather input", error))
+    }
+
+    pub(in crate::peer::gpu) fn enqueue_gather(
+        &self,
+        bank: usize,
+        generation: u64,
+        inputs: &[u64],
+        buffers: Buffers,
+    ) -> Result<(), BackendError> {
+        let mut signals = [0; MAX_PEERS];
+        for (peer, signal) in signals[..self.world].iter_mut().enumerate() {
+            *signal = self.gather_signal(peer, bank);
+        }
+        // SAFETY: the lane and completion fence hold the mappings and
+        // status page until the queued kernel exits.
+        unsafe {
+            self.resources.kernel.launch_gather(PeerGatherLaunch {
+                inputs,
+                signals: &signals[..self.world],
+                output: buffers.output,
+                bytes: buffers.bytes as u32,
+                generation,
+                status: self.resources.status.device,
+                timeout_ns: self.timeout_ns,
+                stream: buffers.stream as sys::CUstream,
+            })
+        }
+        .map_err(|DriverError(error)| device_error("enqueue CUDA gather reads", error))
     }
 
     pub(in crate::peer::gpu) fn failed(&self) -> bool {

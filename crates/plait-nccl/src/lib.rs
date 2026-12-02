@@ -711,7 +711,7 @@ fn synchronize_stream(comm: &Comm, stream: *mut std::ffi::c_void) -> Result<(), 
 
 fn execute_peer_collective(
     comm: &Comm,
-    group: &PeerGroup,
+    group: &Arc<PeerGroup>,
     op: Collective,
     send: *const std::ffi::c_void,
     recv: *mut std::ffi::c_void,

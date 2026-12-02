@@ -606,6 +606,26 @@ fn local_wait_detects_a_dead_socket_without_an_abort_publication() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn early_input_watcher_cancels_a_group_without_a_host_collective_wait() {
+    let groups = local_groups(2, |_| usize::MAX);
+    let survivor = &groups[0];
+    local::watch_early_input(survivor).unwrap();
+    groups[1]
+        .link(0)
+        .collective
+        .shutdown(Shutdown::Both)
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !survivor.failed.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(survivor.live().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn different_device_bank_sizes_are_rejected_during_group_setup() {
     let (mut listeners, members) = listeners(2);
     let mut right = listeners.pop().unwrap();
