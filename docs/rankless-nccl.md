@@ -2769,6 +2769,13 @@ have finished reading it. Graph executable references retain the peer
 mappings through replay. Retire the graph with its group version and
 capture a new graph for the successor.
 
+The CUDA VMM FP16 and BF16 SUM kernels accumulate in FP32 in slot
+order and round once when writing the output. Validate kernel results
+against a slot-ordered FP32 sum cast to the output type. A separate
+precision control can use FP32 operands in the reference library and
+cast its result back to the output type. Use that library's default
+low-precision path for the deployment comparison.
+
 Use `ncclCommGetAsyncError` after device completion to check the
 communicator before publishing graph output. Stream completion can also
 mean that the kernel stopped on a peer timeout or cancellation. A
