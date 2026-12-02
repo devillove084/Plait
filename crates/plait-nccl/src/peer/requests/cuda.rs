@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError, sys};
@@ -11,11 +11,13 @@ use super::Reservation;
 use crate::backend::CudaRuntime;
 use crate::{BackendError, Collective, PeerGroup, peer::DeviceBuffers, profile::Phases};
 
+mod snapshot;
+pub(crate) use snapshot::{Snapshot, SnapshotPool};
+
 pub(crate) struct Streams {
     context: Arc<CudaContext>,
     work: Arc<CudaStream>,
     cleanup: Arc<CudaStream>,
-    readback: Mutex<Option<Arc<CudaStream>>>,
 }
 
 impl Streams {
@@ -36,21 +38,7 @@ impl Streams {
             context,
             work,
             cleanup,
-            readback: Mutex::new(None),
         }))
-    }
-
-    fn readback_stream(&self) -> Result<Arc<CudaStream>, BackendError> {
-        let mut stream = self.readback.lock().unwrap();
-        if let Some(stream) = &*stream {
-            return Ok(stream.clone());
-        }
-        let created = self
-            .context
-            .new_stream()
-            .map_err(|error| operation("create snapshot readback stream", error))?;
-        *stream = Some(created.clone());
-        Ok(created)
     }
 }
 
@@ -113,7 +101,7 @@ impl Staged {
         dtype: PeerSumType,
         phases: &mut Phases,
     ) -> io::Result<()> {
-        self.wait_for_producer(group, &group.links)?;
+        wait_for_producer(&self.streams.context, &self.ready, group, &group.links)?;
         let work = &self.streams.work;
         work.wait(&self.ready)
             .map_err(|error| device_failure(group, operation("order collective input", error)))?;
@@ -132,66 +120,6 @@ impl Staged {
             &runtime,
             phases,
         )
-    }
-
-    pub(in crate::peer) fn readback(&self, group: &PeerGroup, peer: usize) -> io::Result<Vec<u8>> {
-        self.wait_for_producer(group, std::slice::from_ref(&group.links[peer]))?;
-        let mut bytes = vec![0; self.bytes];
-        let stream = self
-            .streams
-            .readback_stream()
-            .map_err(|error| device_failure(group, error))?;
-        let stream = stream.cu_stream();
-        check("read CUDA send snapshot", unsafe {
-            sys::cuMemcpyDtoHAsync_v2(bytes.as_mut_ptr().cast(), self.pointer, bytes.len(), stream)
-        })
-        .map_err(|error| device_failure(group, error))?;
-        check("complete CUDA send readback", unsafe {
-            sys::cuStreamSynchronize(stream)
-        })
-        .map_err(|error| device_failure(group, error))?;
-        group.live()?;
-        Ok(bytes)
-    }
-
-    fn wait_for_producer(&self, group: &PeerGroup, connections: &[Option<Link>]) -> io::Result<()> {
-        self.streams
-            .context
-            .bind_to_thread()
-            .map_err(|error| device_failure(group, operation("bind request context", error)))?;
-        let start = Instant::now();
-        loop {
-            group.live()?;
-            let status = unsafe { sys::cuEventQuery(self.ready.cu_event()) };
-            match status {
-                sys::CUresult::CUDA_SUCCESS => return Ok(()),
-                sys::CUresult::CUDA_ERROR_NOT_READY => {}
-                status => {
-                    return Err(device_failure(
-                        group,
-                        operation("poll collective input", DriverError(status)),
-                    ));
-                }
-            }
-            let elapsed = start.elapsed();
-            if elapsed < Duration::from_micros(8).min(group.timeout) {
-                std::hint::spin_loop();
-                continue;
-            }
-            if let Err(error) = super::super::local::check_peer_connections(connections) {
-                group.fail(plait_core::group::GroupFault::Transport);
-                return Err(error);
-            }
-            let left = group.timeout.saturating_sub(elapsed);
-            if left.is_zero() {
-                group.fail(plait_core::group::GroupFault::Device);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "CUDA request producer did not complete",
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(100).min(left));
-        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -233,6 +161,50 @@ impl Staged {
             );
         }
         recorded
+    }
+}
+
+fn wait_for_producer(
+    context: &CudaContext,
+    ready: &CudaEvent,
+    group: &PeerGroup,
+    connections: &[Option<Link>],
+) -> io::Result<()> {
+    context
+        .bind_to_thread()
+        .map_err(|error| device_failure(group, operation("bind request context", error)))?;
+    let start = Instant::now();
+    loop {
+        group.live()?;
+        let status = unsafe { sys::cuEventQuery(ready.cu_event()) };
+        match status {
+            sys::CUresult::CUDA_SUCCESS => return Ok(()),
+            sys::CUresult::CUDA_ERROR_NOT_READY => {}
+            status => {
+                return Err(device_failure(
+                    group,
+                    operation("poll CUDA producer", DriverError(status)),
+                ));
+            }
+        }
+        let elapsed = start.elapsed();
+        if elapsed < Duration::from_micros(8).min(group.timeout) {
+            std::hint::spin_loop();
+            continue;
+        }
+        if let Err(error) = super::super::local::check_peer_connections(connections) {
+            group.fail(plait_core::group::GroupFault::Transport);
+            return Err(error);
+        }
+        let left = group.timeout.saturating_sub(elapsed);
+        if left.is_zero() {
+            group.fail(plait_core::group::GroupFault::Device);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "CUDA request producer did not complete",
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(100).min(left));
     }
 }
 

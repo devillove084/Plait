@@ -520,6 +520,20 @@ impl Comm {
         device: usize,
         runtime: Box<dyn DeviceRuntime>,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("PLAIT_NCCL_CUDA_ASYNC_SEND").is_some_and(|value| value == "1")
+            && let Some(context) = runtime.cuda_context()
+        {
+            use peer::requests::cuda::SnapshotPool;
+
+            match SnapshotPool::new(context, group.requests.staging_limit()) {
+                Ok(Some(pool)) => {
+                    let _ = group.cuda_send_snapshots.set(pool);
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("plait-nccl: prepare CUDA peer send snapshots: {error}"),
+            }
+        }
         Self {
             rank,
             world,
@@ -2549,8 +2563,10 @@ pub extern "C" fn ncclSend(
     };
     #[cfg(target_os = "linux")]
     if let Transport::Peers(group) = &comm.transport
-        && group.cuda_async_send
-        && (1..=256 * 1024).contains(&bytes)
+        && group
+            .cuda_send_snapshots
+            .get()
+            .is_some_and(|pool| pool.accepts(bytes))
     {
         match try_cuda_peer_send(
             comm,
@@ -2599,7 +2615,7 @@ fn try_cuda_peer_send(
     bytes: usize,
     stream: u64,
 ) -> Result<bool, NcclResult> {
-    use peer::requests::cuda::{Staged, stream_supported};
+    use peer::requests::cuda::stream_supported;
 
     check_comm_live(comm)?;
     let Some(context) = comm.runtime.cuda_context() else {
@@ -2612,11 +2628,16 @@ fn try_cuda_peer_send(
     let Some(mut admission) = group.requests.admit(bytes) else {
         return Ok(false);
     };
-    let Some(streams) = group.requests.cuda_streams(context).map_err(device_error)? else {
+    let pool = group
+        .cuda_send_snapshots
+        .get()
+        .expect("enabled CUDA snapshot pool");
+    let Some(staged) = pool
+        .stage(source, bytes, stream, admission.take_staging())
+        .map_err(device_error)?
+    else {
         return Ok(false);
     };
-    let staged = Staged::new(streams, source, bytes, stream, admission.take_staging())
-        .map_err(device_error)?;
     group
         .send_cuda(peer, dtype, staged, admission)
         .map_err(|error| set_error(format!("p2p send: {error}")))?;

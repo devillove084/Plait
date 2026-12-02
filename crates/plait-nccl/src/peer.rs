@@ -502,7 +502,7 @@ struct DirectMessage {
 enum DirectPayload {
     Host(Vec<u8>),
     #[cfg(target_os = "linux")]
-    Cuda(requests::cuda::Staged, requests::Admission),
+    Cuda(requests::cuda::Snapshot, requests::Admission),
 }
 
 #[derive(Clone, Copy)]
@@ -588,7 +588,7 @@ pub(crate) struct PeerGroup {
     #[cfg(target_os = "linux")]
     device_lane: Option<gpu::Lane>,
     #[cfg(target_os = "linux")]
-    pub(crate) cuda_async_send: bool,
+    pub(crate) cuda_send_snapshots: std::sync::OnceLock<Arc<requests::cuda::SnapshotPool>>,
     #[cfg(feature = "control")]
     grant_watch: std::sync::OnceLock<Arc<crate::control::GrantReporter>>,
 }
@@ -671,8 +671,7 @@ impl PeerGroup {
             #[cfg(target_os = "linux")]
             device_lane,
             #[cfg(target_os = "linux")]
-            cuda_async_send: std::env::var_os("PLAIT_NCCL_CUDA_ASYNC_SEND")
-                .is_some_and(|value| value == "1"),
+            cuda_send_snapshots: std::sync::OnceLock::new(),
             #[cfg(feature = "control")]
             grant_watch: std::sync::OnceLock::new(),
         }))
@@ -1412,7 +1411,7 @@ impl PeerGroup {
         self: &Arc<Self>,
         peer: usize,
         dtype: DataType,
-        input: requests::cuda::Staged,
+        input: requests::cuda::Snapshot,
         admission: requests::Admission,
     ) -> io::Result<()> {
         self.enqueue_direct(peer, dtype, DirectPayload::Cuda(input, admission))
@@ -1435,7 +1434,7 @@ impl PeerGroup {
             #[cfg(target_os = "linux")]
             let timeout = self.timeout;
             let group = Arc::downgrade(self);
-            let (send, recv) = sync_channel::<DirectMessage>(8);
+            let (send, recv) = sync_channel::<DirectMessage>(requests::QUEUE_DEPTH);
             // An NCCL caller can enqueue a send before posting its receive.
             // A per-link writer keeps the group thread free to post that receive.
             thread::Builder::new()

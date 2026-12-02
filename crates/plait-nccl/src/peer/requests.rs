@@ -147,6 +147,11 @@ impl Dispatcher {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn staging_limit(&self) -> usize {
+        self.staging_limit
+    }
+
     pub(super) fn reserve_buffer(&self, bytes: usize) -> Option<Reservation> {
         Reservation::try_new(&self.staged_bytes, bytes, self.staging_limit)
     }

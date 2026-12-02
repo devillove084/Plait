@@ -1219,18 +1219,21 @@ receive calls outside vendor graph capture.
 
 On a Linux CUDA producer, set `PLAIT_NCCL_CUDA_ASYNC_SEND=1` before
 connecting a peer group to queue small ungrouped `ncclSend` operations
-on the caller's stream. Keep the source allocation live through the
-stream-ordered staging copy. The next graph replay on that stream can
-reuse the source after the copy. The writer waits for the copy event,
-reads its device snapshot into host memory on a separate nonblocking
-stream, and sends it in the same FIFO as blocking messages. The caller
-can use the CUDA default stream outside capture. Query
+on the caller's stream. Group setup reserves up to eight device snapshot
+slots of at most 256 KiB each and creates a completion event for each slot.
+Keep the source allocation live through the stream-ordered snapshot copy.
+The next graph replay on that stream can reuse the source after the copy.
+The writer waits for the event, reads the snapshot into host memory on a
+separate nonblocking stream and returns the slot after readback. It sends
+the host copy in the same FIFO as blocking messages. Use the caller's
+default or explicit CUDA stream outside capture. Query
 `ncclCommGetAsyncError` to check for later device or transport failures.
 
-The staged path accepts up to 256 KiB per send and uses the communicator's
-existing staging budget and request depth. Larger sends or sends without
-staging credit use the blocking path. Retire the graph and its pending
-device work with the communicator's group version.
+The staging budget caps both slot size and count. Larger sends and sends
+without staging credit or an available slot follow the blocking path.
+Cancellation retires a pending slot after its producer reaches the copy
+event. Retire the graph and its pending device work with the communicator's
+group version.
 
 ### Start a committed group on several hosts
 
