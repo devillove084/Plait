@@ -19,6 +19,7 @@ NoPending == LastSequence + 1
 BankIds == 0..(Banks - 1)
 Bank(seq) == seq % Banks
 Sharded(seq) == seq >= 2
+NeverShard(seq) == FALSE
 EarlyInput(seq) == PublishBeforeReady /\ ~Sharded(seq)
 Offer(worker, seq) == IF seq = 1 /\ worker = HostWorker THEN "TCP" ELSE "CUDA"
 PlannedRoute(seq) == IF seq = 1 THEN "TCP" ELSE "CUDA"

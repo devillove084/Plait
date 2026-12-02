@@ -1,4 +1,4 @@
-//! Version-scoped POSIX VMM transport for same-host collectives.
+//! Version-scoped device VMM transport for same-host collectives.
 
 use std::io;
 use std::ops::Range;
@@ -58,6 +58,7 @@ const TOKEN_BYTES: usize = 16;
 const MODE_OFFSET: usize = 2 * TOKEN_BYTES;
 const OFFER_BYTES: usize = MODE_OFFSET + 1;
 
+mod ascend;
 mod cuda;
 mod ppu;
 
@@ -65,15 +66,7 @@ mod ppu;
 pub(super) enum Device {
     Cuda(usize, Arc<CudaContext>),
     Ppu(usize),
-}
-
-impl Device {
-    fn open(self) -> io::Result<Box<dyn Backend>> {
-        match self {
-            Self::Cuda(device, context) => Ok(Box::new(cuda::Cuda::new(device, context)?)),
-            Self::Ppu(device) => Ok(Box::new(ppu::Ppu::new(device)?)),
-        }
-    }
+    Ascend(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +77,7 @@ pub(super) enum Mode {
     // Mode 3 partitioned replay slots into sixteen blocks. The new layout
     // has four blocks, so the two versions cannot share a replay window.
     CudaReadOnlyReplay = 4,
+    AscendReadWrite = 5,
 }
 
 impl Mode {
@@ -91,6 +85,7 @@ impl Mode {
         match self {
             Self::CudaReadOnly | Self::CudaReadOnlyReplay => "CUDA VMM",
             Self::PpuReadWrite => "PPU VMM (read/write)",
+            Self::AscendReadWrite => "Ascend VMM (read/write)",
         }
     }
 
@@ -109,8 +104,16 @@ trait Mapping: Send + Sync {
 
 trait Backend: Send + Sync {
     fn mode(&self) -> Mode;
-    fn allocate(&self, bytes: usize) -> io::Result<(Box<dyn Mapping>, OwnedFd)>;
-    fn import(&self, fd: OwnedFd, bytes: usize) -> io::Result<Box<dyn Mapping>>;
+    fn allocate(&self, _bytes: usize) -> io::Result<(Box<dyn Mapping>, OwnedFd)> {
+        Err(io::Error::other(
+            "device backend does not export POSIX handles",
+        ))
+    }
+    fn import(&self, _fd: OwnedFd, _bytes: usize) -> io::Result<Box<dyn Mapping>> {
+        Err(io::Error::other(
+            "device backend does not import POSIX handles",
+        ))
+    }
     fn init_replay(
         &self,
         _regions: Arc<[Box<dyn Mapping>]>,
@@ -164,7 +167,12 @@ pub(crate) struct Buffers {
     pub(crate) wait_for_output: bool,
 }
 
-struct Offer {
+enum Offer {
+    Posix(PosixOffer),
+    Ascend(ascend::Offer),
+}
+
+struct PosixOffer {
     address: [u8; TOKEN_BYTES],
     token: [u8; TOKEN_BYTES],
     socket: UnixDatagram,
@@ -175,27 +183,45 @@ struct Offer {
 
 impl Offer {
     fn new(device: Device, timeout: Duration, region_bytes: usize) -> io::Result<Self> {
+        let backend: Box<dyn Backend> = match device {
+            Device::Cuda(device, context) => Box::new(cuda::Cuda::new(device, context)?),
+            Device::Ppu(device) => Box::new(ppu::Ppu::new(device)?),
+            Device::Ascend(device) => {
+                return Ok(Self::Ascend(ascend::Offer::new(device, region_bytes)?));
+            }
+        };
         let address = *NodeId::random().as_bytes();
         let token = *NodeId::random().as_bytes();
         let socket = UnixDatagram::bind_addr(&socket_address(&address)?)?;
         socket.set_read_timeout(Some(timeout))?;
-        let backend = device.open()?;
         let (region, handle) = backend.allocate(backend.mode().allocation_bytes(region_bytes))?;
-        Ok(Self {
+        Ok(Self::Posix(PosixOffer {
             address,
             token,
             socket,
             handle,
             region,
             backend,
-        })
+        }))
+    }
+
+    fn mode(&self) -> Mode {
+        match self {
+            Self::Posix(offer) => offer.backend.mode(),
+            Self::Ascend(_) => Mode::AscendReadWrite,
+        }
     }
 
     fn encoded(&self) -> [u8; OFFER_BYTES] {
         let mut encoded = [0; OFFER_BYTES];
-        encoded[..TOKEN_BYTES].copy_from_slice(&self.address);
-        encoded[TOKEN_BYTES..MODE_OFFSET].copy_from_slice(&self.token);
-        encoded[MODE_OFFSET] = self.backend.mode() as u8;
+        match self {
+            Self::Posix(offer) => {
+                encoded[..TOKEN_BYTES].copy_from_slice(&offer.address);
+                encoded[TOKEN_BYTES..MODE_OFFSET].copy_from_slice(&offer.token);
+            }
+            Self::Ascend(offer) => offer.encode_identity(&mut encoded[..MODE_OFFSET]),
+        }
+        encoded[MODE_OFFSET] = self.mode() as u8;
         encoded
     }
 }
@@ -214,13 +240,15 @@ impl Lane {
         // The authenticated group selects one handle format and access mode
         // before any descriptors are transferred outside its TCP links.
         let local_timeout = timeout.min(Duration::from_millis(500));
-        let own = device.and_then(|device| {
-            try_local_setup(
-                slot,
-                "device offer",
-                Offer::new(device, local_timeout, 2 * bank_bytes),
-            )
-        });
+        let own = device
+            .filter(|device| !matches!(device, Device::Ascend(_)) || links.len() == 2)
+            .and_then(|device| {
+                try_local_setup(
+                    slot,
+                    "device offer",
+                    Offer::new(device, local_timeout, 2 * bank_bytes),
+                )
+            });
         let offers = local::exchange(
             links,
             &own.as_ref().map_or([0; OFFER_BYTES], Offer::encoded),
@@ -230,7 +258,7 @@ impl Lane {
         let Some(own) = own else {
             return Ok(None);
         };
-        let mode = own.backend.mode() as u8;
+        let mode = own.mode() as u8;
         if offers
             .iter()
             .enumerate()
@@ -238,11 +266,13 @@ impl Lane {
         {
             return Ok(None);
         }
-        let lane = try_local_setup(
-            slot,
-            "device handle exchange",
-            Self::open(slot, own, &offers, local_timeout, bank_bytes, timeout),
-        );
+        let lane = match own {
+            Offer::Posix(offer) => {
+                Self::open_posix(slot, offer, &offers, local_timeout, bank_bytes, timeout)
+            }
+            Offer::Ascend(offer) => offer.open(slot, links, &offers[1 - slot], bank_bytes, timeout),
+        };
+        let lane = try_local_setup(slot, "device handle exchange", lane);
         let confirmations = local::exchange(
             links,
             &[u8::from(lane.is_some())],
@@ -259,9 +289,9 @@ impl Lane {
         Ok(lane)
     }
 
-    fn open(
+    fn open_posix(
         slot: usize,
-        own: Offer,
+        own: PosixOffer,
         offers: &[[u8; OFFER_BYTES]],
         timeout: Duration,
         bank_bytes: usize,
@@ -324,6 +354,10 @@ impl Lane {
 
     pub(super) fn mode(&self) -> Mode {
         self.backend.mode()
+    }
+
+    pub(super) fn reduce_sharded(&self, bytes: usize) -> bool {
+        bytes > REPLICATED_BYTES && !matches!(self.mode(), Mode::AscendReadWrite)
     }
 
     pub(super) fn capture_replay(
@@ -491,7 +525,7 @@ impl Lane {
         // copy-engine traffic across all peers rather than one source at a time.
         let first = match self.mode() {
             Mode::CudaReadOnly | Mode::CudaReadOnlyReplay => (self.slot + 1) % shards.len(),
-            Mode::PpuReadWrite => 0,
+            Mode::PpuReadWrite | Mode::AscendReadWrite => 0,
         };
         let mut attempted_copy = false;
         let copied =

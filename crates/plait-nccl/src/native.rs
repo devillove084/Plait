@@ -174,7 +174,7 @@ impl PlaitPeerRequest {
             #[cfg(target_os = "linux")]
             {
                 let Some(crate::peer::DeviceCollective::Sum(dtype)) =
-                    group.device_collective(op, input_bytes)
+                    group.device_collective(op, input_bytes, 0)
                 else {
                     return Err(PLAIT_PEER_UNSUPPORTED);
                 };

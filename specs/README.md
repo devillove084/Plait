@@ -31,6 +31,11 @@ arrival. A one-bank configuration or removal of the output-drain guard
 violates `ReadBankStaysAtSequence`. Skipping reduced-shard readiness
 violates `GatherReadsOnlyReducedSlices`.
 
+The [two-worker replicated case](PlaitPeerLocalBanksAscend.cfg) models the
+synchronous Ascend device route and a mixed device/host offer that selects
+TCP. TLC checked five sequences and exhausted 812 distinct states. With
+one bank, TLC finds a violation of `ReadBankStaysAtSequence`.
+
 The [early input publication configuration](PlaitPeerLocalBanksAsyncInput.cfg)
 models the optional CUDA AllGather path. A worker may publish its collective
 descriptor while its GPU copy is queued. Device reads wait for every

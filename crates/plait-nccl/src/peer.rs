@@ -254,6 +254,11 @@ impl Listener {
                     _runtime
                         .has_native_hggc_context()
                         .then_some(gpu::Device::Ppu(_device))
+                })
+                .or_else(|| {
+                    (_runtime.has_native_acl_context()
+                        && std::env::var_os("PLAIT_ASCEND_PEER_LIBRARY").is_some())
+                    .then_some(gpu::Device::Ascend(_device))
                 });
         }
     }
@@ -1187,12 +1192,20 @@ impl PeerGroup {
         &self,
         collective: Collective,
         bytes: usize,
+        output: u64,
     ) -> Option<DeviceCollective> {
         use DataType::{Bfloat16, Float16, Float32};
         use plait_collective::ipc::PeerSumType;
         let lane = self.device_lane.as_ref()?;
         if !lane.supports(bytes) {
             return None;
+        }
+        if matches!(lane.mode(), gpu::Mode::AscendReadWrite) {
+            return (matches!(collective, Collective::AllReduce(Bfloat16, ReduceOp::Sum))
+                && bytes % 32 == 0
+                && output != 0
+                && output % 32 == 0)
+                .then_some(DeviceCollective::Sum(PeerSumType::Bfloat16));
         }
         match collective {
             Collective::AllReduce(Float32, ReduceOp::Sum) => {
@@ -1328,7 +1341,7 @@ impl PeerGroup {
                             }
                         };
                         let width = scalar.bytes();
-                        if bytes <= gpu::REPLICATED_BYTES {
+                        if !lane.reduce_sharded(bytes) {
                             let count = (bytes / width) as i32;
                             phases
                                 .fold

@@ -736,7 +736,7 @@ fn execute_peer_collective(
             stream: stream as u64,
             wait_for_output: false,
         };
-        let device_op = group.device_collective(op, bytes);
+        let device_op = group.device_collective(op, bytes, buffers.output);
         match group.capture_replay(device_op, buffers) {
             Ok(true) => return NCCL_SUCCESS,
             Ok(false) => {}

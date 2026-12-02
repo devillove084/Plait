@@ -84,6 +84,18 @@ apply the stream ordering requirement both when submitting an input and when
 delivering the result to an output buffer. The vLLM fork handles this when
 converting a `torch_npu` stream to a native handle.
 
+### Enable Ascend device AllReduce
+
+Build `kernels/ascend` with the target's CANN toolkit and
+`-DPLAIT_ASCEND_PEER_SUM=ON`. Set `PLAIT_ASCEND_PEER_LIBRARY` to the built
+`libplait-ascend-peer.so` and `PLAIT_NCCL_LOCAL_IPC=1` before starting both
+workers. The device lane serves eager two-process groups on separate cards
+of the same host. It uses the device path for BF16 Sum AllReduce with a
+32-byte-aligned output and a payload size divisible by 32 bytes. Set
+`PLAIT_NCCL_LOCAL_IPC_BYTES` on both members to size the payload bank, which
+defaults to 256 KiB. The group uses its host path for other operations or
+when device negotiation falls back.
+
 ### Reuse host-staged request inputs
 
 Set `PLAIT_NCCL_REUSE_HOST_INPUT=1` before creating a communicator to reuse

@@ -55,6 +55,10 @@ pub trait DeviceRuntime: Send + Sync {
         false
     }
 
+    fn has_native_acl_context(&self) -> bool {
+        false
+    }
+
     fn copy_host_to_device_async(
         &self,
         target: u64,
@@ -218,7 +222,7 @@ pub struct HuaweiRuntime {
     device: i32,
 }
 
-fn acl_execution_status(operation: &str, status: i32) -> Result<(), BackendError> {
+pub(crate) fn acl_execution_status(operation: &str, status: i32) -> Result<(), BackendError> {
     const ACL_ERROR_RT_HBM_MULTI_BIT_ECC_ERROR: i32 = 507054;
     match status {
         0 => Ok(()),
@@ -301,6 +305,10 @@ impl HuaweiRuntime {
 }
 
 impl DeviceRuntime for HuaweiRuntime {
+    fn has_native_acl_context(&self) -> bool {
+        true
+    }
+
     fn synchronize_stream(&self, stream: u64) -> Result<(), BackendError> {
         self.bind()?;
         let status = unsafe {
