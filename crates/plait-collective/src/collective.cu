@@ -485,12 +485,36 @@ extern "C" __global__ void plait_peer_gather_wait(
     }
 }
 
-__device__ __forceinline__ uint4 replay_bf16_pack(PlaitPeerInputs regions, int peers, int offset, int pack)
+__device__ __forceinline__ unsigned int replay_bf16_word(const unsigned int* source, int valid)
+{
+    if (valid >= 2)
+        return __ldcg(source);
+    if (valid == 1)
+        return __ldcg(reinterpret_cast<const unsigned short*>(source));
+    return 0;
+}
+
+__device__ __forceinline__ uint4 replay_bf16_load(const uint4* source, int valid)
+{
+    if (valid == 8)
+        return __ldcg(source);
+
+    // A sender publishes only valid lanes of the last pack. Read just that
+    // prefix so a peer can use the same replay window layout across builds.
+    auto words = reinterpret_cast<const unsigned int*>(source);
+    return make_uint4(replay_bf16_word(words, valid),
+                      replay_bf16_word(words + 1, valid - 2),
+                      replay_bf16_word(words + 2, valid - 4),
+                      replay_bf16_word(words + 3, valid - 6));
+}
+
+__device__ __forceinline__ uint4 replay_bf16_pack(
+    PlaitPeerInputs regions, int peers, int offset, int pack, int valid = 8)
 {
     float sums[8] = {};
     for (int peer = 0; peer < peers; ++peer) {
         auto base = static_cast<const char*>(regions.ptrs[peer]) + offset;
-        const uint4 values = __ldcg(reinterpret_cast<const uint4*>(base) + pack);
+        const uint4 values = replay_bf16_load(reinterpret_cast<const uint4*>(base) + pack, valid);
         const unsigned int words[4] = {values.x, values.y, values.z, values.w};
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -624,6 +648,18 @@ __device__ void plait_peer_replay(
                     plait_sum_bf16_pair(a.y, b.y, c.y, d.y),
                     plait_sum_bf16_pair(a.z, b.z, c.z, d.z),
                     plait_sum_bf16_pair(a.w, b.w, c.w, d.w));
+            }
+        } else if (type == 2) {
+            // The staged inputs are aligned even when the output is a view.
+            // Sum packs before writing the valid lanes to the output.
+            const int valid = min(elements - begin, elements_per_pack);
+            const uint4 value = replay_bf16_pack(regions, peers, offset, pack, valid);
+            const unsigned int words[] = {value.x, value.y, value.z, value.w};
+            auto target = reinterpret_cast<__nv_bfloat16*>(output) + begin;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (i < valid)
+                    target[i] = __ushort_as_bfloat16(words[i / 2] >> ((i % 2) * 16));
             }
         } else {
             for (int i = begin; i < min(elements, begin + elements_per_pack); ++i) {
