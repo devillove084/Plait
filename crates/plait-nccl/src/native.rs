@@ -154,9 +154,11 @@ impl PlaitPeerRequest {
         let input = if device {
             #[cfg(target_os = "linux")]
             {
-                let dtype = group
-                    .device_sum(op, input_bytes)
-                    .ok_or(PLAIT_PEER_UNSUPPORTED)?;
+                let Some(crate::peer::DeviceCollective::Sum(dtype)) =
+                    group.device_collective(op, input_bytes)
+                else {
+                    return Err(PLAIT_PEER_UNSUPPORTED);
+                };
                 let context = comm.runtime.cuda_context().ok_or(PLAIT_PEER_UNSUPPORTED)?;
                 validate_request_stream(comm, &context, stream)?;
                 let streams = group

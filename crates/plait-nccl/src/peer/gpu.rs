@@ -1,4 +1,4 @@
-//! Version-scoped POSIX VMM transport for same-host AllReduce.
+//! Version-scoped POSIX VMM transport for same-host collectives.
 
 use std::io;
 use std::ops::Range;
@@ -354,6 +354,26 @@ impl Lane {
         buffers: Buffers,
     ) -> Result<(), BackendError> {
         self.reduce(bank, dtype, count, 0, buffers, None)?;
+        self.finish_output(buffers)
+    }
+
+    pub(super) fn all_gather(&self, bank: usize, buffers: Buffers) -> Result<(), BackendError> {
+        let peers = self.regions.len();
+        // Arrival already confirmed that every input copy has completed.
+        // Rotate the first read across lanes, keeping output in slot order.
+        for step in 1..=peers {
+            let peer = (self.slot + step) % peers;
+            if let Err(error) = self.backend.copy(
+                buffers.output + (peer * buffers.bytes) as u64,
+                self.address(peer, bank, 0),
+                buffers.bytes,
+                buffers.stream,
+            ) {
+                // Earlier reads must complete before the group can retire.
+                let _ = self.backend.wait(buffers.stream);
+                return Err(error);
+            }
+        }
         self.finish_output(buffers)
     }
 

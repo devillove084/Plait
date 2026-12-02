@@ -22,6 +22,15 @@ with TLC 2.19. Each run exhausted its queue with zero violations.
 | [Async reduction with a stalled producer](PlaitAsyncReductionStalled.cfg) | 1,937 | An independent operation eventually completes under the configuration's fairness conditions. |
 | [Ordered publication](PlaitOrderedPublication.cfg) | 70,968 | Replicas and durable recovery preserve the applied prefix. Retries return stable receipts. |
 
+The [local VMM banks model](PlaitPeerLocalBanks.cfg) ran separately with
+TLC 2.19 and exhausted 44,476 distinct states. It covers direct device
+reads such as AllGather, sharded AllReduce, and a round that falls back
+to TCP. A worker may stage its next input while its previous device
+output is pending. It waits for those reads to finish before advertising
+arrival. A one-bank configuration or removal of the output-drain guard
+violates `ReadBankStaysAtSequence`. Skipping reduced-shard readiness
+violates `GatherReadsOnlyReducedSlices`.
+
 Removing either `CheckPulse` or `CheckGroups` from the host-expiry guard
 produces a counterexample to `ExpiryUsesCurrentEvidence`. One trace commits a
 stale expiry after a renewal. The other commits expiry after the live

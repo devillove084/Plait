@@ -2749,14 +2749,21 @@ can be posted before either receive. The caller's stream is synchronized
 before device input is read. The blocking NCCL-compatible calls return after
 the host exchange and output copy.
 
+On a local CUDA VMM group, `ncclAllGather` places each input directly in
+its slot in every worker's device output. It supports the NCCL in-place
+layout, where the input points to the caller's slot within the output.
+Set `PLAIT_NCCL_LOCAL_IPC_BYTES` to cover the largest input per worker.
+Inputs above this limit use the existing host transport. The VMM
+AllGather runs outside CUDA Graph capture.
+
 Set `PLAIT_NCCL_CUDA_DEFER_OUTPUT=1` before creating a CUDA peer
-communicator to let its local VMM AllReduce return after recording the
-result on the caller's stream. Read the result on that stream or wait for
-it before reading on another stream. A call on a different stream can
-stage its input into the other bank while the previous call finishes
-reading. The communicator drains the earlier result before advertising
-its next arrival to peers or unmapping the banks. This mode applies when
-the CUDA event can be created.
+communicator to let its local VMM AllReduce or AllGather return after
+recording the result on the caller's stream. Read the result on that
+stream or wait for it before reading on another stream. A call on a
+different stream can stage its input into the other bank while the
+previous call finishes reading. The communicator drains the earlier
+result before advertising its next arrival to peers or unmapping the
+banks. This mode applies when the CUDA event can be created.
 
 Set `PLAIT_NCCL_CUDA_COPY_REDUCE=1` before creating a CUDA peer
 communicator to stage remote inputs for sharded AllReduce. For a shard

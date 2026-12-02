@@ -109,7 +109,7 @@ impl Staged {
         group.execute_device_reserved(
             sequence,
             collective,
-            dtype,
+            crate::peer::DeviceCollective::Sum(dtype),
             DeviceBuffers {
                 input: self.pointer,
                 output: self.pointer,

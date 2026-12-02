@@ -27,6 +27,13 @@ mod frame;
 mod gpu;
 #[cfg(target_os = "linux")]
 pub(crate) use gpu::Buffers as DeviceBuffers;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum DeviceCollective {
+    Sum(plait_collective::ipc::PeerSumType),
+    AllGather,
+}
 #[cfg(target_os = "linux")]
 mod local;
 mod rankless;
@@ -1001,20 +1008,35 @@ impl PeerGroup {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn device_sum(
+    pub(crate) fn device_collective(
         &self,
         collective: Collective,
         bytes: usize,
-    ) -> Option<plait_collective::ipc::PeerSumType> {
+    ) -> Option<DeviceCollective> {
         use DataType::{Bfloat16, Float16, Float32};
         use plait_collective::ipc::PeerSumType;
-        if !self.device_lane.as_ref()?.supports(bytes) {
+        let lane = self.device_lane.as_ref()?;
+        if !lane.supports(bytes) {
             return None;
         }
         match collective {
-            Collective::AllReduce(Float32, ReduceOp::Sum) => Some(PeerSumType::Float32),
-            Collective::AllReduce(Float16, ReduceOp::Sum) => Some(PeerSumType::Float16),
-            Collective::AllReduce(Bfloat16, ReduceOp::Sum) => Some(PeerSumType::Bfloat16),
+            Collective::AllReduce(Float32, ReduceOp::Sum) => {
+                Some(DeviceCollective::Sum(PeerSumType::Float32))
+            }
+            Collective::AllReduce(Float16, ReduceOp::Sum) => {
+                Some(DeviceCollective::Sum(PeerSumType::Float16))
+            }
+            Collective::AllReduce(Bfloat16, ReduceOp::Sum) => {
+                Some(DeviceCollective::Sum(PeerSumType::Bfloat16))
+            }
+            Collective::AllGather(_)
+                if matches!(
+                    lane.mode(),
+                    gpu::Mode::CudaReadOnly | gpu::Mode::CudaReadOnlyReplay
+                ) =>
+            {
+                Some(DeviceCollective::AllGather)
+            }
             _ => None,
         }
     }
@@ -1022,9 +1044,13 @@ impl PeerGroup {
     #[cfg(target_os = "linux")]
     pub(crate) fn capture_replay(
         &self,
-        dtype: Option<plait_collective::ipc::PeerSumType>,
+        operation: Option<DeviceCollective>,
         buffers: DeviceBuffers,
     ) -> Result<bool, crate::BackendError> {
+        let dtype = match operation {
+            Some(DeviceCollective::Sum(dtype)) => Some(dtype),
+            _ => None,
+        };
         self.device_lane
             .as_ref()
             .map_or(Ok(false), |lane| lane.capture_replay(dtype, buffers))
@@ -1034,7 +1060,7 @@ impl PeerGroup {
     pub(crate) fn execute_device_timed(
         &self,
         collective: Collective,
-        dtype: plait_collective::ipc::PeerSumType,
+        operation: DeviceCollective,
         buffers: DeviceBuffers,
         runtime: &dyn crate::DeviceRuntime,
         phases: &mut crate::profile::Phases,
@@ -1042,7 +1068,7 @@ impl PeerGroup {
         self.execute_device_reserved(
             self.reserve(Ok)?,
             collective,
-            dtype,
+            operation,
             buffers,
             runtime,
             phases,
@@ -1054,7 +1080,7 @@ impl PeerGroup {
         &self,
         sequence: u64,
         collective: Collective,
-        dtype: plait_collective::ipc::PeerSumType,
+        operation: DeviceCollective,
         buffers: DeviceBuffers,
         runtime: &dyn crate::DeviceRuntime,
         phases: &mut crate::profile::Phases,
@@ -1088,6 +1114,16 @@ impl PeerGroup {
                     )?;
                     self.live()?;
                     if route == local::Route::Device {
+                        let dtype = match operation {
+                            DeviceCollective::Sum(dtype) => dtype,
+                            DeviceCollective::AllGather => {
+                                phases
+                                    .wire
+                                    .measure(|| lane.all_gather(bank, buffers))
+                                    .map_err(io::Error::other)?;
+                                return Ok(None);
+                            }
+                        };
                         let width = scalar.bytes();
                         if bytes <= gpu::REPLICATED_BYTES {
                             let count = (bytes / width) as i32;

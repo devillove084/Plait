@@ -9,10 +9,11 @@ ASSUME /\ HostWorker \in Workers
        /\ Banks \in Nat \ {0}
        /\ RequireReduced \in BOOLEAN
 
-VARIABLES sequence, phase, written, published, advertised, aborted, lost, wrongRoute, reduced
+VARIABLES sequence, phase, written, published, advertised, aborted, lost, wrongRoute, reduced, pending
 
-vars == <<sequence, phase, written, published, advertised, aborted, lost, wrongRoute, reduced>>
+vars == <<sequence, phase, written, published, advertised, aborted, lost, wrongRoute, reduced, pending>>
 Sequences == 0..LastSequence
+NoPending == LastSequence + 1
 BankIds == 0..(Banks - 1)
 Bank(seq) == seq % Banks
 Sharded(seq) == seq >= 2
@@ -26,6 +27,7 @@ Init ==
     /\ published = [p \in Workers |-> [b \in BankIds |-> 0]]
     /\ advertised = [p \in Workers |-> [b \in BankIds |-> "None"]]
     /\ reduced = [p \in Workers |-> [b \in BankIds |-> 0]]
+    /\ pending = [p \in Workers |-> NoPending]
     /\ aborted = FALSE
     /\ lost = {}
     /\ wrongRoute = FALSE
@@ -40,7 +42,7 @@ Stage(p) ==
        /\ written' = IF Offer(p, seq) = "CUDA"
                        THEN [written EXCEPT ![p][bank] = seq + 1]
                        ELSE written
-       /\ UNCHANGED <<sequence, published, advertised, aborted, lost, wrongRoute, reduced>>
+       /\ UNCHANGED <<sequence, published, advertised, aborted, lost, wrongRoute, reduced, pending>>
 
 \* Release publication follows completion of the device copy on that stream.
 Publish(p) ==
@@ -48,12 +50,13 @@ Publish(p) ==
         bank == Bank(seq)
     IN /\ ~aborted /\ p \notin lost
        /\ phase[p] = "Staging"
+       /\ pending[p] = NoPending
        /\ phase' = [phase EXCEPT ![p] = "Published"]
        /\ published' = [published EXCEPT ![p][bank] = seq + 1]
        /\ advertised' = [advertised EXCEPT ![p][bank] = Offer(p, seq)]
-       /\ UNCHANGED <<sequence, written, aborted, lost, wrongRoute, reduced>>
+       /\ UNCHANGED <<sequence, written, aborted, lost, wrongRoute, reduced, pending>>
 
-\* The implementation permits a native reduction only after every offer agrees.
+\* Every offer must agree before a worker reads peers' device banks.
 StartReduction(p) ==
     LET seq == sequence[p]
         bank == Bank(seq)
@@ -64,7 +67,7 @@ StartReduction(p) ==
        /\ \A q \in Workers : published[q][bank] >= seq + 1
        /\ phase' = [phase EXCEPT ![p] = route]
        /\ wrongRoute' = (wrongRoute \/ route # PlannedRoute(seq))
-       /\ UNCHANGED <<sequence, written, published, advertised, aborted, lost, reduced>>
+       /\ UNCHANGED <<sequence, written, published, advertised, aborted, lost, reduced, pending>>
 
 \* A worker reduces its shard in place on the shared bank. Other workers
 \* work on disjoint shard offsets, and the stream is synchronized first.
@@ -74,7 +77,7 @@ PublishReduced(p) ==
        /\ Sharded(seq) /\ phase[p] = "CUDA"
        /\ reduced' = [reduced EXCEPT ![p][Bank(seq)] = seq + 1]
        /\ phase' = [phase EXCEPT ![p] = "GatherWait"]
-       /\ UNCHANGED <<sequence, written, published, advertised, aborted, lost, wrongRoute>>
+       /\ UNCHANGED <<sequence, written, published, advertised, aborted, lost, wrongRoute, pending>>
 
 StartGather(p) ==
     LET seq == sequence[p]
@@ -82,32 +85,49 @@ StartGather(p) ==
        /\ phase[p] = "GatherWait"
        /\ RequireReduced => \A q \in Workers : reduced[q][Bank(seq)] >= seq + 1
        /\ phase' = [phase EXCEPT ![p] = "Gather"]
-       /\ UNCHANGED <<sequence, written, published, advertised, aborted, lost, wrongRoute, reduced>>
+       /\ UNCHANGED <<sequence, written, published, advertised, aborted, lost, wrongRoute, reduced, pending>>
+
+\* Replicated AllReduce and direct AllGather read the published input.
+DeviceOutput(p) == phase[p] = "Gather" \/ (phase[p] = "CUDA" /\ ~Sharded(sequence[p]))
 
 \* Completion includes stream synchronization, so only this step enables the
 \* next sequence for this participant. Current reads may finish after failure.
 Complete(p) ==
     /\ p \notin lost
-    /\ \/ phase[p] \in {"Gather", "TCP"}
-       \/ phase[p] = "CUDA" /\ ~Sharded(sequence[p])
+    /\ phase[p] = "TCP" \/ DeviceOutput(p)
+    /\ phase' = [phase EXCEPT ![p] = "Idle"]
+    /\ sequence' = [sequence EXCEPT ![p] = @ + 1]
+    /\ UNCHANGED <<written, published, advertised, aborted, lost, wrongRoute, reduced, pending>>
+
+\* Recording an event allows the next input to stage in the other bank.
+\* Advertise that input only after the previous peer reads have finished.
+DeferOutput(p) ==
+    /\ p \notin lost /\ DeviceOutput(p) /\ pending[p] = NoPending
+    /\ pending' = [pending EXCEPT ![p] = sequence[p]]
     /\ phase' = [phase EXCEPT ![p] = "Idle"]
     /\ sequence' = [sequence EXCEPT ![p] = @ + 1]
     /\ UNCHANGED <<written, published, advertised, aborted, lost, wrongRoute, reduced>>
+
+DrainOutput(p) ==
+    /\ p \notin lost /\ pending[p] # NoPending
+    /\ pending' = [pending EXCEPT ![p] = NoPending]
+    /\ UNCHANGED <<sequence, phase, written, published, advertised, aborted, lost, wrongRoute, reduced>>
 
 Lose(p) ==
     /\ ~aborted /\ lost = {}
     /\ lost' = {p}
     /\ phase' = [phase EXCEPT ![p] = "Stopped"]
-    /\ UNCHANGED <<sequence, written, published, advertised, aborted, wrongRoute, reduced>>
+    /\ UNCHANGED <<sequence, written, published, advertised, aborted, wrongRoute, reduced, pending>>
 
 ObserveLoss ==
     /\ ~aborted /\ lost # {}
     /\ aborted' = TRUE
-    /\ UNCHANGED <<sequence, phase, written, published, advertised, lost, wrongRoute, reduced>>
+    /\ UNCHANGED <<sequence, phase, written, published, advertised, lost, wrongRoute, reduced, pending>>
 
 Next ==
     \/ \E p \in Workers : Stage(p) \/ Publish(p) \/ StartReduction(p)
-                          \/ PublishReduced(p) \/ StartGather(p) \/ Complete(p) \/ Lose(p)
+                          \/ PublishReduced(p) \/ StartGather(p) \/ Complete(p)
+                          \/ DeferOutput(p) \/ DrainOutput(p) \/ Lose(p)
     \/ ObserveLoss
 
 Spec == Init /\ [][Next]_vars
@@ -119,14 +139,17 @@ TypeOK ==
     /\ published \in [Workers -> [BankIds -> 0..(LastSequence + 1)]]
     /\ advertised \in [Workers -> [BankIds -> {"None", "CUDA", "TCP"}]]
     /\ reduced \in [Workers -> [BankIds -> 0..(LastSequence + 1)]]
+    /\ pending \in [Workers -> Sequences \cup {NoPending}]
     /\ aborted \in BOOLEAN /\ lost \subseteq Workers /\ wrongRoute \in BOOLEAN
 
 CanonicalRoute == ~wrongRoute
 
 ReadBankStaysAtSequence ==
     \A p \in Workers :
-        phase[p] \in {"CUDA", "Gather"} =>
-            \A q \in Workers : written[q][Bank(sequence[p])] = sequence[p] + 1
+        /\ phase[p] \in {"CUDA", "Gather"} =>
+               \A q \in Workers : written[q][Bank(sequence[p])] = sequence[p] + 1
+        /\ pending[p] # NoPending =>
+               \A q \in Workers : written[q][Bank(pending[p])] = pending[p] + 1
 
 PublishedDeviceWriteFinished ==
     \A p \in Workers :
@@ -134,6 +157,8 @@ PublishedDeviceWriteFinished ==
             written[p][Bank(sequence[p])] = sequence[p] + 1
 GatherReadsOnlyReducedSlices ==
     \A p \in Workers :
-        phase[p] = "Gather" =>
-            \A q \in Workers : reduced[q][Bank(sequence[p])] = sequence[p] + 1
+        /\ phase[p] = "Gather" =>
+               \A q \in Workers : reduced[q][Bank(sequence[p])] = sequence[p] + 1
+        /\ pending[p] # NoPending /\ Sharded(pending[p]) =>
+               \A q \in Workers : reduced[q][Bank(pending[p])] = pending[p] + 1
 ====

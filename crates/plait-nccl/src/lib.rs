@@ -736,8 +736,8 @@ fn execute_peer_collective(
             stream: stream as u64,
             wait_for_output: false,
         };
-        let dtype = group.device_sum(op, bytes);
-        match group.capture_replay(dtype, buffers) {
+        let device_op = group.device_collective(op, bytes);
+        match group.capture_replay(device_op, buffers) {
             Ok(true) => return NCCL_SUCCESS,
             Ok(false) => {}
             Err(error) => {
@@ -745,10 +745,29 @@ fn execute_peer_collective(
                 return NCCL_INVALID_USAGE;
             }
         }
-        if let Some(dtype) = dtype {
-            if let Err(error) =
-                group.execute_device_timed(op, dtype, buffers, comm.runtime.as_ref(), &mut phases)
+        if let Some(device_op) = device_op {
+            // Capture with a replay lane is rejected above. The eager
+            // AllGather also needs to reject capture when replay is disabled,
+            // before reserving a sequence or staging into a shared bank.
+            if matches!(device_op, peer::DeviceCollective::AllGather)
+                && let Some(context) = comm.runtime.cuda_context()
             {
+                match peer::requests::cuda::stream_supported(&context, buffers.stream) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        set_error("CUDA AllGather is not supported during stream capture");
+                        return NCCL_INVALID_USAGE;
+                    }
+                    Err(error) => return comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR),
+                }
+            }
+            if let Err(error) = group.execute_device_timed(
+                op,
+                device_op,
+                buffers,
+                comm.runtime.as_ref(),
+                &mut phases,
+            ) {
                 let device_error = error
                     .get_ref()
                     .is_some_and(|source| source.is::<BackendError>());
