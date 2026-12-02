@@ -8,6 +8,8 @@ use crate::{DataType, ReduceOp};
 const MIN_SUM_BYTES: usize = 8 * 1024;
 #[cfg(target_arch = "x86_64")]
 const MIN_F16C_BYTES: usize = 512;
+#[cfg(target_arch = "x86_64")]
+const MIN_BF16_AVX2_BYTES: usize = 512;
 const BLOCK_ELEMENTS: usize = 512;
 const BLOCK_BYTES: usize = BLOCK_ELEMENTS * 2;
 
@@ -108,6 +110,14 @@ pub(super) fn sum_fp16(buffers: &[&[u8]]) -> Option<Vec<u8>> {
 }
 
 pub(super) fn sum_bf16(buffers: &[&[u8]]) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "x86_64")]
+    if let [left, right] = buffers
+        && bf16_pair_uses_avx2(left, right)
+    {
+        let mut output = vec![0; left.len()];
+        // The selected SIMD path checks nonfinite words before adding them.
+        return unsafe { sum_bf16_pair_avx2(left, right, &mut output) }.then_some(output);
+    }
     sum_blocks(
         buffers,
         0x7f80,
@@ -122,6 +132,82 @@ pub(super) fn sum_bf16(buffers: &[&[u8]]) -> Option<Vec<u8>> {
                 .convert_from_f32_slice(values)
         },
     )
+}
+
+/// Write the pair directly to a scatter/gather block when AVX2 is available.
+pub(super) fn try_sum_bf16_pair_into(left: &[u8], right: &[u8], output: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if output.len() == left.len() && bf16_pair_uses_avx2(left, right) {
+        return unsafe { sum_bf16_pair_avx2(left, right, output) };
+    }
+    let _ = (left, right, output);
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn bf16_pair_uses_avx2(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left.len() % 2 == 0
+        && left.len() >= MIN_BF16_AVX2_BYTES
+        && std::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_bf16_pair_avx2(left: &[u8], right: &[u8], output: &mut [u8]) -> bool {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_packus_epi32, _mm_set1_epi16, _mm_storeu_si128, _mm256_add_epi32, _mm256_add_ps,
+        _mm256_and_si256, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_castsi256_si128,
+        _mm256_cvtepu16_epi32, _mm256_extracti128_si256, _mm256_set1_epi32, _mm256_slli_epi32,
+        _mm256_srli_epi32,
+    };
+
+    const VECTOR_BYTES: usize = 16;
+    const EXPONENT: u16 = 0x7f80;
+    let exponent = _mm_set1_epi16(EXPONENT as i16);
+    let round = _mm256_set1_epi32(0x7fff);
+    let ones = _mm256_set1_epi32(1);
+    let vector_end = left.len() / VECTOR_BYTES * VECTOR_BYTES;
+
+    for offset in (0..vector_end).step_by(VECTOR_BYTES) {
+        // Every access in this iteration covers a complete vector.
+        let a = unsafe { _mm_loadu_si128(left.as_ptr().add(offset).cast()) };
+        let b = unsafe { _mm_loadu_si128(right.as_ptr().add(offset).cast()) };
+        let a_special = _mm_cmpeq_epi16(_mm_and_si128(a, exponent), exponent);
+        let b_special = _mm_cmpeq_epi16(_mm_and_si128(b, exponent), exponent);
+        if _mm_movemask_epi8(_mm_or_si128(a_special, b_special)) != 0 {
+            return false;
+        }
+
+        let a = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(a)));
+        let b = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b)));
+        let bits = _mm256_castps_si256(_mm256_add_ps(a, b));
+        // Round a finite sum (or overflow to infinity) to BF16, ties to even.
+        let low_bit = _mm256_and_si256(_mm256_srli_epi32::<16>(bits), ones);
+        let rounded = _mm256_add_epi32(bits, _mm256_add_epi32(round, low_bit));
+        let rounded = _mm256_srli_epi32::<16>(rounded);
+        let packed = _mm_packus_epi32(
+            _mm256_castsi256_si128(rounded),
+            _mm256_extracti128_si256::<1>(rounded),
+        );
+        unsafe { _mm_storeu_si128(output.as_mut_ptr().add(offset).cast(), packed) };
+    }
+
+    for ((a, b), result) in left[vector_end..]
+        .chunks_exact(2)
+        .zip(right[vector_end..].chunks_exact(2))
+        .zip(output[vector_end..].chunks_exact_mut(2))
+    {
+        let a = u16::from_ne_bytes([a[0], a[1]]);
+        let b = u16::from_ne_bytes([b[0], b[1]]);
+        if a & EXPONENT == EXPONENT || b & EXPONENT == EXPONENT {
+            return false;
+        }
+        let sum = bf16::from_bits(a).to_f32() + bf16::from_bits(b).to_f32();
+        result.copy_from_slice(&bf16::from_f32(sum).to_bits().to_ne_bytes());
+    }
+    true
 }
 
 fn sum_blocks(

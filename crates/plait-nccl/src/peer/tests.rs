@@ -316,22 +316,41 @@ fn paired_scatter_sends_a_reduced_prefix_before_the_tail_arrives() {
 
 #[test]
 fn paired_half_pipeline_keeps_uneven_and_nonfinite_sums_in_slot_order() {
-    let op = Collective::AllReduce(DataType::Float16, ReduceOp::Sum);
     let words = TWO_RANK_REPLICATED_LIMIT / 2 + 1;
-    let mut inputs = [vec![0; words * 2], vec![0; words * 2]];
-    let patterns = [[0x7e03u16, 0x8000, 0x3800], [0x7e27u16, 0x8000, 0x3c00]];
-    for (input, pattern) in inputs.iter_mut().zip(patterns) {
-        for (i, bytes) in input.chunks_exact_mut(2).enumerate() {
-            bytes.copy_from_slice(&pattern[i % pattern.len()].to_ne_bytes());
+    let cases = [
+        (
+            DataType::Float16,
+            [[0x3c01u16, 0x8000, 0x7800], [0x1000u16, 0x8000, 0x7800]],
+            [0x7e03u16, 0x7e27],
+        ),
+        (
+            DataType::Bfloat16,
+            [[0x3f81u16, 0x8000, 0x7f7f], [0x3b80u16, 0x8000, 0x7f7f]],
+            [0x7fc3u16, 0x7fe7],
+        ),
+    ];
+    for (dtype, patterns, nonfinite) in cases {
+        let operation = Collective::AllReduce(dtype, ReduceOp::Sum);
+        let mut inputs = [vec![0; words * 2], vec![0; words * 2]];
+        for ((input, pattern), special) in inputs.iter_mut().zip(patterns).zip(nonfinite) {
+            for (i, bytes) in input.chunks_exact_mut(2).enumerate() {
+                bytes.copy_from_slice(&pattern[i % pattern.len()].to_ne_bytes());
+            }
+            input[2 * (words - 1)..].copy_from_slice(&special.to_ne_bytes());
         }
+        // The reference chunks are under the size threshold of the SIMD paths.
+        let expected: Vec<_> = inputs[0]
+            .chunks(256)
+            .zip(inputs[1].chunks(256))
+            .flat_map(|(left, right)| reduce_slices(ReduceOp::Sum, dtype, &[left, right]))
+            .collect();
+        thread::scope(|scope| {
+            for (peer, input) in groups(2).into_iter().zip(&inputs) {
+                let expected = &expected;
+                scope.spawn(move || assert_eq!(peer.execute(operation, input).unwrap(), *expected));
+            }
+        });
     }
-    let expected = op.reduce(&inputs);
-    thread::scope(|scope| {
-        for (peer, input) in groups(2).into_iter().zip(&inputs) {
-            let expected = &expected;
-            scope.spawn(move || assert_eq!(peer.execute(op, input).unwrap(), *expected));
-        }
-    });
 }
 
 #[test]

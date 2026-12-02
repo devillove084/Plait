@@ -1449,9 +1449,17 @@ impl PeerGroup {
                         } else {
                             [remote, local]
                         };
-                        if dtype != DataType::Float16
-                            || !host_reduce::try_sum_fp16_pair_into(ordered[0], ordered[1], result)
-                        {
+                        let [first, second] = ordered;
+                        let reduced = match dtype {
+                            DataType::Float16 => {
+                                host_reduce::try_sum_fp16_pair_into(first, second, result)
+                            }
+                            DataType::Bfloat16 => {
+                                host_reduce::try_sum_bf16_pair_into(first, second, result)
+                            }
+                            _ => unreachable!("pipeline sum requires a half-precision type"),
+                        };
+                        if !reduced {
                             result.copy_from_slice(&reduce_slices(op, dtype, &ordered));
                         }
                     } else {
