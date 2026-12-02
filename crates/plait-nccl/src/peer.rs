@@ -1399,6 +1399,10 @@ impl PeerGroup {
         self.live()?;
         if queue.is_none() {
             let stream = link.direct.try_clone()?;
+            #[cfg(target_os = "linux")]
+            let collective = link.collective.try_clone()?;
+            #[cfg(target_os = "linux")]
+            let timeout = self.timeout;
             let group = Arc::downgrade(self);
             let (send, recv) = sync_channel::<DirectMessage>(8);
             // An NCCL caller can enqueue a send before posting its receive.
@@ -1407,9 +1411,13 @@ impl PeerGroup {
                 .name("plait-peer-send".to_owned())
                 .spawn(move || {
                     while let Ok(DirectMessage { dtype, payload }) = recv.recv() {
-                        if frame::write(&stream, &direct_header(dtype, payload.len()), &payload)
-                            .is_err()
-                        {
+                        let header = direct_header(dtype, payload.len());
+                        #[cfg(target_os = "linux")]
+                        let written =
+                            frame::write_direct(&stream, &collective, &header, &payload, timeout);
+                        #[cfg(not(target_os = "linux"))]
+                        let written = frame::write(&stream, &header, &payload);
+                        if written.is_err() {
                             if let Some(group) = group.upgrade() {
                                 group.fail(GroupFault::Transport);
                             }

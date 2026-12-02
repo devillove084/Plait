@@ -8,6 +8,7 @@ use super::rdma;
 use super::{Link, PeerGroup};
 use crate::profile::{self, Timer};
 
+#[cfg(any(test, not(target_os = "linux")))]
 pub(super) fn write(mut stream: &TcpStream, header: &[u8], data: &[u8]) -> io::Result<()> {
     let mut slices = [IoSlice::new(header), IoSlice::new(data)];
     let mut remaining = slices.as_mut_slice();
@@ -17,6 +18,77 @@ pub(super) fn write(mut stream: &TcpStream, header: &[u8], data: &[u8]) -> io::R
             Ok(written) => IoSlice::advance_slices(&mut remaining, written),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn write_direct(
+    stream: &TcpStream,
+    collective: &TcpStream,
+    header: &[u8],
+    data: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut slices = [IoSlice::new(header), IoSlice::new(data)];
+    let mut remaining = slices.as_mut_slice();
+    let mut deadline = phase_deadline(timeout)?;
+    while !remaining.is_empty() {
+        // sendmsg reads the iovecs for the duration of the call. IoSlice has
+        // the same ABI as iovec, and all addressed bytes remain live here.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = remaining.as_mut_ptr().cast();
+        message.msg_iovlen = remaining.len();
+        let sent = unsafe {
+            libc::sendmsg(
+                stream.as_raw_fd(),
+                &message,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent > 0 {
+            IoSlice::advance_slices(&mut remaining, sent as usize);
+            deadline = phase_deadline(timeout)?;
+            continue;
+        }
+        if sent == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        let error = io::Error::last_os_error();
+        match error.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {}
+            _ => return Err(error),
+        }
+
+        // A stalled P2P socket may have a closed receive window. Detect a
+        // peer's withdrawal on its independent collective connection.
+        let mut waiting = [
+            libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLOUT | libc::POLLRDHUP,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: collective.as_raw_fd(),
+                events: libc::POLLRDHUP,
+                revents: 0,
+            },
+        ];
+        wait_ready(&mut waiting, deadline).map_err(|error| {
+            if error.kind() == io::ErrorKind::TimedOut {
+                io::Error::new(io::ErrorKind::TimedOut, "peer direct write")
+            } else {
+                error
+            }
+        })?;
+        let closed = libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+        if waiting.iter().any(|fd| fd.revents & closed != 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "peer connection closed during direct write",
+            ));
         }
     }
     Ok(())
@@ -36,7 +108,7 @@ pub(super) fn read(
 }
 
 // The collective sequence lock owns permanently nonblocking lanes.
-// Point-to-point traffic uses separate blocking sockets.
+// Point-to-point traffic uses separate sockets.
 pub(super) fn exchange_all<'a>(
     peers: impl Iterator<Item = (usize, &'a TcpStream, &'a [u8], &'a mut [u8])>,
     header: &[u8; 24],
@@ -624,6 +696,61 @@ fn socket_progress(result: io::Result<usize>, on_closed: io::ErrorKind) -> io::R
         }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn blocked_direct_write_stops_when_collective_connection_closes() {
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (local, listener.accept().unwrap().0)
+    }
+
+    let (direct, mut receiver) = pair();
+    let (collective, remote) = pair();
+    let size = 4096 as libc::c_int;
+    // The transport stream must fill while the receiver leaves its data unread.
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                direct.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::from_ref(&size).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        },
+        0
+    );
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        let (report, done) = std::sync::mpsc::sync_channel(1);
+        scope.spawn(move || {
+            let result = write_direct(
+                &direct,
+                &collective,
+                &[1],
+                &vec![7; 4 * 1024 * 1024],
+                Duration::from_secs(8),
+            );
+            report.send(result).unwrap();
+        });
+        let mut byte = [0];
+        receiver.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [1]);
+        assert!(done.try_recv().is_err());
+        remote.shutdown(std::net::Shutdown::Both).unwrap();
+        let result = done.recv_timeout(Duration::from_secs(2));
+        let _ = receiver.shutdown(std::net::Shutdown::Both);
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    });
 }
 
 #[cfg(test)]
