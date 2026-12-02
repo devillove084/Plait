@@ -2,8 +2,15 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
+if [[ -n "${PLAIT_TLC_EVIDENCE_DIR:-}" ]]; then
+    mkdir -p -- "$PLAIT_TLC_EVIDENCE_DIR"
+    evidence_parent=$(cd -- "$PLAIT_TLC_EVIDENCE_DIR" && pwd -P)
+    scratch=$(mktemp -d "$evidence_parent/observed-traces.XXXXXXXX")
+    printf 'Trace evidence directory %s\n' "$scratch"
+else
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+fi
 
 check_trace() {
     local spec=$1 invariants=$2
@@ -47,7 +54,7 @@ CHECK_DEADLOCK FALSE
 CFG
     (
         cd "$evidence"
-        "${TLC:-tlc}" -deadlock -config ObservedTrace.cfg ObservedTrace.tla
+        "${TLC:-tlc}" -deadlock -config ObservedTrace.cfg ObservedTrace.tla 2>&1 | tee tlc.log
     )
 }
 
