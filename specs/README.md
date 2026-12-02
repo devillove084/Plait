@@ -81,9 +81,22 @@ ballot hint on retry. The recovering replica derives the quorum from the
 hint. Recovery votes select the original value, and the replicas execute
 the dependency before the committed command. These
 tests exercise the replica API. New-majority activation and control-node
-orchestration remain integration work.
+orchestration are exercised by the [TCP handoff trace](PlaitTcpHandoffTrace.tla),
+which covers voter loss, successor activation and retirement of the old voter.
 [Paxos Made Simple](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf) ·
 [Ordering tests](../crates/plait-consensus/tests/ordering.rs)
+
+The [decision sync trace](PlaitDecisionSyncTrace.tla) checks a three-voter
+TCP cluster after a voter is killed. The two survivors apply 72 new
+decisions. The restarted voter applies them, submits a contribution to
+an operation learned during sync, then restores both observed results
+and the applied count from its WAL with both donors offline. TLC checks
+five states projected from the process test. A separate deterministic
+Rust test drops requests, restarts a donor and delivers a dependent
+decision before its prerequisite. It compares the restored decision's
+ballot and ordering attributes and the recipient's local promises.
+Run both TCP trace checks with
+[`scripts/check-acceptor-trace.sh`](../scripts/check-acceptor-trace.sh).
 
 The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
 layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered

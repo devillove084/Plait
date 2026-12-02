@@ -6,7 +6,7 @@
 //! only writer of its connection map. This is the Asio-style proactor shape:
 //! completion/readiness events drive one owner, not shared locked state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,8 +16,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, StreamExt};
 use plait_consensus::{
-    Ballot, ChosenHandoff, HandoffPromise, HandoffReady, HandoffVote, Message, PreparedHandoff,
-    SealReport, Snapshot, SuccessorCertificate,
+    Ballot, ChosenHandoff, HandoffPromise, HandoffReady, HandoffVote, InstanceId, Message,
+    PreparedHandoff, SealReport, Snapshot, SuccessorCertificate, Value,
 };
 use plait_core::group::{GroupLookup, GroupReply};
 use plait_core::serving::{GroupId, GroupView, ServingError, ServingLookup, ServingView};
@@ -118,6 +118,43 @@ pub enum Wire {
         reply_to: String,
     },
     VoterHandoff(Box<HandoffMessage>),
+    DecisionSync(Box<DecisionSync>),
+}
+
+/// An applied-history position belongs to one donor process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HistoryCursor {
+    pub session: NodeId,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum DecisionSync {
+    Inventory {
+        version: u64,
+        requester: NodeId,
+        cursor: Option<HistoryCursor>,
+    },
+    Page {
+        version: u64,
+        requester: NodeId,
+        requested: Option<HistoryCursor>,
+        next: HistoryCursor,
+        end: bool,
+        ids: Vec<InstanceId>,
+    },
+    Fetch {
+        version: u64,
+        requester: NodeId,
+        cursor: HistoryCursor,
+        ids: Vec<InstanceId>,
+    },
+    Decision {
+        version: u64,
+        requester: NodeId,
+        id: InstanceId,
+        value: Value,
+    },
 }
 
 /// Control-plane messages between configured voters on the trusted TCP mesh.
@@ -194,6 +231,7 @@ pub struct TcpTransport {
     outbound: mpsc::Sender<Outbound>,
     inbound: mpsc::Receiver<(NodeId, Wire)>,
     voter: Arc<AtomicBool>,
+    decision_links: BTreeMap<NodeId, DecisionLink>,
 }
 
 impl TcpTransport {
@@ -216,6 +254,7 @@ impl TcpTransport {
             outbound: command_tx,
             inbound: inbound_rx,
             voter,
+            decision_links: BTreeMap::new(),
         })
     }
 
@@ -256,6 +295,35 @@ impl TcpTransport {
 
     pub async fn send(&self, to: NodeId, wire: Wire) -> io::Result<()> {
         self.send_tracked(to, wire).await.map(|_| ())
+    }
+
+    /// Decision history is retried by its receiver. Keep these potentially large
+    /// transfers off the ordered consensus writer, including connection retries.
+    pub async fn send_decision_sync(
+        &mut self,
+        voters: &BTreeSet<NodeId>,
+        messages: Vec<(NodeId, DecisionSync)>,
+    ) {
+        self.decision_links.retain(|id, _| voters.contains(id));
+        if messages.is_empty() {
+            return;
+        }
+        let peers = self.peers().await;
+        let mut batches: BTreeMap<NodeId, Vec<DecisionSync>> = BTreeMap::new();
+        for (peer, message) in messages {
+            if voters.contains(&peer) {
+                batches.entry(peer).or_default().push(message);
+            }
+        }
+        for (peer, batch) in batches {
+            if let Some(addr) = peers.get(&peer) {
+                let link = self
+                    .decision_links
+                    .entry(peer)
+                    .or_insert_with(|| DecisionLink::spawn(self.id));
+                let _ = link.queue.try_send((addr.clone(), batch));
+            }
+        }
     }
 
     pub async fn send_tracked(&self, to: NodeId, wire: Wire) -> io::Result<Delivery> {
@@ -418,6 +486,48 @@ struct Connection {
     writer: FramedWrite<OwnedWriteHalf, LengthDelimitedCodec>,
     live: watch::Receiver<()>,
     monitor: JoinHandle<()>,
+}
+
+struct DecisionLink {
+    queue: mpsc::Sender<(String, Vec<DecisionSync>)>,
+    task: JoinHandle<()>,
+}
+
+impl DecisionLink {
+    fn spawn(id: NodeId) -> Self {
+        let (queue, mut batches) = mpsc::channel::<(String, Vec<DecisionSync>)>(1);
+        let task = tokio::spawn(async move {
+            let mut link: Option<(String, Connection)> = None;
+            while let Some((address, batch)) = batches.recv().await {
+                let result = tokio::time::timeout(Duration::from_secs(3), async {
+                    if link.as_ref().is_none_or(|(current, connection)| {
+                        *current != address || connection.disconnected()
+                    }) {
+                        let connection = connect(id, &address).await?;
+                        link = Some((address, connection));
+                    }
+                    let (_, connection) = link.as_mut().expect("connection established");
+                    for message in batch {
+                        connection
+                            .send(&Wire::DecisionSync(Box::new(message)))
+                            .await?;
+                    }
+                    Ok::<_, io::Error>(())
+                })
+                .await;
+                if !matches!(result, Ok(Ok(()))) {
+                    link = None;
+                }
+            }
+        });
+        Self { queue, task }
+    }
+}
+
+impl Drop for DecisionLink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl Connection {

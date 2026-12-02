@@ -722,6 +722,59 @@ impl<S: StateMachine> Replica<S> {
         }
     }
 
+    /// Scan one donor-local page. Decisions from earlier configurations are
+    /// installed by membership recovery and omitted from this exchange.
+    pub fn decision_inventory(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Option<(Vec<InstanceId>, usize, bool)> {
+        let end = offset.saturating_add(limit).min(self.executed_order.len());
+        let ids = self.executed_order.get(offset..end)?;
+        let current = ids
+            .iter()
+            .copied()
+            .filter(|id| self.records[id].config_version == self.config.version())
+            .collect();
+        Some((current, end, end == self.executed_order.len()))
+    }
+
+    pub fn has_decision(&self, id: InstanceId) -> bool {
+        self.records
+            .get(&id)
+            .is_some_and(|record| matches!(record.phase, Phase::Committed | Phase::Executed))
+    }
+
+    pub fn applied_current_decision(&self, id: InstanceId) -> Option<&Value> {
+        self.records.get(&id).and_then(|record| {
+            (record.phase == Phase::Executed && record.config_version == self.config.version())
+                .then_some(&record.value)
+        })
+    }
+
+    pub fn learn_current_decision(
+        &mut self,
+        from: NodeId,
+        version: u64,
+        id: InstanceId,
+        value: Value,
+        now_ms: u64,
+    ) -> bool {
+        if version != self.config.version()
+            || from == self.id
+            || !self.config.is_voter(from)
+            || !self.config.is_voter(self.id)
+            || self.epoch_sealed()
+        {
+            return false;
+        }
+        // Replay the original dependency edges through the execution graph.
+        // Backfill is read-only on the donor and need not trigger a new broadcast.
+        self.record_decision(id, &value, version, now_ms);
+        self.execute_ready(now_ms);
+        true
+    }
+
     /// A local checkpoint includes evidence belonging to this acceptor.
     pub fn durable_snapshot(&self) -> (Snapshot, AcceptorState) {
         (self.snapshot(), self.acceptor.clone())
@@ -1760,6 +1813,21 @@ impl<S: StateMachine> Replica<S> {
     }
 
     fn commit_value(&mut self, id: InstanceId, value: Value, config_version: u64, now_ms: u64) {
+        if self.record_decision(id, &value, config_version, now_ms)
+            && config_version == self.config.version()
+        {
+            self.broadcast_commit(id, &value);
+        }
+        self.execute_ready(now_ms);
+    }
+
+    fn record_decision(
+        &mut self,
+        id: InstanceId,
+        value: &Value,
+        config_version: u64,
+        now_ms: u64,
+    ) -> bool {
         if let Some(record) = self.records.get(&id)
             && matches!(record.phase, Phase::Committed | Phase::Executed)
         {
@@ -1770,8 +1838,7 @@ impl<S: StateMachine> Replica<S> {
                 self.violations
                     .push(format!("{id:?}: conflicting committed ordering attributes"));
             }
-            self.execute_ready(now_ms);
-            return;
+            return false;
         }
         if let Some(record) = self.record_mut(id) {
             record.value = value.clone();
@@ -1790,16 +1857,17 @@ impl<S: StateMachine> Replica<S> {
         }
         self.active.remove(&id);
         self.acceptor.initial_votes.remove(&id);
+        if id.proposer == self.id {
+            let counter = self.counters.entry(self.id).or_default();
+            *counter = (*counter).max(id.counter);
+        }
         self.execution.commit(
             id,
             value.command.clone(),
             value.attrs.seq,
             &value.attrs.deps,
         );
-        if config_version == self.config.version() {
-            self.broadcast_commit(id, &value);
-        }
-        self.execute_ready(now_ms);
+        true
     }
 
     fn retry_preaccept(&mut self, id: InstanceId, now_ms: u64) {

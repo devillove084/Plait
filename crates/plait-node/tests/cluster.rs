@@ -427,77 +427,268 @@ async fn tcp_cluster_proposes_and_fuses_from_every_node() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts() {
-    use std::net::TcpListener;
-    use std::os::unix::process::ExitStatusExt;
-    use std::path::PathBuf;
-    use tokio::process::Command as Process;
-    let trace = std::env::var_os("PLAIT_TLC_TCP_HANDOFF_TRACE").is_some();
+struct DurableCluster {
+    voters: Vec<NodeId>,
+    addrs: Vec<std::net::SocketAddr>,
+    dir: std::path::PathBuf,
+}
 
-    struct StateDir(PathBuf);
-    impl Drop for StateDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+#[cfg(unix)]
+impl DurableCluster {
+    fn start(prefix: &str) -> (Self, Vec<tokio::process::Child>) {
+        let reserved: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let cluster = Self {
+            voters: ids(prefix, 3),
+            addrs: reserved
+                .iter()
+                .map(|socket| socket.local_addr().unwrap())
+                .collect(),
+            dir: std::env::temp_dir().join(format!("plait-{prefix}-{}", NodeId::random())),
+        };
+        std::fs::create_dir(&cluster.dir).unwrap();
+        let children = reserved
+            .into_iter()
+            .enumerate()
+            .map(|(slot, socket)| {
+                drop(socket);
+                cluster.launch(slot, true)
+            })
+            .collect();
+        (cluster, children)
     }
 
-    let voters = ids("process-handoff", 3);
-    let [first, second, removed] = [voters[0], voters[1], voters[2]];
-    let reserved: Vec<_> = (0..3)
-        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addrs: Vec<_> = reserved
-        .iter()
-        .map(|socket| socket.local_addr().unwrap())
-        .collect();
-    let dir =
-        StateDir(std::env::temp_dir().join(format!("plait-tcp-handoff-{}", NodeId::random())));
-    std::fs::create_dir(&dir.0).unwrap();
-    let launch = |slot: usize, initialize: bool| {
-        let mut child = Process::new(env!("CARGO_BIN_EXE_plait-node"));
+    fn launch(&self, slot: usize, initialize: bool) -> tokio::process::Child {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_plait-node"));
         child
             .kill_on_drop(true)
             .arg("run")
             .args([
                 "--listen",
-                &addrs[slot].to_string(),
+                &self.addrs[slot].to_string(),
                 "--id",
-                &voters[slot].to_string(),
+                &self.voters[slot].to_string(),
             ])
             .arg("--state-dir")
-            .arg(dir.0.join(slot.to_string()))
+            .arg(self.dir.join(slot.to_string()))
             .arg("--no-advertise-devices");
         if initialize {
             child.arg("--init-state");
         }
-        for (peer, address) in voters
-            .iter()
-            .zip(&addrs)
-            .filter(|(peer, _)| **peer != voters[slot])
-        {
-            child.args(["--peer", &format!("{peer}@{address}")]);
+        for (peer, address) in self.voters.iter().zip(&self.addrs) {
+            if *peer != self.voters[slot] {
+                child.args(["--peer", &format!("{peer}@{address}")]);
+            }
         }
         child.spawn().unwrap()
+    }
+
+    async fn client(&self) -> Client {
+        let client = Client::new().await.unwrap();
+        for (voter, addr) in self.voters.iter().zip(&self.addrs) {
+            wait_until!(
+                "voter startup",
+                plait_net::probe_voter(*addr).await.ok() == Some(*voter)
+            );
+            client.add_peer(*voter, addr.to_string());
+        }
+        client
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DurableCluster {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn durable_voter_learns_decisions_made_during_its_absence() {
+    use std::os::unix::process::ExitStatusExt;
+    let trace = std::env::var_os("PLAIT_TLC_DECISION_SYNC_TRACE").is_some();
+    let (cluster, mut children) = DurableCluster::start("decision-sync");
+    let [a, b, resumed] = cluster.voters[..] else {
+        unreachable!()
     };
-    let mut children: Vec<_> = reserved
-        .into_iter()
-        .enumerate()
-        .map(|(slot, socket)| {
-            drop(socket);
-            launch(slot, true)
+    let mut client = cluster.client().await;
+    let op = OpId::new(a, 1);
+    let followup = OpId::new(a, 2);
+    let declare = |id, contributors| {
+        Command::DeclareOp(OpSpec {
+            id,
+            contributors,
+            kind: FuseKind::Sum,
+            tensor: TensorKey::new(TensorId(1), ShardId(0)),
+            epoch: 1,
         })
-        .collect();
-    for (voter, addr) in voters.iter().zip(&addrs) {
+    };
+    let contribution = |op, contributor, value| Command::Contribute {
+        op,
+        contributor,
+        values: vec![value],
+    };
+    client.submit(resumed, Command::Nop).await.unwrap();
+    for voter in [a, b, resumed] {
         wait_until!(
-            "voter startup",
-            plait_net::probe_voter(*addr).await.ok() == Some(*voter)
+            "persisted prefix",
+            client
+                .query(voter, op)
+                .await
+                .is_ok_and(|view| view.executed == 1)
         );
     }
-    let mut client = Client::new().await.unwrap();
-    for (voter, addr) in voters.iter().zip(&addrs) {
-        client.add_peer(*voter, addr.to_string());
+    let prefix = client.query(resumed, op).await.unwrap();
+    children[2].kill().await.unwrap();
+    let status = children[2].wait().await.unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    if trace {
+        eprintln!(
+            "PLAIT_TLC_DECISION_SYNC_TRACE [event |-> \"lost\", prefix |-> {}, voters |-> {}, signal |-> {}]",
+            prefix.executed,
+            prefix.voters.len(),
+            status.signal().unwrap()
+        );
     }
+
+    client
+        .submit(a, declare(op, BTreeSet::from([a, b])))
+        .await
+        .unwrap();
+    for (voter, value) in [(a, 2.0), (b, 3.0)] {
+        wait_until!(
+            "survivor applies declaration",
+            client
+                .query(voter, op)
+                .await
+                .is_ok_and(|view| view.declared)
+        );
+        client
+            .submit(voter, contribution(op, voter, value))
+            .await
+            .unwrap();
+    }
+    for index in 0..68 {
+        let voter = cluster.voters[index % 2];
+        client.submit(voter, Command::Nop).await.unwrap();
+        wait_until!(
+            "ordered offline workload",
+            client
+                .query(voter, op)
+                .await
+                .is_ok_and(|view| view.executed >= index + 5)
+        );
+    }
+    client
+        .submit(b, declare(followup, BTreeSet::from([resumed])))
+        .await
+        .unwrap();
+    for voter in [a, b] {
+        wait_until!(
+            "all offline decisions apply",
+            client
+                .query(voter, followup)
+                .await
+                .is_ok_and(|view| view.declared && view.executed == 73)
+        );
+        assert_eq!(
+            client.query(voter, op).await.unwrap().values,
+            Some(vec![5.0])
+        );
+    }
+    if trace {
+        let views = [
+            client.query(a, op).await.unwrap(),
+            client.query(b, op).await.unwrap(),
+        ];
+        eprintln!(
+            "PLAIT_TLC_DECISION_SYNC_TRACE [event |-> \"majority\", applied |-> <<{}, {}>>, output |-> <<{}, {}>>]",
+            views[0].executed,
+            views[1].executed,
+            views[0].values.as_ref().unwrap()[0],
+            views[1].values.as_ref().unwrap()[0]
+        );
+    }
+
+    let restart = Instant::now();
+    children[2] = cluster.launch(2, false);
+    wait_until!(
+        "restarted voter learns the missing decisions",
+        client
+            .query(resumed, op)
+            .await
+            .is_ok_and(|view| view.executed == 73 && view.values == Some(vec![5.0]))
+    );
+    let catchup_ms = restart.elapsed().as_millis();
+    let repaired = client.query(resumed, op).await.unwrap();
+    client
+        .submit(resumed, contribution(followup, resumed, 7.0))
+        .await
+        .unwrap();
+    wait_until!(
+        "restarted voter can submit against a learned decision",
+        client
+            .query(resumed, followup)
+            .await
+            .is_ok_and(|view| view.values == Some(vec![7.0]))
+    );
+    if trace {
+        let dependent = client.query(resumed, followup).await.unwrap();
+        eprintln!(
+            "PLAIT_TLC_DECISION_SYNC_TRACE [event |-> \"repaired\", applied |-> {}, nextApplied |-> {}, output |-> {}, dependent |-> {}, millis |-> {}]",
+            repaired.executed,
+            dependent.executed,
+            repaired.values.unwrap()[0],
+            dependent.values.unwrap()[0],
+            catchup_ms
+        );
+    }
+
+    for child in &mut children {
+        child.kill().await.unwrap();
+    }
+    children[2] = cluster.launch(2, false);
+    wait_until!(
+        "learned decisions survive another restart with no donor",
+        client
+            .query(resumed, op)
+            .await
+            .is_ok_and(|view| view.executed == 74 && view.values == Some(vec![5.0]))
+    );
+    let replay = client.query(resumed, op).await.unwrap();
+    let dependent = client.query(resumed, followup).await.unwrap();
+    assert_eq!(dependent.values, Some(vec![7.0]));
+    if trace {
+        let live_donors = children[..2]
+            .iter_mut()
+            .filter_map(|child| child.try_wait().ok())
+            .filter(Option::is_none)
+            .count();
+        eprintln!(
+            "PLAIT_TLC_DECISION_SYNC_TRACE [event |-> \"restarted\", applied |-> {}, output |-> {}, dependent |-> {}, liveDonors |-> {}]",
+            replay.executed,
+            replay.values.unwrap()[0],
+            dependent.values.unwrap()[0],
+            live_donors
+        );
+    }
+    children[2].kill().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts() {
+    use std::os::unix::process::ExitStatusExt;
+    let trace = std::env::var_os("PLAIT_TLC_TCP_HANDOFF_TRACE").is_some();
+    let (cluster, mut children) = DurableCluster::start("process-handoff");
+    let [first, second, removed] = cluster.voters[..] else {
+        unreachable!()
+    };
+    let voters = &cluster.voters;
+    let addrs = &cluster.addrs;
+    let mut client = cluster.client().await;
     assert!(client.begin_voter_handoff(first, removed).await.is_err());
 
     children[2].kill().await.unwrap();
@@ -535,7 +726,7 @@ async fn durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts()
     let blocked = client.submit(first, Command::Nop).await.unwrap_err();
     assert!(blocked.to_string().contains("sealed"));
     children[0].kill().await.unwrap();
-    children[0] = launch(0, false);
+    children[0] = cluster.launch(0, false);
     wait_until!(
         "sealed initiator restarts",
         plait_net::probe_voter(addrs[0]).await.ok() == Some(first)
@@ -555,7 +746,7 @@ async fn durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts()
             usize::from(children[1].try_wait().unwrap().is_none())
         );
     }
-    children[1] = launch(1, false);
+    children[1] = cluster.launch(1, false);
     wait_until!(
         "other survivor restarts",
         plait_net::probe_voter(addrs[1]).await.ok() == Some(second)
@@ -626,14 +817,14 @@ async fn durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts()
     }
     // The removed process has never applied the staged intent. It discovers
     // the active handoff at startup and persists its own terminal fence.
-    children[2] = launch(2, false);
+    children[2] = cluster.launch(2, false);
     let retired = tokio::time::timeout(Duration::from_secs(10), children[2].wait())
         .await
         .unwrap()
         .unwrap();
     assert!(retired.success());
     assert!(plait_net::probe_voter(addrs[2]).await.is_err());
-    children[2] = launch(2, false);
+    children[2] = cluster.launch(2, false);
     let denied = tokio::time::timeout(Duration::from_secs(10), children[2].wait())
         .await
         .unwrap()

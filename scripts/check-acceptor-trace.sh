@@ -73,6 +73,9 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_DURABLE_HANDOFF_TRACE check_trace PlaitDurableH
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_TCP_HANDOFF_TRACE check_trace PlaitTcpHandoffTrace \
     "ExpectedEvents ProcessHandoff" \
     -p plait-node --test cluster durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_DECISION_SYNC_TRACE check_trace PlaitDecisionSyncTrace \
+    "ExpectedEvents SameHistoryAfterRestart" \
+    -p plait-node --test cluster durable_voter_learns_decisions_made_during_its_absence
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_P2P_DELIVERY_TRACE check_trace PlaitPeerDeliveryTrace \
     "ExpectedEvents UploadBeforeCancellation CancellationFencesNextUpload" \
     -p plait-nccl --lib peer::tests::grouped_point_to_point_does_not_publish_after_cancellation

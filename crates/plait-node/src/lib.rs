@@ -20,6 +20,7 @@ use plait_fabric::Runtime;
 use plait_net::{HandoffMessage, TcpTransport, Wire};
 use serde::{Deserialize, Serialize};
 
+mod decision_sync;
 mod execution_host;
 mod observation;
 mod storage;
@@ -174,6 +175,7 @@ impl RunningNode {
             voter_handoff::Driver::default()
         };
         transport.advertise_voter(config.join.is_none() && replica.config().is_voter(id));
+        let decision_sync = decision_sync::Driver::new(&replica, resumed);
         let stop = Arc::new(Notify::new());
         let task_stop = stop.clone();
         let state = NodeState {
@@ -195,6 +197,7 @@ impl RunningNode {
             last_ready: 0,
             started: Instant::now(),
             observations: BTreeMap::new(),
+            decision_sync,
             voter_handoff,
             retired: false,
             execution_hosts: execution_host::HostWatch::default(),
@@ -251,6 +254,7 @@ struct NodeState {
     last_ready: u64,
     started: Instant,
     observations: BTreeMap<(NodeId, u64), PendingObservation>,
+    decision_sync: decision_sync::Driver,
     voter_handoff: voter_handoff::Driver,
     retired: bool,
     execution_hosts: execution_host::HostWatch,
@@ -305,6 +309,9 @@ impl NodeState {
                             now,
                             self.options.retry_ms.max(10),
                         );
+                    }
+                    if self.joined {
+                        self.decision_sync.tick(&self.replica, now);
                     }
                     if self.joined && self.replica.config().is_voter(self.id) {
                         for operation in self
@@ -369,6 +376,12 @@ impl NodeState {
             Wire::Consensus(message) => {
                 if self.joined {
                     self.replica.handle(from, message, now);
+                }
+            }
+            Wire::DecisionSync(message) => {
+                if self.joined {
+                    self.decision_sync
+                        .receive(&mut self.replica, from, *message, now);
                 }
             }
             Wire::BeginVoterHandoff {
@@ -927,6 +940,12 @@ impl NodeState {
                 eprintln!("{}: send to {} failed: {error}", self.id, outbound.to);
             }
         }
+        self.transport
+            .send_decision_sync(
+                self.replica.config().voters(),
+                std::mem::take(&mut self.decision_sync.outbox),
+            )
+            .await;
     }
 }
 
