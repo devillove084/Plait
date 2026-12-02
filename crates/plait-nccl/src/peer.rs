@@ -1537,7 +1537,7 @@ impl PeerGroup {
                             #[cfg(target_os = "linux")]
                             DirectPayload::Cuda(staged, _admission) => group
                                 .upgrade()
-                                .and_then(|group| staged.readback(&group, peer).ok()),
+                                .and_then(|group| staged.readback(&group, peer, dtype).ok()),
                         });
                         let Some(payload) = payload else {
                             break;

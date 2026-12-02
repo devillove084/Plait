@@ -108,11 +108,14 @@ pid  group_fingerprint  slot  peer  phase  dtype  bytes  first_ns  second_ns  th
 | Phase | `first_ns` | `second_ns` | `third_ns` |
 | --- | --- | --- | --- |
 | `send` | Producer stream wait | Host allocation and device readback | Enqueue, including backpressure |
+| `async_send` | Zero | Device snapshot submission | Enqueue, including backpressure |
 | `write` | Submission to writer pickup | Payload preparation and any deferred device readback | Write through local socket acceptance |
+| `readback` | Wait for the CUDA snapshot event | Device-to-host copy and completion | Zero |
 | `recv` | Destination stream wait | Wait and read from the peer | Upload to the destination device |
 
-The trace covers successful individual host-staged peer calls and
-direct writer activity. Deferred CUDA sends appear in the writer phase.
+The trace covers successful individual peer calls and direct writer
+activity. For deferred CUDA sends, `readback` splits the writer's
+payload preparation interval.
 The enqueue latency can overlap the writer's submission-to-pickup
 interval when the queue is full. Compare each phase separately.
 

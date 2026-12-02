@@ -1,11 +1,12 @@
 use std::ffi::c_void;
 use std::io;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream, sys};
 
 use super::{Reservation, check, device_failure, free, operation, wait_for_producer};
-use crate::{BackendError, PeerGroup};
+use crate::{BackendError, DataType, PeerGroup, profile};
 
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024;
 
@@ -130,22 +131,35 @@ impl Snapshot {
         mut self,
         group: &PeerGroup,
         peer: usize,
+        dtype: DataType,
     ) -> io::Result<Vec<u8>> {
         let (slot, _) = self.pending.as_ref().expect("live CUDA snapshot");
-        wait_for_producer(
-            &self.pool.context,
-            &slot.ready,
-            group,
-            std::slice::from_ref(&group.links[peer]),
-        )?;
+        let log = profile::direct_log();
+        let mut ready = profile::Timer::new(log.is_some());
+        ready.measure(|| {
+            wait_for_producer(
+                &self.pool.context,
+                &slot.ready,
+                group,
+                std::slice::from_ref(&group.links[peer]),
+            )
+        })?;
         let mut bytes = vec![0; self.bytes];
         let stream = self.pool.readback.cu_stream();
-        let completed = check("read CUDA send snapshot", unsafe {
-            sys::cuMemcpyDtoHAsync_v2(bytes.as_mut_ptr().cast(), slot.pointer, bytes.len(), stream)
-        })
-        .and_then(|()| {
-            check("complete CUDA send readback", unsafe {
-                sys::cuStreamSynchronize(stream)
+        let mut readback = profile::Timer::new(log.is_some());
+        let completed = readback.measure(|| {
+            check("read CUDA send snapshot", unsafe {
+                sys::cuMemcpyDtoHAsync_v2(
+                    bytes.as_mut_ptr().cast(),
+                    slot.pointer,
+                    bytes.len(),
+                    stream,
+                )
+            })
+            .and_then(|()| {
+                check("complete CUDA send readback", unsafe {
+                    sys::cuStreamSynchronize(stream)
+                })
             })
         });
         let (slot, reservation) = self.pending.take().expect("live CUDA snapshot");
@@ -164,6 +178,16 @@ impl Snapshot {
         self.pool.idle.lock().unwrap().push(slot);
         drop(reservation);
         group.live()?;
+        if let Some(log) = log {
+            profile::record_direct(
+                log,
+                (group.profile_group(), group.slot(), peer),
+                "readback",
+                dtype,
+                bytes.len(),
+                [ready.elapsed(), readback.elapsed(), Duration::ZERO],
+            );
+        }
         Ok(bytes)
     }
 }

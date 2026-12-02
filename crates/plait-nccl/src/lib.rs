@@ -2673,15 +2673,28 @@ fn try_cuda_peer_send(
         .cuda_send_snapshots
         .get()
         .expect("enabled CUDA snapshot pool");
-    let Some(staged) = pool
-        .stage(source, bytes, stream, admission.take_staging())
+    let log = profile::direct_log();
+    let mut staging = profile::Timer::new(log.is_some());
+    let Some(staged) = staging
+        .measure(|| pool.stage(source, bytes, stream, admission.take_staging()))
         .map_err(device_error)?
     else {
         return Ok(false);
     };
-    group
-        .send_cuda(peer, dtype, staged, admission)
+    let mut enqueue = profile::Timer::new(log.is_some());
+    enqueue
+        .measure(|| group.send_cuda(peer, dtype, staged, admission))
         .map_err(|error| set_error(format!("p2p send: {error}")))?;
+    if let Some(log) = log {
+        profile::record_direct(
+            log,
+            (group.profile_group(), comm.rank, peer),
+            "async_send",
+            dtype,
+            bytes,
+            [Duration::ZERO, staging.elapsed(), enqueue.elapsed()],
+        );
+    }
     Ok(true)
 }
 
