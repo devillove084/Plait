@@ -437,13 +437,47 @@ impl DeviceRuntime for PpuRuntime {
 
     fn copy_device_to_host(&self, source: u64, target: &mut [u8]) -> Result<(), BackendError> {
         let status = unsafe { (self.api.d2h)(source, target.as_mut_ptr().cast(), target.len()) };
-        if status == 0 {
-            let _ = unsafe { (self.api.sync)() };
-            Ok(())
-        } else {
-            Err(BackendError::Operation(format!(
+        if status != 0 {
+            return Err(BackendError::Operation(format!(
                 "plait_ppu_memcpy_d2h: {status}"
-            )))
+            )));
         }
+        let status = unsafe { (self.api.sync)() };
+        if status != 0 {
+            return Err(BackendError::Operation(format!("plait_ppu_sync: {status}")));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ppu_adapter_reports_a_failed_copy_completion() {
+        unsafe extern "C" fn upload(_: u64, _: *const c_void, _: usize) -> i32 {
+            0
+        }
+
+        unsafe extern "C" fn download(_: u64, _: *mut c_void, _: usize) -> i32 {
+            0
+        }
+
+        unsafe extern "C" fn synchronize() -> i32 {
+            17
+        }
+
+        let runtime = PpuRuntime {
+            api: Arc::new(PpuApi {
+                _library: libloading::os::unix::Library::this().into(),
+                h2d: upload,
+                d2h: download,
+                sync: synchronize,
+            }),
+        };
+        let error = runtime.copy_device_to_host(0, &mut [0; 4]).unwrap_err();
+        assert!(matches!(error, BackendError::Operation(message)
+            if message == "plait_ppu_sync: 17"));
     }
 }
