@@ -94,6 +94,9 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_RESUME_ADMISSION_TRACE check_trace PlaitResumeA
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PCI_RELOAD_TRACE check_trace PlaitPciReloadTrace \
     "ExpectedEvents FaultIsScoped FencedReadmission" \
     "${node_args[@]}" --bin plait-node pci_watch::tests::watcher_withdraws_a_readmitted_worker_after_live_reload
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_ACTIVE_SET_TRACE check_trace PlaitConcurrentActiveSetTrace \
+    "ExpectedEvents ActiveSetsAreAtomic PriorGrantsRemainReserved" \
+    "${node_args[@]}" --test cluster overlapping_peer_switches_commit_one_complete_active_set
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PROBE_CLOCK_TRACE check_trace PlaitProbeClockTrace \
     "ExpectedEvents RebasedProbeAge RevisionIgnoresClockSteps" \
     "${node_args[@]}" --bin plait-node hosted_probe::tests::probe_observations_keep_link_revision_across_clock_steps

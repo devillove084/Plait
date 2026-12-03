@@ -153,6 +153,12 @@ The neighboring group on the same host completes a collective under
 its existing grant. After release, the failed device still requires
 readmission before another group can reserve it.
 
+The [concurrent switch trace](PlaitConcurrentActiveSetTrace.tla) submits
+two overlapping two-group cutovers to different TCP voters. One set
+commits and the other receives the shared group's new epoch. An
+ordered reader sees the previous or complete committed set. The
+displaced versions enter drain with their grants still reserved.
+
 The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
 layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered
 slot lists with equivalence classes over worker coordinates. The four

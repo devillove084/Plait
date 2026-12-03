@@ -76,6 +76,250 @@ macro_rules! wait_value {
     }};
 }
 
+#[tokio::test]
+async fn overlapping_peer_switches_commit_one_complete_active_set() {
+    use plait_core::group::{
+        GroupAction, GroupError, GroupId, GroupLookup, GroupMember, GroupOperation, GroupOutcome,
+        GroupPhase, GroupReply, GroupResult, GroupTransition, GroupVersion, GroupView, HostMemory,
+        PeerEndpoint, ResourcePlan, WorkerDemand,
+    };
+
+    async fn apply(client: &mut Client, voter: NodeId, action: GroupAction) -> GroupResult {
+        client
+            .apply_group(
+                voter,
+                &GroupOperation {
+                    id: OpId::new(NodeId::random(), 1),
+                    action,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn view(client: &mut Client, voter: NodeId, version: GroupVersion) -> GroupView {
+        let GroupReply::Version(Some(view)) = client
+            .query_group(voter, GroupLookup::Version(version))
+            .await
+            .unwrap()
+        else {
+            panic!("missing version {version:?}");
+        };
+        view
+    }
+
+    async fn observe(client: &mut Client, voter: NodeId, groups: [GroupId; 3]) -> [u64; 3] {
+        let GroupOutcome::ActiveSet(epochs) = apply(
+            client,
+            voter,
+            GroupAction::ObserveActiveSet {
+                groups: groups.to_vec(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected an ordered active set");
+        };
+        let epochs = epochs.into_iter().collect::<BTreeMap<_, _>>();
+        groups.map(|group| epochs[&group].unwrap())
+    }
+
+    let voters = ids("peer-switch-voter", 3);
+    let (_nodes, addresses) = start_bootstrap(&voters).await;
+    let mut left = Client::new().await.unwrap();
+    let mut right = Client::new().await.unwrap();
+    let mut reader = Client::new().await.unwrap();
+    for (id, addr) in voters.iter().copied().zip(addresses) {
+        for client in [&mut left, &mut right, &mut reader] {
+            client.add_peer(id, addr.clone());
+        }
+    }
+    let host = NodeId::derive("peer-switch-compute-host");
+    let groups = ["left", "shared", "right"].map(|name| GroupId(NodeId::derive(name)));
+    let voter = voters[0];
+    apply(
+        &mut left,
+        voter,
+        GroupAction::SetHostMemory {
+            host,
+            capacity: HostMemory {
+                bytes: 64,
+                pinned_bytes: 0,
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    for (index, group) in groups.into_iter().enumerate() {
+        for epoch in 1..=2 {
+            let ordinal = index as u32 * 2 + epoch as u32 - 1;
+            let device = DeviceId::new(host, ordinal);
+            let version = GroupVersion { group, epoch };
+            apply(
+                &mut left,
+                voter,
+                GroupAction::RegisterWorker {
+                    device,
+                    incarnation: 1,
+                    device_bytes: 16,
+                },
+            )
+            .await
+            .unwrap();
+            apply(
+                &mut left,
+                voter,
+                GroupAction::Prepare {
+                    group,
+                    expected_epoch: epoch - 1,
+                    resources: ResourcePlan {
+                        workers: BTreeMap::from([(
+                            device,
+                            WorkerDemand {
+                                incarnation: 1,
+                                device_bytes: 8,
+                            },
+                        )]),
+                        hosts: BTreeMap::from([(
+                            host,
+                            HostMemory {
+                                bytes: 8,
+                                pinned_bytes: 0,
+                            },
+                        )]),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let grant = view(&mut left, voter, version).await.grants[0];
+            apply(
+                &mut left,
+                voter,
+                GroupAction::PublishEndpoint(GroupMember {
+                    grant,
+                    endpoint: PeerEndpoint {
+                        address: ([127, 0, 0, 1], 9400 + ordinal as u16).into(),
+                        ticket: [ordinal as u8; 16],
+                    },
+                }),
+            )
+            .await
+            .unwrap();
+            let manifest = view(&mut left, voter, version)
+                .await
+                .manifest
+                .unwrap()
+                .digest();
+            apply(&mut left, voter, GroupAction::Ready { grant, manifest })
+                .await
+                .unwrap();
+            if epoch == 1 {
+                apply(&mut left, voter, GroupAction::Activate(version))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    let trace = std::env::var_os("PLAIT_TLC_ACTIVE_SET_TRACE").is_some();
+    let observe_trace = |event, [a, b, c]: [u64; 3]| {
+        if trace {
+            println!(
+                "PLAIT_TLC_ACTIVE_SET_TRACE [event |-> \"{event}\", active |-> <<{a}, {b}, {c}>>]"
+            );
+        }
+    };
+    let before = observe(&mut reader, voters[2], groups).await;
+    assert_eq!(before, [1, 1, 1]);
+    observe_trace("before", before);
+    let switch = |pair: [GroupId; 2]| GroupAction::SwitchActiveSet {
+        transitions: pair
+            .map(|group| GroupTransition {
+                group,
+                expected: Some(1),
+                target: Some(2),
+            })
+            .to_vec(),
+    };
+    let [a, b, c] = groups;
+    let (left_result, right_result, during) = tokio::join!(
+        apply(&mut left, voters[0], switch([a, b])),
+        apply(&mut right, voters[1], switch([b, c])),
+        observe(&mut reader, voters[2], groups),
+    );
+    let rejected = Err(GroupError::GroupSetChanged {
+        group: b,
+        current: Some(2),
+    });
+    let (winner, expected) = if left_result.is_ok() {
+        assert_eq!(
+            left_result,
+            Ok(GroupOutcome::ActiveSet(vec![(a, Some(2)), (b, Some(2))]))
+        );
+        assert_eq!(right_result, rejected);
+        ("left", [2, 2, 1])
+    } else {
+        assert_eq!(left_result, rejected);
+        assert_eq!(
+            right_result,
+            Ok(GroupOutcome::ActiveSet(vec![(b, Some(2)), (c, Some(2))]))
+        );
+        ("right", [1, 2, 2])
+    };
+    assert!(
+        during == before || during == expected,
+        "observed partial switch"
+    );
+    observe_trace("concurrent_read", during);
+    let rejected = if winner == "left" {
+        right_result
+    } else {
+        left_result
+    };
+    let Err(GroupError::GroupSetChanged {
+        current: Some(rejected_epoch),
+        ..
+    }) = rejected
+    else {
+        unreachable!("the losing switch was rejected above");
+    };
+    if trace {
+        println!(
+            "PLAIT_TLC_ACTIVE_SET_TRACE [event |-> \"receipts\", winner |-> \"{winner}\", rejectedEpoch |-> {rejected_epoch}]"
+        );
+    }
+
+    for &voter in &voters[1..] {
+        assert_eq!(observe(&mut reader, voter, groups).await, expected);
+    }
+    let applied = observe(&mut reader, voter, groups).await;
+    assert_eq!(applied, expected);
+    let mut draining = 0;
+    let mut held = 0;
+    for (group, active) in groups.into_iter().zip(expected) {
+        let old = view(&mut reader, voter, GroupVersion { group, epoch: 1 }).await;
+        let new = view(&mut reader, voter, GroupVersion { group, epoch: 2 }).await;
+        let phases = if active == 2 {
+            (GroupPhase::Draining, GroupPhase::Active)
+        } else {
+            (GroupPhase::Active, GroupPhase::Ready)
+        };
+        assert_eq!((old.phase, new.phase), phases);
+        assert_ne!(old.grants[0].device, new.grants[0].device);
+        draining += usize::from(old.phase == GroupPhase::Draining);
+        held += old.grants.len() - old.released.len();
+    }
+    assert_eq!((draining, held), (2, 3));
+    if trace {
+        let [a, b, c] = applied;
+        println!(
+            "PLAIT_TLC_ACTIVE_SET_TRACE [event |-> \"final\", active |-> <<{a}, {b}, {c}>>, draining |-> {draining}, held |-> {held}]"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn native_host_expiry_promotes_an_idle_standby_and_keeps_old_fences() {
