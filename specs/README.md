@@ -138,6 +138,14 @@ the sample time from its clock, the reported age and the measured round
 trip. Source revisions survive both clock changes, and an age larger
 than the observer time causes the sample to be dropped.
 
+The [ECC grant trace](PlaitEccGrantTrace.tla) injects the Ascend
+uncorrectable HBM error at the stream synchronization boundary. The
+C ABI call fails and leaves its output intact. The TCP voter revokes the
+worker's authorization and retains its reservation until release.
+The neighboring group on the same host completes a collective under
+its existing grant. After release, the failed device still requires
+readmission before another group can reserve it.
+
 The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
 layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered
 slot lists with equivalence classes over worker coordinates. The four

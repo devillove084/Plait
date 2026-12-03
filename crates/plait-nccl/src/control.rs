@@ -1,5 +1,8 @@
 //! Join a communicator using device grants and endpoints from the control plane.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;

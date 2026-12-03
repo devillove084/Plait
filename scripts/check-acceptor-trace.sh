@@ -92,6 +92,9 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PCI_RELOAD_TRACE check_trace PlaitPciReloadTrac
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PROBE_CLOCK_TRACE check_trace PlaitProbeClockTrace \
     "ExpectedEvents RebasedProbeAge RevisionIgnoresClockSteps" \
     -p plait-node --no-default-features --bin plait-node hosted_probe::tests::probe_observations_keep_link_revision_across_clock_steps
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_ECC_GRANT_TRACE check_trace PlaitEccGrantTrace \
+    "ExpectedEvents FailedGrantClosesBeforeRelease NeighborRetainsGrant" \
+    -p plait-nccl --features control --lib control::tests::uncorrectable_ecc_revokes_only_its_grant_and_keeps_the_device_fenced
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_P2P_DELIVERY_TRACE check_trace PlaitPeerDeliveryTrace \
     "ExpectedEvents UploadBeforeCancellation CancellationFencesNextUpload" \
     -p plait-nccl --lib peer::tests::grouped_point_to_point_does_not_publish_after_cancellation

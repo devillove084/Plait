@@ -30,6 +30,9 @@ serde.workspace = true
 sha2.workspace = true
 pyo3 = { version = "0.23", optional = true, features = ["extension-module"] }
 
+[dev-dependencies]
+plait-node = { path = "../plait-node", default-features = false }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 plait-rdma = { workspace = true, optional = true }
 
