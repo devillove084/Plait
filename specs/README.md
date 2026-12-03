@@ -132,6 +132,12 @@ gets a higher incarnation and fence after release, and a delayed
 old-grant fault report is rejected. Removing the replacement creates a
 new drain and leaves the neighboring grant unchanged.
 
+The [probe clock trace](PlaitProbeClockTrace.tla) checks serialized link
+samples across observer and source clock steps. The observer reconstructs
+the sample time from its clock, the reported age and the measured round
+trip. Source revisions survive both clock changes, and an age larger
+than the observer time causes the sample to be dropped.
+
 The [expert scope geometry model](PlaitExpertPeerAxes.tla) checks 32 legal
 layouts with DP, PP, PCP, and TP sizes up to two. It compares the ordered
 slot lists with equivalence classes over worker coordinates. The four

@@ -89,6 +89,9 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_RESUME_ADMISSION_TRACE check_trace PlaitResumeA
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PCI_RELOAD_TRACE check_trace PlaitPciReloadTrace \
     "ExpectedEvents FaultIsScoped FencedReadmission" \
     -p plait-node --bin plait-node pci_watch::tests::watcher_withdraws_a_readmitted_worker_after_live_reload
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PROBE_CLOCK_TRACE check_trace PlaitProbeClockTrace \
+    "ExpectedEvents RebasedProbeAge RevisionIgnoresClockSteps" \
+    -p plait-node --no-default-features --bin plait-node hosted_probe::tests::probe_observations_keep_link_revision_across_clock_steps
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_P2P_DELIVERY_TRACE check_trace PlaitPeerDeliveryTrace \
     "ExpectedEvents UploadBeforeCancellation CancellationFencesNextUpload" \
     -p plait-nccl --lib peer::tests::grouped_point_to_point_does_not_publish_after_cancellation

@@ -318,6 +318,50 @@ mod tests {
     }
 
     #[test]
+    fn probe_observations_keep_link_revision_across_clock_steps() {
+        let trace = std::env::var_os("PLAIT_TLC_PROBE_CLOCK_TRACE").is_some();
+        let readings = [
+            ("observer_ahead", 1_000, 157_000, 100, 40, 7, Some(156_860)),
+            ("observer_rollback", 1_000, 700, 100, 40, 7, Some(560)),
+            ("source_rollback", 30, 900, 20, 30, 8, Some(850)),
+            ("age_underflow", 30, 25, 20, 10, 8, None),
+        ];
+        for (event, source_wall, now, age, rtt, revision, expected) in readings {
+            let mut sample = source_sample();
+            sample.sampled_at_ms = source_wall;
+            let payload = serde_json::to_vec(&SnapshotSample {
+                sample,
+                timing: Some(SampleTiming {
+                    age_ms: age,
+                    revision,
+                }),
+            })
+            .unwrap();
+            let reading: SnapshotSample = serde_json::from_slice(&payload).unwrap();
+            let observed = reading.observe(now, Duration::from_millis(rtt));
+            assert_eq!(
+                observed
+                    .as_ref()
+                    .map(|record| record.observer_sampled_at_ms),
+                expected,
+            );
+            let (accepted, observed_at, observed_revision) = match observed {
+                Some(record) => {
+                    assert_eq!(record.revision, revision);
+                    assert_eq!(record.sample, sample);
+                    ("TRUE", record.observer_sampled_at_ms, record.revision)
+                }
+                None => ("FALSE", 0, 0),
+            };
+            if trace {
+                println!(
+                    "PLAIT_TLC_PROBE_CLOCK_TRACE [event |-> \"{event}\", sourceWall |-> {source_wall}, now |-> {now}, age |-> {age}, rtt |-> {rtt}, sourceRevision |-> {revision}, accepted |-> {accepted}, observedAt |-> {observed_at}, revision |-> {observed_revision}]",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn legacy_snapshot_retains_the_source_timestamp() {
         let sample = source_sample();
         let encoded = serde_json::to_vec(&sample).unwrap();
