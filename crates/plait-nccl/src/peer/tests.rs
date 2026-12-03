@@ -655,6 +655,100 @@ fn striped_tcp_keeps_tensor_order_and_shares_one_collective_sequence() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn direct_striped_groups() -> Vec<Arc<PeerGroup>> {
+    let (mut listeners, endpoints) = striped_listeners([3, 3]);
+    for listener in &mut listeners {
+        listener.direct_tcp_stripes = 4;
+    }
+    connect_test_groups(listeners, endpoints, Duration::from_secs(8))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_tcp_stripes_preserve_bidirectional_fifo_and_collectives() {
+    thread::scope(|scope| {
+        for group in direct_striped_groups() {
+            scope.spawn(move || {
+                let other = 1 - group.slot;
+                assert_eq!(group.link(other).direct_stripes.len(), 3);
+                assert_eq!(group.link(other).stripes.len(), 2);
+                let count = MIN_DIRECT_STRIPE_BYTES + 7;
+                let pattern = |slot| {
+                    (0..count)
+                        .map(|i| (i * 19 + (i / 1021) + slot * 13) as u8)
+                        .collect::<Vec<_>>()
+                };
+                group.send_metadata(other, vec![group.slot as u8]).unwrap();
+                group
+                    .send(other, DataType::Uint8, pattern(group.slot))
+                    .unwrap();
+                group.send(other, DataType::Uint8, vec![77; 13]).unwrap();
+                let reduce = Collective::AllReduce(DataType::Uint8, ReduceOp::Sum);
+                assert_eq!(group.execute(reduce, &[1, 2, 3]).unwrap(), [2, 4, 6]);
+                assert_eq!(group.recv_metadata(other).unwrap(), [other as u8]);
+                assert_eq!(
+                    group.recv(other, DataType::Uint8, count).unwrap(),
+                    pattern(other)
+                );
+                assert_eq!(group.recv(other, DataType::Uint8, 13).unwrap(), [77; 13]);
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn striped_direct_disconnect_leaves_destination_untouched() {
+    let peers = direct_striped_groups();
+    let count = MIN_DIRECT_STRIPE_BYTES + 7;
+    let link = peers[0].link(1);
+    let mut direct = &link.direct;
+    direct
+        .write_all(&direct_header(DataType::Uint8 as u8, count))
+        .unwrap();
+    direct.write_all(&[7; 8192]).unwrap();
+    link.direct_stripes[0].shutdown(Shutdown::Both).unwrap();
+
+    let mut comm = Comm::with_peers(peers[1].clone(), 1, 2, 1, Box::new(HostDevice));
+    let mut output = vec![219u8; count];
+    assert_eq!(
+        ncclRecv(
+            output.as_mut_ptr().cast(),
+            count,
+            DataType::Uint8 as i32,
+            0,
+            &mut comm,
+            7 as *mut c_void,
+        ),
+        NCCL_INVALID_USAGE
+    );
+    let mut async_error = NCCL_SUCCESS;
+    assert_eq!(
+        ncclCommGetAsyncError(&mut comm, &mut async_error),
+        NCCL_SUCCESS
+    );
+    assert_eq!(async_error, NCCL_REMOTE_ERROR);
+    assert!(peers[1].is_failed());
+    assert!(output.iter().all(|byte| *byte == 219));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_tcp_stripe_count_must_match_at_bootstrap() {
+    let (mut listeners, endpoints) = striped_listeners([1, 1]);
+    listeners[0].direct_tcp_stripes = 4;
+    let right = listeners.pop().unwrap();
+    let left = listeners.pop().unwrap();
+    thread::scope(|scope| {
+        let timeout = Duration::from_secs(2);
+        let left_members = endpoints.clone();
+        let dialer = scope.spawn(move || left.connect(0, left_members, timeout));
+        assert!(right.connect(1, endpoints, timeout).is_err());
+        assert!(dialer.join().unwrap().is_err());
+    });
+}
+
 #[test]
 fn four_peer_bf16_pipeline_reduces_in_slot_order_with_an_uneven_tail() {
     let operation = Collective::AllReduce(DataType::Bfloat16, ReduceOp::Sum);

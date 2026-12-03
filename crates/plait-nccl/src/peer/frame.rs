@@ -94,6 +94,148 @@ pub(super) fn write_direct(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn write_direct_striped(
+    stream: &TcpStream,
+    stripes: &[TcpStream],
+    collective: &TcpStream,
+    header: &[u8],
+    data: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    // Descriptors stay in the direct FIFO. Each lane carries its payload
+    // range in that same message order.
+    write_direct(stream, collective, header, &[], timeout)?;
+    let chunk_bytes = data.len().div_ceil(1 + stripes.len());
+    let lanes = std::iter::once(stream).chain(stripes);
+    transfer_direct_chunks(
+        collective,
+        lanes.zip(data.chunks(chunk_bytes).map(DirectChunk::Send)),
+        libc::POLLOUT,
+        timeout,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_direct_striped(
+    stream: &TcpStream,
+    stripes: &[TcpStream],
+    collective: &TcpStream,
+    data: &mut [u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let chunk_bytes = data.len().div_ceil(1 + stripes.len());
+    let lanes = std::iter::once(stream).chain(stripes);
+    transfer_direct_chunks(
+        collective,
+        lanes.zip(data.chunks_mut(chunk_bytes).map(DirectChunk::Receive)),
+        libc::POLLIN,
+        timeout,
+    )
+}
+
+#[cfg(target_os = "linux")]
+enum DirectChunk<'a> {
+    Send(&'a [u8]),
+    Receive(&'a mut [u8]),
+}
+
+#[cfg(target_os = "linux")]
+impl DirectChunk<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Send(data) => data.len(),
+            Self::Receive(data) => data.len(),
+        }
+    }
+
+    fn progress(&mut self, stream: &TcpStream, offset: usize) -> io::Result<usize> {
+        // Only the syscall uses the buffer. Keep the base descriptor in
+        // blocking mode for the shared direct FIFO's header reads.
+        let (bytes, zero) = unsafe {
+            match self {
+                Self::Send(data) => {
+                    let data = &data[offset..];
+                    (
+                        libc::send(
+                            stream.as_raw_fd(),
+                            data.as_ptr().cast(),
+                            data.len(),
+                            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                        ),
+                        io::ErrorKind::WriteZero,
+                    )
+                }
+                Self::Receive(data) => {
+                    let data = &mut data[offset..];
+                    (
+                        libc::recv(
+                            stream.as_raw_fd(),
+                            data.as_mut_ptr().cast(),
+                            data.len(),
+                            libc::MSG_DONTWAIT,
+                        ),
+                        io::ErrorKind::UnexpectedEof,
+                    )
+                }
+            }
+        };
+        let result = usize::try_from(bytes).map_err(|_| io::Error::last_os_error());
+        socket_progress(result, zero)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn transfer_direct_chunks<'a>(
+    collective: &TcpStream,
+    lanes: impl Iterator<Item = (&'a TcpStream, DirectChunk<'a>)>,
+    event: libc::c_short,
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut lanes: Vec<_> = lanes.map(|(socket, chunk)| (socket, chunk, 0)).collect();
+    let control = libc::pollfd {
+        fd: collective.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    let mut waiting = Vec::with_capacity(1 + lanes.len());
+    let mut deadline = phase_deadline(timeout)?;
+    loop {
+        let mut progressed = false;
+        waiting.clear();
+        waiting.push(control);
+        for (socket, chunk, offset) in &mut lanes {
+            if *offset == chunk.len() {
+                continue;
+            }
+            let bytes = chunk.progress(socket, *offset)?;
+            *offset += bytes;
+            progressed |= bytes != 0;
+            if *offset < chunk.len() {
+                waiting.push(libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: event | libc::POLLRDHUP,
+                    revents: 0,
+                });
+            }
+        }
+        if waiting.len() == 1 {
+            return Ok(());
+        }
+        if progressed {
+            deadline = phase_deadline(timeout)?;
+        }
+        wait_ready(&mut waiting, deadline)?;
+        let closed = libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+        if waiting.iter().any(|fd| fd.revents & closed != 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "peer connection closed during striped direct transfer",
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn read(
     mut stream: &TcpStream,

@@ -60,6 +60,18 @@ idle buffers when it needs the space. Buffers in use keep their reservation
 until the transfer finishes. If the budget cannot cover a cache allocation,
 the transfer uses its per-call receive buffer.
 
+### Configure TCP parallelism for large point-to-point tensors
+
+On Linux, set `PLAIT_NCCL_P2P_TCP_STRIPES` to the same integer from
+1 to 4 on all workers before creating the communicator. The default is
+1. A mismatch fails group setup.
+
+Links between distinct endpoint IPs use the requested number of direct
+connections for tensors of at least 1 MiB. The primary connection also
+carries descriptors, metadata, and smaller tensors in FIFO order.
+Delivery waits for every payload range. Collective connections stay
+available for concurrent operations and carry disconnect notifications.
+
 ### Pass a CANN stream from PyTorch
 
 When calling Plait with raw `torch_npu` device pointers, synchronize the

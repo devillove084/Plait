@@ -62,6 +62,10 @@ fn try_local_setup<T>(slot: usize, stage: &str, result: io::Result<T>) -> Option
 const BASE_TCP_LANES: usize = 2;
 const MAX_TCP_STRIPES: usize = 4;
 const EXTRA_TCP_LANE: u8 = 0x80;
+const DIRECT_TCP_LANE: u8 = 0x40;
+const DIRECT_STRIPE_START: usize = BASE_TCP_LANES + MAX_TCP_STRIPES - 1;
+#[cfg(target_os = "linux")]
+const MIN_DIRECT_STRIPE_BYTES: usize = 1024 * 1024;
 const REPLICATED_EXCHANGE: u8 = 2;
 const MIN_MULTI_PIPELINE_SHARD_BYTES: usize = 4 * frame::PIPELINE_BLOCK_BYTES;
 
@@ -75,6 +79,7 @@ pub struct Listener {
     local_shm: bool,
     local_ipc: bool,
     tcp_stripes: usize,
+    direct_tcp_stripes: usize,
     reuse_stripe_scratch: bool,
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     rdma: Option<rdma::Options>,
@@ -154,19 +159,14 @@ impl Listener {
                 "PLAIT_NCCL_PEER_RDMA requires a Linux build with the rdma feature",
             ));
         }
-        let tcp_stripes = match std::env::var("PLAIT_NCCL_TCP_STRIPES") {
-            Err(std::env::VarError::NotPresent) => 1,
-            value => value
-                .ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .filter(|width| (1..=MAX_TCP_STRIPES).contains(width))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "PLAIT_NCCL_TCP_STRIPES must be between 1 and 4",
-                    )
-                })?,
-        };
+        let tcp_stripes = tcp_width("PLAIT_NCCL_TCP_STRIPES")?;
+        let direct_tcp_stripes = tcp_width("PLAIT_NCCL_P2P_TCP_STRIPES")?;
+        if direct_tcp_stripes > 1 && !cfg!(target_os = "linux") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "PLAIT_NCCL_P2P_TCP_STRIPES requires Linux",
+            ));
+        }
         Ok(Self {
             socket,
             endpoint,
@@ -178,6 +178,7 @@ impl Listener {
             local_shm,
             local_ipc,
             tcp_stripes,
+            direct_tcp_stripes,
             reuse_stripe_scratch: std::env::var("PLAIT_NCCL_TCP_REUSE_SCRATCH").as_deref()
                 == Ok("1"),
             #[cfg(all(target_os = "linux", feature = "rdma"))]
@@ -314,6 +315,13 @@ impl Listener {
             digest.update(manifest);
             manifest = digest.finalize().into();
         }
+        if self.direct_tcp_stripes > 1 {
+            let mut digest = Sha256::new();
+            digest.update(b"plait-peer-direct-tcp-stripes-v1");
+            digest.update([self.direct_tcp_stripes as u8]);
+            digest.update(manifest);
+            manifest = digest.finalize().into();
+        }
         #[cfg(all(target_os = "linux", feature = "rdma"))]
         if self.rdma.is_some() {
             let mut digest = Sha256::new();
@@ -371,6 +379,7 @@ impl Listener {
     ) -> io::Result<Vec<[Option<Link>; SCOPES]>> {
         let slot = bootstrap.slot;
         if members.len() != expected.len()
+            || SCOPES > usize::from(DIRECT_TCP_LANE) / MAX_TCP_STRIPES
             || members.len() > i32::MAX as usize
             || members.get(slot) != Some(&self.endpoint)
             || members
@@ -396,19 +405,26 @@ impl Listener {
             .collect::<Vec<_>>();
         let scope_sizes: [usize; SCOPES] =
             std::array::from_fn(|scope| expected.iter().filter(|axes| axes[scope]).count());
-        let widths: Vec<[usize; SCOPES]> = members
+        let widths: Vec<[LaneWidth; SCOPES]> = members
             .iter()
             .zip(expected)
             .map(|(member, axes)| {
                 std::array::from_fn(|scope| {
                     if !axes[scope] {
-                        0
-                    } else if scope_sizes[scope] == 2
-                        && member.address.ip() != self.endpoint.address.ip()
-                    {
-                        1 + self.tcp_stripes
-                    } else {
-                        BASE_TCP_LANES
+                        return LaneWidth::default();
+                    }
+                    let cross_host = member.address.ip() != self.endpoint.address.ip();
+                    LaneWidth {
+                        ordinary: if scope_sizes[scope] == 2 && cross_host {
+                            1 + self.tcp_stripes
+                        } else {
+                            BASE_TCP_LANES
+                        },
+                        direct_extra: if cross_host {
+                            self.direct_tcp_stripes - 1
+                        } else {
+                            0
+                        },
                     }
                 })
             })
@@ -432,7 +448,13 @@ impl Listener {
                 row[scope] = match (collective, direct) {
                     (Some(collective), Some(direct)) => {
                         collective.set_nonblocking(true)?;
-                        let stripes: Vec<_> = extra.into_iter().flatten().collect();
+                        let mut extra = extra.into_iter();
+                        let stripes: Vec<_> = extra
+                            .by_ref()
+                            .take(DIRECT_STRIPE_START - BASE_TCP_LANES)
+                            .flatten()
+                            .collect();
+                        let direct_stripes = extra.flatten().collect();
                         for socket in &stripes {
                             socket.set_nonblocking(true)?;
                         }
@@ -445,6 +467,7 @@ impl Listener {
                             direct_write: Mutex::new(None),
                             direct_read: Mutex::new(()),
                             direct,
+                            direct_stripes,
                         })
                     }
                     (None, None) if index == slot || !expected[index][scope] => None,
@@ -465,25 +488,65 @@ struct GrantBinding {
     local_grant: plait_core::group::WorkerGrant,
 }
 
-type WireLanes = [Option<TcpStream>; 1 + MAX_TCP_STRIPES];
+type WireLanes = [Option<TcpStream>; DIRECT_STRIPE_START + MAX_TCP_STRIPES - 1];
+
+#[derive(Default)]
+struct LaneWidth {
+    ordinary: usize,
+    direct_extra: usize,
+}
+
+impl LaneWidth {
+    fn slots(&self) -> impl Iterator<Item = usize> {
+        (0..self.ordinary).chain(DIRECT_STRIPE_START..DIRECT_STRIPE_START + self.direct_extra)
+    }
+
+    fn contains(&self, socket: usize) -> bool {
+        socket < self.ordinary
+            || (DIRECT_STRIPE_START..DIRECT_STRIPE_START + self.direct_extra).contains(&socket)
+    }
+}
 
 fn wire_lane(scope: usize, socket: usize) -> u8 {
     if socket < BASE_TCP_LANES {
         (scope * BASE_TCP_LANES + socket) as u8
-    } else {
+    } else if socket < DIRECT_STRIPE_START {
         EXTRA_TCP_LANE | (scope * MAX_TCP_STRIPES + socket - BASE_TCP_LANES) as u8
+    } else {
+        DIRECT_TCP_LANE | (scope * MAX_TCP_STRIPES + socket - DIRECT_STRIPE_START) as u8
     }
 }
 
-fn wire_lane_location(lane: u8) -> (usize, usize) {
-    let index = usize::from(lane & !EXTRA_TCP_LANE);
-    if lane & EXTRA_TCP_LANE == 0 {
-        (index / BASE_TCP_LANES, index % BASE_TCP_LANES)
-    } else {
-        (
+fn wire_lane_location(lane: u8) -> Option<(usize, usize)> {
+    let flags = lane & (EXTRA_TCP_LANE | DIRECT_TCP_LANE);
+    let index = usize::from(lane ^ flags);
+    match flags {
+        0 => Some((index / BASE_TCP_LANES, index % BASE_TCP_LANES)),
+        EXTRA_TCP_LANE => Some((
             index / MAX_TCP_STRIPES,
             BASE_TCP_LANES + index % MAX_TCP_STRIPES,
-        )
+        )),
+        DIRECT_TCP_LANE => Some((
+            index / MAX_TCP_STRIPES,
+            DIRECT_STRIPE_START + index % MAX_TCP_STRIPES,
+        )),
+        _ => None,
+    }
+}
+
+fn tcp_width(variable: &str) -> io::Result<usize> {
+    match std::env::var(variable) {
+        Err(std::env::VarError::NotPresent) => Ok(1),
+        value => value
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|width| (1..=MAX_TCP_STRIPES).contains(width))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{variable} must be between 1 and {MAX_TCP_STRIPES}"),
+                )
+            }),
     }
 }
 
@@ -518,20 +581,26 @@ impl Bootstrap {
     fn accept_lower<const SCOPES: usize>(
         &self,
         listener: &TcpListener,
-        widths: &[[usize; SCOPES]],
+        widths: &[[LaneWidth; SCOPES]],
         incoming: &mut [[WireLanes; SCOPES]],
     ) -> io::Result<()> {
-        for _ in 0..widths.iter().flatten().sum() {
+        let connections: usize = widths
+            .iter()
+            .flatten()
+            .map(|width| width.ordinary + width.direct_extra)
+            .sum();
+        for _ in 0..connections {
             let mut stream = accept(listener, self.deadline)?;
             configure(&stream, remaining(self.deadline)?)?;
             let mut hello = [0; 45];
             stream.read_exact(&mut hello)?;
             let source = u32::from_le_bytes(hello[4..8].try_into().unwrap()) as usize;
             let lane = hello[44];
-            let (scope, socket) = wire_lane_location(lane);
+            let (scope, socket) = wire_lane_location(lane)
+                .ok_or_else(|| io::Error::other("invalid peer wire lane"))?;
             if source >= self.slot
                 || scope >= SCOPES
-                || socket >= widths[source][scope]
+                || !widths[source][scope].contains(socket)
                 || incoming[source][scope][socket].is_some()
                 || hello != greeting(&self.manifest, source, self.slot, lane)
             {
@@ -547,15 +616,15 @@ impl Bootstrap {
     fn dial_higher<const SCOPES: usize>(
         &self,
         members: &[Endpoint],
-        widths: &[[usize; SCOPES]],
+        widths: &[[LaneWidth; SCOPES]],
         outgoing: &mut [[WireLanes; SCOPES]],
     ) -> io::Result<()> {
         for (offset, ((member, scopes), widths)) in
             members.iter().zip(outgoing).zip(widths).enumerate()
         {
             let target = self.slot + 1 + offset;
-            for (scope, (pair, &width)) in scopes.iter_mut().zip(widths).enumerate() {
-                for (socket, destination) in pair.iter_mut().take(width).enumerate() {
+            for (scope, (pair, width)) in scopes.iter_mut().zip(widths).enumerate() {
+                for socket in width.slots() {
                     let lane = wire_lane(scope, socket);
                     let mut stream =
                         TcpStream::connect_timeout(&member.address, remaining(self.deadline)?)?;
@@ -567,7 +636,7 @@ impl Bootstrap {
                         return Err(io::Error::other("wrong peer group acknowledgement"));
                     }
                     configure(&stream, self.timeout)?;
-                    *destination = Some(stream);
+                    pair[socket] = Some(stream);
                 }
             }
         }
@@ -623,6 +692,7 @@ struct Link {
     #[cfg(all(target_os = "linux", feature = "rdma"))]
     rdma: Option<rdma::Lane>,
     direct: TcpStream,
+    direct_stripes: Vec<TcpStream>,
     direct_write: Mutex<Option<SyncSender<DirectMessage>>>,
     direct_read: Mutex<()>,
 }
@@ -981,7 +1051,7 @@ impl PeerGroup {
         for link in self.links.iter().flatten() {
             let _ = link.collective.shutdown(Shutdown::Both);
             let _ = link.direct.shutdown(Shutdown::Both);
-            for stripe in &link.stripes {
+            for stripe in link.stripes.iter().chain(&link.direct_stripes) {
                 let _ = stripe.shutdown(Shutdown::Both);
             }
             #[cfg(all(target_os = "linux", feature = "rdma"))]
@@ -1797,6 +1867,12 @@ impl PeerGroup {
             #[cfg(target_os = "linux")]
             let collective = link.collective.try_clone()?;
             #[cfg(target_os = "linux")]
+            let direct_stripes = link
+                .direct_stripes
+                .iter()
+                .map(TcpStream::try_clone)
+                .collect::<io::Result<Vec<_>>>()?;
+            #[cfg(target_os = "linux")]
             let timeout = self.timeout;
             let group = Arc::downgrade(self);
             let endpoint = (self.profile_group(), self.slot(), peer);
@@ -1834,7 +1910,24 @@ impl PeerGroup {
                         let mut wire = Timer::new(log.is_some());
                         #[cfg(target_os = "linux")]
                         let written = wire.measure(|| {
-                            frame::write_direct(&stream, &collective, &header, &payload, timeout)
+                            if striped_direct(kind, payload.len(), &direct_stripes) {
+                                frame::write_direct_striped(
+                                    &stream,
+                                    &direct_stripes,
+                                    &collective,
+                                    &header,
+                                    &payload,
+                                    timeout,
+                                )
+                            } else {
+                                frame::write_direct(
+                                    &stream,
+                                    &collective,
+                                    &header,
+                                    &payload,
+                                    timeout,
+                                )
+                            }
                         });
                         #[cfg(not(target_os = "linux"))]
                         let written = wire.measure(|| frame::write(&stream, &header, &payload));
@@ -1913,6 +2006,17 @@ impl PeerGroup {
                 ));
             }
             let mut payload = vec![0; bytes];
+            #[cfg(target_os = "linux")]
+            if striped_direct(kind, bytes, &link.direct_stripes) {
+                frame::read_direct_striped(
+                    stream,
+                    &link.direct_stripes,
+                    &link.collective,
+                    &mut payload,
+                    self.timeout,
+                )?;
+                return Ok(payload);
+            }
             stream.read_exact(&mut payload)?;
             Ok(payload)
         })();
@@ -1934,6 +2038,11 @@ fn direct_header(tag: u8, bytes: usize) -> [u8; 9] {
     header[0] = tag;
     header[1..].copy_from_slice(&(bytes as u64).to_le_bytes());
     header
+}
+
+#[cfg(target_os = "linux")]
+fn striped_direct(kind: DirectKind, bytes: usize, extra: &[TcpStream]) -> bool {
+    matches!(kind, DirectKind::Tensor(_)) && bytes >= MIN_DIRECT_STRIPE_BYTES && !extra.is_empty()
 }
 
 fn shard_ranges(bytes: usize, width: usize, world: usize) -> Vec<Range<usize>> {
