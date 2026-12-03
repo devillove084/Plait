@@ -817,4 +817,83 @@ mod tests {
             }
         });
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn striped_pipeline_disconnect_preserves_other_committed_scopes() {
+        let layout = std::array::from_fn::<_, 4, _>(|slot| {
+            DeviceId::new(
+                NodeId::from_bytes([(slot / 2 + 1) as u8; 16]),
+                (slot % 2) as u32,
+            )
+        });
+        let version = GroupVersion {
+            group: GroupId(NodeId::from_bytes([42; 16])),
+            epoch: 3,
+        };
+        let listeners: Vec<_> = layout
+            .iter()
+            .enumerate()
+            .map(|(slot, &device)| {
+                let address = ([127, 0, 0, (slot / 2 + 1) as u8], 0).into();
+                let grant = WorkerGrant {
+                    version,
+                    device,
+                    incarnation: 1,
+                    fence: 1,
+                };
+                let mut listener =
+                    RanklessListener::bind(address, [slot as u8; 16], grant).unwrap();
+                listener.listener.direct_tcp_stripes = 4;
+                listener
+            })
+            .collect();
+        let members: Vec<_> = listeners.iter().map(RanklessListener::member).collect();
+        let finished_scopes = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|work| {
+            for (slot, listener) in listeners.into_iter().enumerate() {
+                let members = members.clone();
+                let finished_scopes = &finished_scopes;
+                work.spawn(move || {
+                    let timeout = Duration::from_secs(5);
+                    let (tp, pp) = listener
+                        .connect_axes(members, &layout, 2, timeout, timeout)
+                        .unwrap();
+                    let peer = 1 - pp.slot();
+                    assert!(tp.link(1 - tp.slot()).direct_stripes.is_empty());
+                    assert_eq!(pp.link(peer).direct_stripes.len(), 3);
+
+                    let exchange = |value| {
+                        let bytes = crate::peer::MIN_DIRECT_STRIPE_BYTES + 15;
+                        if pp.slot() == 0 {
+                            pp.send(peer, DataType::Uint8, vec![value; bytes]).unwrap();
+                            assert_eq!(pp.recv(peer, DataType::Uint8, 1).unwrap(), [value]);
+                        } else {
+                            assert_eq!(
+                                pp.recv(peer, DataType::Uint8, bytes).unwrap(),
+                                vec![value; bytes],
+                            );
+                            pp.send(peer, DataType::Uint8, vec![value]).unwrap();
+                        }
+                    };
+                    exchange(3 + (slot % 2) as u8);
+                    if slot == 0 {
+                        pp.cancel();
+                    } else if slot == 2 {
+                        assert!(pp.recv(peer, DataType::Uint8, 1).is_err());
+                    }
+                    let first = (slot & !1) as u8;
+                    assert_eq!(
+                        tp.execute(Collective::AllGather(DataType::Uint8), &[slot as u8])
+                            .unwrap(),
+                        [first, first + 1],
+                    );
+                    if slot % 2 == 1 {
+                        exchange(99);
+                    }
+                    finished_scopes.lock().unwrap().push((tp, pp));
+                });
+            }
+        });
+    }
 }
