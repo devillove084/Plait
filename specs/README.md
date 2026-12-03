@@ -100,6 +100,12 @@ which covers voter loss, successor activation and retirement of the old voter.
 [Paxos Made Simple](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf) ·
 [Ordering tests](../crates/plait-consensus/tests/ordering.rs)
 
+The [partition recovery trace](PlaitPartitionRecoveryTrace.tla) drops
+messages in both directions between a proposer and the other two voters.
+The two connected voters apply the same decision while the isolated
+proposer applies nothing. After healing, all three apply that decision
+exactly once, including after a later watchdog sweep.
+
 The [decision sync trace](PlaitDecisionSyncTrace.tla) checks a three-voter
 TCP cluster after a voter is killed. The two survivors apply 72 new
 decisions. The restarted voter applies them, submits a contribution to

@@ -285,9 +285,25 @@ fn minority_cannot_commit_but_majority_can() {
 fn recovery_after_proposer_stops() {
     let ids = [node("a"), node("b"), node("c")];
     let mut sim = Sim::new(&ids);
-    sim.propose(ids[0], publish(11));
+    let proposal = sim.propose(ids[0], publish(11));
+    let trace = std::env::var_os("PLAIT_TLC_PARTITION_TRACE").is_some();
+    let observe = |event, sim: &Sim| {
+        if trace {
+            let [a, b, c] = ids.map(|id| sim.book(id).order.len());
+            let [value_a, value_b, value_c] =
+                ids.map(|id| sim.nodes[&id].applied_current_decision(proposal));
+            let boolean = |value| if value { "TRUE" } else { "FALSE" };
+            let survivors_match = boolean(value_b.is_some() && value_b == value_c);
+            let origin_matches = boolean(value_b.is_some() && value_b == value_a);
+            println!(
+                "PLAIT_TLC_PARTITION_TRACE [event |-> \"{event}\", applied |-> <<{a}, {b}, {c}>>, linksBlocked |-> {}, survivorsMatch |-> {survivors_match}, originMatches |-> {origin_matches}, survivorValue |-> {}]",
+                sim.blocked.len(),
+                sim.book(ids[1]).value
+            );
+        }
+    };
 
-    // Only B receives the preaccept. A and C are then partitioned away.
+    // Only B receives the preaccept before A is isolated from B and C.
     sim.deliver_where(|from, to, message| {
         *from == ids[0] && *to == ids[1] && matches!(message, Message::PreAccept { .. })
     });
@@ -295,6 +311,7 @@ fn recovery_after_proposer_stops() {
     sim.blocked.insert((ids[1], ids[0]));
     sim.blocked.insert((ids[0], ids[2]));
     sim.blocked.insert((ids[2], ids[0]));
+    observe("partitioned", &sim);
 
     for _ in 0..6 {
         sim.tick_all(120);
@@ -303,7 +320,17 @@ fn recovery_after_proposer_stops() {
     assert_eq!(sim.book(ids[1]).value, 11, "B must recover the value");
     assert_eq!(sim.book(ids[1]).order.len(), 1);
     assert_eq!(sim.book(ids[2]).order.len(), 1);
+    assert!(sim.book(ids[0]).order.is_empty());
     assert!(sim.recovers > 0);
+    let decision = sim.nodes[&ids[1]]
+        .applied_current_decision(proposal)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        sim.nodes[&ids[2]].applied_current_decision(proposal),
+        Some(&decision)
+    );
+    observe("majority_recovered", &sim);
 
     // Heal A. Its own watchdog should discover the committed value.
     sim.blocked.clear();
@@ -311,6 +338,19 @@ fn recovery_after_proposer_stops() {
     sim.pump();
     sim.assert_consistent(1);
     assert_eq!(sim.book(ids[0]).value, 11);
+    assert_eq!(
+        sim.nodes[&ids[0]].applied_current_decision(proposal),
+        Some(&decision)
+    );
+    observe("healed", &sim);
+
+    sim.tick_all(1_000);
+    sim.pump();
+    sim.assert_consistent(1);
+    for replica in sim.nodes.values() {
+        assert_eq!(replica.applied_current_decision(proposal), Some(&decision));
+    }
+    observe("quiescent", &sim);
 }
 
 #[test]

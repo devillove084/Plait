@@ -62,6 +62,9 @@ check_trace PlaitAcceptorTrace "TraceOrder OriginalVoteStable" \
     -p plait-node --lib storage::tests::initial_vote_survives_recovery_probes_compaction_and_restart
 check_trace PlaitRecoveredDecisionTrace "TraceOrder StableDecision" \
     -p plait-consensus --test ordering recovery_keeps_fast_decided_attributes_when_a_conflicting_voter_survives
+PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PARTITION_TRACE check_trace PlaitPartitionRecoveryTrace \
+    "ExpectedEvents MinorityFenced StableDecisionAfterHealing" \
+    -p plait-consensus --test ordering recovery_after_proposer_stops
 check_trace PlaitHandoffTrace "TraceOrder StableHandoff BallotsFenced" \
     -p plait-consensus --test ordering overlapping_majorities_choose_one_handoff_plan
 check_trace PlaitHandoffRecoveryTrace "TraceOrder CertifiedCut OnlyCertifiedRecovery" \
