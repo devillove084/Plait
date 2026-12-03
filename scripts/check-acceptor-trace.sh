@@ -58,8 +58,10 @@ CFG
     )
 }
 
+# These node traces use memory, local storage and TCP only.
+node_args=(-p plait-node --no-default-features)
 check_trace PlaitAcceptorTrace "TraceOrder OriginalVoteStable" \
-    -p plait-node --lib storage::tests::initial_vote_survives_recovery_probes_compaction_and_restart
+    "${node_args[@]}" --lib storage::tests::initial_vote_survives_recovery_probes_compaction_and_restart
 check_trace PlaitRecoveredDecisionTrace "TraceOrder StableDecision" \
     -p plait-consensus --test ordering recovery_keeps_fast_decided_attributes_when_a_conflicting_voter_survives
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PARTITION_TRACE check_trace PlaitPartitionRecoveryTrace \
@@ -79,22 +81,22 @@ PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_ACTIVATION_TRACE check_trace PlaitHandoffActiva
     -p plait-consensus --test ordering chosen_cut_recovers_a_pending_instance_after_its_proposer_crashes
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_DURABLE_HANDOFF_TRACE check_trace PlaitDurableHandoffTrace \
     "ExpectedEvents PersistedFences" \
-    -p plait-node --lib storage::tests::sealed_handoff_keeps_the_ballot_and_freezes_after_restart
+    "${node_args[@]}" --lib storage::tests::sealed_handoff_keeps_the_ballot_and_freezes_after_restart
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_TCP_HANDOFF_TRACE check_trace PlaitTcpHandoffTrace \
     "ExpectedEvents ProcessHandoff" \
-    -p plait-node --test cluster durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts
+    "${node_args[@]}" --test cluster durable_tcp_handoff_removes_a_dead_voter_after_the_initiator_restarts
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_DECISION_SYNC_TRACE check_trace PlaitDecisionSyncTrace \
     "ExpectedEvents SameHistoryAfterRestart" \
-    -p plait-node --test cluster durable_voter_learns_decisions_made_during_its_absence
+    "${node_args[@]}" --test cluster durable_voter_learns_decisions_made_during_its_absence
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_RESUME_ADMISSION_TRACE check_trace PlaitResumeAdmissionTrace \
     "ExpectedEvents AdmissionWaitsForHistory ExpiredSubmissionDoesNotApply" \
-    -p plait-node --test cluster restarted_voter_waits_for_missing_state_before_admitting_a_submission
+    "${node_args[@]}" --test cluster restarted_voter_waits_for_missing_state_before_admitting_a_submission
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PCI_RELOAD_TRACE check_trace PlaitPciReloadTrace \
     "ExpectedEvents FaultIsScoped FencedReadmission" \
-    -p plait-node --bin plait-node pci_watch::tests::watcher_withdraws_a_readmitted_worker_after_live_reload
+    "${node_args[@]}" --bin plait-node pci_watch::tests::watcher_withdraws_a_readmitted_worker_after_live_reload
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_PROBE_CLOCK_TRACE check_trace PlaitProbeClockTrace \
     "ExpectedEvents RebasedProbeAge RevisionIgnoresClockSteps" \
-    -p plait-node --no-default-features --bin plait-node hosted_probe::tests::probe_observations_keep_link_revision_across_clock_steps
+    "${node_args[@]}" --bin plait-node hosted_probe::tests::probe_observations_keep_link_revision_across_clock_steps
 PLAIT_TLC_TRACE_MARKER=PLAIT_TLC_ECC_GRANT_TRACE check_trace PlaitEccGrantTrace \
     "ExpectedEvents FailedGrantClosesBeforeRelease NeighborRetainsGrant" \
     -p plait-nccl --features control --lib control::tests::uncorrectable_ecc_revokes_only_its_grant_and_keeps_the_device_fenced

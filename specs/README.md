@@ -117,6 +117,7 @@ decision before its prerequisite. It compares the restored decision's
 ballot and ordering attributes and the recipient's local promises.
 Run both TCP trace checks with
 [`scripts/check-acceptor-trace.sh`](../scripts/check-acceptor-trace.sh).
+The trace suite builds its node tests with CPU and TCP support.
 Set `PLAIT_TLC_EVIDENCE_DIR` to retain the Rust test logs, generated
 `ObservedTrace.tla` and `ObservedTrace.cfg` files, and TLC output. Each
 invocation writes to a separate subdirectory and returns a nonzero exit
