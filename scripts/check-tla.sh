@@ -17,6 +17,7 @@ tlc -deadlock -config specs/PlaitPeerLocalBanks.cfg specs/PlaitPeerLocalBanks.tl
 tlc -deadlock -config specs/PlaitPeerLocalBanksAscend.cfg specs/PlaitPeerLocalBanks.tla
 tlc -deadlock -config specs/PlaitPeerLocalBanksAsyncInput.cfg specs/PlaitPeerLocalBanks.tla
 tlc -deadlock -config specs/PlaitPeerDeferredOutput.cfg specs/PlaitPeerDeferredOutput.tla
+tlc -deadlock -config specs/PlaitPeerAscendRetirement.cfg specs/PlaitPeerAscendRetirement.tla
 tlc -deadlock -config specs/PlaitWalCheckpoint.cfg specs/PlaitWalCheckpoint.tla
 tlc -deadlock -config specs/PlaitMembershipFence.cfg specs/PlaitMembershipFence.tla
 tlc -deadlock -config specs/PlaitMembershipFenceLearner.cfg specs/PlaitMembershipFence.tla

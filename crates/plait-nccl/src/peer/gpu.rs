@@ -78,7 +78,9 @@ pub(super) enum Mode {
     // Mode 3 partitioned replay slots into sixteen blocks. The new layout
     // has four blocks, so the two versions cannot share a replay window.
     CudaReadOnlyReplay = 4,
-    AscendReadWrite = 5,
+    // Value 5 predates the peer retirement exchange. A mixed-version pair
+    // must fall back instead of exporting a device bank it cannot retire.
+    AscendReadWrite = 6,
 }
 
 impl Mode {

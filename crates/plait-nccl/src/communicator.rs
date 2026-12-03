@@ -750,6 +750,12 @@ pub extern "C" fn ncclCommFinalize(comm: *mut Comm) -> NcclResult {
     } else if let Err(error) = comm.runtime.synchronize_stream(0) {
         return comm.device_error(error, NCCL_UNHANDLED_CUDA_ERROR);
     }
+    #[cfg(target_os = "linux")]
+    if let crate::Transport::Peers(group) = &comm.transport
+        && let Err(error) = group.retire_ascend_lane()
+    {
+        return set_error(format!("communicator finalize: {error}"));
+    }
     if let Some(state) = state {
         let expected: Vec<_> = (0..comm.world).collect();
         if let Err(error) = state.exchange(

@@ -454,13 +454,16 @@ class NCCLLibrary:
         _check(comm.recv(_ptr(recvbuff), count, datatype, src, _ptr(stream)))
 
     def ncclCommDestroy(self, comm: CommHandle) -> None:
+        finalize = getattr(comm._handle, "finalize_for_destroy", None)
+        if finalize is not None:
+            _check(finalize())
+        self.ncclCommAbort(comm)
+
+    def ncclCommAbort(self, comm: CommHandle) -> None:
         abort = getattr(comm._handle, "abort", None)
         if abort is not None:
             abort()
         self._comms.discard(comm)
-
-    def ncclCommAbort(self, comm: CommHandle) -> None:
-        self.ncclCommDestroy(comm)
 
     def ncclGroupStart(self) -> None:
         return None

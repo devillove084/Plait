@@ -1516,16 +1516,36 @@ pub extern "C" fn ncclCommDestroy(comm: *mut Comm) -> NcclResult {
     if comm.is_null() {
         return NCCL_INVALID_ARGUMENT;
     }
-    p2p_group::forget(comm);
-    unsafe {
-        drop(Box::from_raw(comm));
+    let status = finalize_ascend_on_destroy(comm);
+    if status != NCCL_SUCCESS {
+        return status;
     }
+    ncclCommAbort(comm)
+}
+
+fn finalize_ascend_on_destroy(comm: *mut Comm) -> NcclResult {
+    #[cfg(target_os = "linux")]
+    if let Transport::Peers(group) = &unsafe { &*comm }.transport
+        && group.has_ascend_lane()
+        && !group.is_failed()
+    {
+        return communicator::ncclCommFinalize(comm);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = comm;
     NCCL_SUCCESS
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ncclCommAbort(comm: *mut Comm) -> NcclResult {
-    ncclCommDestroy(comm)
+    if comm.is_null() {
+        return NCCL_INVALID_ARGUMENT;
+    }
+    p2p_group::forget(comm);
+    unsafe {
+        drop(Box::from_raw(comm));
+    }
+    NCCL_SUCCESS
 }
 
 /// Query whether a peer communicator has entered its terminal failure state.
@@ -2964,6 +2984,13 @@ impl CommHandle {
         unsafe { &*self.ptr }.cancel_peers();
     }
 
+    fn finalize_for_destroy(&self, py: Python<'_>) -> NcclResult {
+        let address = self.ptr.expose_provenance();
+        py.allow_threads(move || {
+            finalize_ascend_on_destroy(std::ptr::with_exposed_provenance_mut(address))
+        })
+    }
+
     fn report_execution_failure(&self) {
         if let Transport::Peers(group) = &unsafe { &*self.ptr }.transport {
             group.fail(GroupFault::Device);
@@ -3470,7 +3497,7 @@ fn take_last_error() -> String {
 impl Drop for CommHandle {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            ncclCommDestroy(self.ptr);
+            ncclCommAbort(self.ptr);
         }
     }
 }

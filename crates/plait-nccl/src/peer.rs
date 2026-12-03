@@ -985,6 +985,48 @@ impl PeerGroup {
         self.is_failed()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_ascend_lane(&self) -> bool {
+        self.device_lane
+            .as_ref()
+            .is_some_and(|lane| matches!(lane.mode(), gpu::Mode::AscendReadWrite))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_ascend_lane(&self) -> io::Result<()> {
+        let Some(lane) = self
+            .device_lane
+            .as_ref()
+            .filter(|lane| matches!(lane.mode(), gpu::Mode::AscendReadWrite))
+        else {
+            return Ok(());
+        };
+        let (order, _) = self
+            .turn
+            .wait_timeout_while(self.order.lock().unwrap(), self.timeout, |order| {
+                order.completed != order.submitted && !self.is_failed()
+            })
+            .unwrap();
+        self.live()?;
+        if order.completed != order.submitted {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "waiting for Ascend peer operations before retirement",
+            ));
+        }
+        drop(order);
+        lane.drain_output().map_err(io::Error::other)?;
+        // The export remains mapped until the importer has finished reading.
+        // This exchange also covers the last sequence, which has no successor
+        // to prove that the previous output is finished.
+        let retired =
+            local::exchange(&self.links, &[1], *b"PLAIT-ASCEND-RETIRE----1", self.timeout)?;
+        if retired[1 - self.slot] != [1] {
+            return Err(io::Error::other("invalid Ascend peer retirement acknowledgment"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn slot(&self) -> usize {
         self.slot
     }
