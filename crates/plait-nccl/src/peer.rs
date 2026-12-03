@@ -724,7 +724,7 @@ impl DirectKind {
 }
 
 enum DirectPayload {
-    Host(Vec<u8>),
+    Host(requests::HostInput),
     #[cfg(target_os = "linux")]
     Cuda(requests::cuda::Snapshot, requests::Admission),
 }
@@ -1822,6 +1822,15 @@ impl PeerGroup {
     }
 
     pub fn send(self: &Arc<Self>, peer: usize, dtype: DataType, input: Vec<u8>) -> io::Result<()> {
+        self.send_host_input(peer, dtype, requests::HostInput::Fresh(input))
+    }
+
+    pub(crate) fn send_host_input(
+        self: &Arc<Self>,
+        peer: usize,
+        dtype: DataType,
+        input: requests::HostInput,
+    ) -> io::Result<()> {
         self.enqueue_direct(peer, DirectKind::Tensor(dtype), DirectPayload::Host(input))
     }
 
@@ -1833,7 +1842,11 @@ impl PeerGroup {
                 "peer metadata exceeds limit",
             ));
         }
-        self.enqueue_direct(peer, DirectKind::Metadata, DirectPayload::Host(input))
+        self.enqueue_direct(
+            peer,
+            DirectKind::Metadata,
+            DirectPayload::Host(requests::HostInput::Fresh(input)),
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -1899,24 +1912,28 @@ impl PeerGroup {
                                     let DirectKind::Tensor(dtype) = kind else {
                                         unreachable!("a CUDA snapshot is a tensor");
                                     };
-                                    staged.readback(&group, peer, dtype).ok()
+                                    staged
+                                        .readback(&group, peer, dtype)
+                                        .ok()
+                                        .map(requests::HostInput::Fresh)
                                 })
                             }
                         });
                         let Some(payload) = payload else {
                             break;
                         };
-                        let header = direct_header(kind.tag(), payload.len());
+                        let bytes = payload.as_slice();
+                        let header = direct_header(kind.tag(), bytes.len());
                         let mut wire = Timer::new(log.is_some());
                         #[cfg(target_os = "linux")]
                         let written = wire.measure(|| {
-                            if striped_direct(kind, payload.len(), &direct_stripes) {
+                            if striped_direct(kind, bytes.len(), &direct_stripes) {
                                 frame::write_direct_striped(
                                     &stream,
                                     &direct_stripes,
                                     &collective,
                                     &header,
-                                    &payload,
+                                    bytes,
                                     timeout,
                                 )
                             } else {
@@ -1924,13 +1941,13 @@ impl PeerGroup {
                                     &stream,
                                     &collective,
                                     &header,
-                                    &payload,
+                                    bytes,
                                     timeout,
                                 )
                             }
                         });
                         #[cfg(not(target_os = "linux"))]
-                        let written = wire.measure(|| frame::write(&stream, &header, &payload));
+                        let written = wire.measure(|| frame::write(&stream, &header, bytes));
                         if written.is_err() {
                             if let Some(group) = group.upgrade() {
                                 group.fail(GroupFault::Transport);
@@ -1945,9 +1962,14 @@ impl PeerGroup {
                                 endpoint,
                                 "write",
                                 dtype,
-                                payload.len(),
+                                bytes.len(),
                                 [queue_delay, staging.elapsed(), wire.elapsed()],
                             );
+                        }
+                        if matches!(&payload, requests::HostInput::Cached(..))
+                            && let Some(group) = group.upgrade()
+                        {
+                            group.requests.recycle_host_input(payload, || !group.is_failed());
                         }
                     }
                 })?;

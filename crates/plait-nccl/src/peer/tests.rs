@@ -1906,7 +1906,7 @@ fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
     let (send, receive) = sync_channel(1);
     send.send(DirectMessage {
         kind: DirectKind::Tensor(DataType::Uint8),
-        payload: DirectPayload::Host(vec![1]),
+        payload: DirectPayload::Host(requests::HostInput::Fresh(vec![1])),
         queued_at: None,
     })
     .unwrap();
@@ -1925,14 +1925,45 @@ fn point_to_point_waits_for_queue_credit_without_failing_the_group() {
         assert!(group.live().is_ok());
         assert!(!waiting.is_finished());
         assert!(
-            matches!(receive.recv().unwrap().payload, DirectPayload::Host(bytes) if bytes == [1])
+            matches!(receive.recv().unwrap().payload, DirectPayload::Host(bytes) if bytes.as_slice() == [1])
         );
         waiting.join().unwrap().unwrap();
         assert!(
-            matches!(receive.recv().unwrap().payload, DirectPayload::Host(bytes) if bytes == [2])
+            matches!(receive.recv().unwrap().payload, DirectPayload::Host(bytes) if bytes.as_slice() == [2])
         );
         assert!(group.live().is_ok());
     });
+}
+
+#[test]
+fn direct_writer_recycles_staged_input_after_delivery() {
+    let bytes = 128 * 1024;
+    let (mut listeners, members) = listeners(2);
+    listeners[0].staging_ceiling = bytes;
+    let peers = connect_test_groups(listeners, members, Duration::from_secs(5));
+    let sender = &peers[0];
+    let mut staged = sender.requests.take_host_input(bytes).unwrap();
+    let allocation = staged.as_slice().as_ptr();
+    staged.as_mut().fill(67);
+    assert!(sender.requests.take_host_input(bytes).is_none());
+    sender.send_host_input(1, DataType::Uint8, staged).unwrap();
+    let received = peers[1].recv(0, DataType::Uint8, bytes).unwrap();
+    assert!(received.iter().all(|&byte| byte == 67));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut staged = loop {
+        if let Some(buffer) = sender.requests.take_host_input(bytes) {
+            break buffer;
+        }
+        assert!(Instant::now() < deadline, "direct writer kept the buffer");
+        thread::yield_now();
+    };
+    assert_eq!(staged.as_slice().as_ptr(), allocation);
+    assert!(staged.as_slice().iter().all(|&byte| byte == 67));
+    staged.as_mut().fill(83);
+    sender.send_host_input(1, DataType::Uint8, staged).unwrap();
+    let received = peers[1].recv(0, DataType::Uint8, bytes).unwrap();
+    assert!(received.iter().all(|&byte| byte == 83));
 }
 
 #[test]

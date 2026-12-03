@@ -2664,9 +2664,15 @@ pub extern "C" fn ncclSend(
     }
     let mut staging = profile::Timer::new(log.is_some());
     let host = match staging.measure(|| {
-        let mut host = vec![0u8; bytes];
+        let cached = match &comm.transport {
+            Transport::Peers(group) if group.requests.can_reuse_host_input(bytes) => {
+                group.requests.take_host_input(bytes)
+            }
+            _ => None,
+        };
+        let mut host = cached.unwrap_or_else(|| peer::requests::HostInput::Fresh(vec![0; bytes]));
         comm.runtime
-            .copy_device_to_host(sendbuff as u64, &mut host)
+            .copy_device_to_host(sendbuff as u64, host.as_mut())
             .map(|()| host)
     }) {
         Ok(host) => host,
@@ -2677,10 +2683,10 @@ pub extern "C" fn ncclSend(
         Transport::Star { p2p, .. } => p2p
             .lock()
             .unwrap()
-            .send(dest as u32, &host)
+            .send(dest as u32, host.as_slice())
             .map_err(|error| error.to_string()),
         Transport::Peers(group) => group
-            .send(dest as usize, dtype, host)
+            .send_host_input(dest as usize, dtype, host)
             .map_err(|error| error.to_string()),
     });
     if result.is_ok()
